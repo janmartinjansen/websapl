@@ -8,7 +8,7 @@ set -e
 cd "$(dirname "$0")/../.."
 U=websapl/engine/r2w
 HEAPCELLS=8000000
-export STACKCELLS=2000000   # de eigen stack van de voortzettingsvorm (de 13 benchmarks: <1M)
+export STACKCELLS=16000000  # max eigen stack (begint op 256K cellen en groeit bij vraag)
 bash experiments/sapl2c/wasm/r2w/bouw.sh "$U" "$HEAPCELLS" rt
 {
   echo "# gemaakt door websapl/tools/build_r2w_runtime.sh; niet met de hand bewerken"

@@ -50,7 +50,7 @@
   // met {dia} en {n} voor het dianummer en het aantal dia's.
   const BANNER_RE = /^\/\/%% \[banner\](.*)$/;
 
-  /** { order: "any" | "top", values: true | false, hideCode?: true } (`waarden=uit`: geen
+  /** { order: "any" | "top", values: true | false, hideCode?: true, engine?: "r2w" | "auto" } (`waarden=uit`: geen
    * waarden bewaren over sessies heen, fase F; `code=verborgen`: alleen
    * tekst en uitvoer tonen; `stijl=pad.css`: een eigen stylesheet, het pad vanaf
    * websapl/; een regel `//%% [banner] ...`: de banner in de presentatiemodus) */
@@ -65,6 +65,9 @@
       if (m && /\bvolgorde=boven-naar-beneden\b/.test(m[1])) settings.order = "top";
       if (m && /\bwaarden=uit\b/.test(m[1])) settings.values = false;
       if (m && /\bcode=verborgen\b/.test(m[1])) settings.hideCode = true;
+      // engine=wasm|auto: de engine waarmee het notebook opent (wasm: r2w, zonder JMVM)
+      const en = m && m[1].match(/\bengine=(wasm|auto)\b/);
+      if (en) settings.engine = en[1] === "wasm" ? "r2w" : "auto";
     }
     return settings;
   }
@@ -127,6 +130,7 @@
     if (settings && settings.values === false) set.push("waarden=uit");
     if (settings && settings.hideCode) set.push("code=verborgen");
     if (settings && settings.style) set.push("stijl=" + settings.style);
+    if (settings && (settings.engine === "r2w" || settings.engine === "auto")) set.push("engine=" + (settings.engine === "r2w" ? "wasm" : "auto"));
     if (set.length) out.push("//%% [instellingen] " + set.join(" "));
     if (settings && settings.banner) out.push("//%% [banner] " + settings.banner);
     for (const c of cells) {

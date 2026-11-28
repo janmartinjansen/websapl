@@ -32,7 +32,9 @@ global.importScripts = (p) => {
     "\n;if (typeof createJvbTool !== 'undefined') globalThis.createJvbTool = createJvbTool;" +
     // retag2wasm (sapl2wasm.html): de runtime r2w/rt.js en de lader r2w/r2w_laad.js
     "\n;if (typeof maak_rt !== 'undefined') globalThis.maak_rt = maak_rt;" +
-    "\n;if (typeof draaiR2w !== 'undefined') globalThis.draaiR2w = draaiR2w;";
+    "\n;if (typeof draaiR2w !== 'undefined') globalThis.draaiR2w = draaiR2w;" +
+    "\n;if (typeof maakSessie !== 'undefined') globalThis.maakSessie = maakSessie;" +
+    "\n;if (typeof EigenStackVol !== 'undefined') globalThis.EigenStackVol = EigenStackVol;";
   // Cache-buster (`?v=...`) strippen: in de browser een URL, hier een pad.
   const strip = (f) => (typeof f === "string" ? f.split("?")[0] : f);
   const fsShim = { ...fs, readFileSync: (f, ...rest) => fs.readFileSync(strip(f), ...rest) };
@@ -65,6 +67,7 @@ function call(msg, want) {
   });
 }
 
-const init = () => new Promise((r) => { initResolve = r; self.onmessage({ data: { type: "INIT" } }); });
+// data: extra velden voor INIT (bv. { lazyJmvm: true })
+const init = (data = {}) => new Promise((r) => { initResolve = r; self.onmessage({ data: { type: "INIT", ...data } }); });
 
 module.exports = { call, init, repo };

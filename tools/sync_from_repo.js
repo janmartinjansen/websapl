@@ -185,6 +185,8 @@ const ENTRIES = [
   { src: "notebooks/top/trede1.spp", dst: "notebooks/top/trede1.spp" },
   { src: "notebooks/top/demo.spp", dst: "notebooks/top/demo.spp" },
   { src: "notebooks/haskell_lite.spp", dst: "notebooks/haskell_lite.spp" },
+  { src: "notebooks/wasm_snelheid.spp", dst: "notebooks/wasm_snelheid.spp" },
+  { src: "notebooks/wasm_simulatie.spp", dst: "notebooks/wasm_simulatie.spp" },
   { src: "notebooks/vm_metingen.spp", dst: "notebooks/vm_metingen.spp" },
   { src: "notebooks/waarden_bewaren.spp", dst: "notebooks/waarden_bewaren.spp" },
   { src: "notebooks/topdemo/presentatie.spp", dst: "topdemo/presentatie.spp" },
@@ -443,13 +445,74 @@ function checkSapl2c() {
     "sapl2c.jmvm hoort niet (meer) bij sapl2c.cfp/sapl2wasm.cfp; bash websapl/tools/build_sapl2c.sh";
 }
 
+// engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.*,mt.*} (de voorgecompileerde
+// notebook-basismodule) bouwt websapl/tools/build_r2w_nb_base.sh.
+const R2W_NB_BASE_BRONNEN = [
+  "experiments/sapl2c/wasm/r2w/nb_base.spp",
+  "lib/stdlib.cfp",
+  "repl/stddyn.cfp",
+  "lib/notebook_glue.cfp",
+  "lib/display.spp",
+  "grafisch/graphics.cfp"
+];
+const R2W_NB_BASE_GEBOUWD = [
+  "websapl/engine/r2w/nb_base.defs.txt",
+  "websapl/engine/r2w/nb_base.typedefs.txt",
+  "websapl/engine/r2w/nb_base.mk.wasm",
+  "websapl/engine/r2w/nb_base.mk.json",
+  "websapl/engine/r2w/nb_base.mt.wasm",
+  "websapl/engine/r2w/nb_base.mt.json"
+];
+function r2wNbBaseStempelRegels() {
+  return R2W_NB_BASE_BRONNEN.concat(R2W_NB_BASE_GEBOUWD).map((f) =>
+    `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
+}
+function checkR2wNbBase() {
+  const stempel = path.join(WEBSAPL, "engine", "r2w", "nb_base.BRON.txt");
+  if (!fs.existsSync(stempel)) return "websapl/engine/r2w/nb_base.BRON.txt ontbreekt (bash websapl/tools/build_r2w_nb_base.sh)";
+  const staat = new Set(fs.readFileSync(stempel, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
+  let regels;
+  try { regels = r2wNbBaseStempelRegels(); } catch (e) { return `nb_base van retag2wasm: ${e.message}`; }
+  const anders = regels.filter((r) => !staat.has(r)).map((r) => r.split(" ").pop());
+  return anders.length ? `nb_base hoort niet (meer) bij zijn bron (${anders.join(", ")}); bash websapl/tools/build_r2w_nb_base.sh` : null;
+}
+
+const R2W_TOOLS_NAMES = ["driver", "typecheck", "saplcomp_module", "sapl2c"];
+function r2wToolsStempelRegels() {
+  const execFileSync = require("child_process").execFileSync;
+  const srcRegels = R2W_TOOLS_NAMES.map((t) => {
+    const f = `experiments/sapl2c/wasm/r2w/tools/tool_${t}.cfp`;
+    const bron = execFileSync("bash", ["sapl_compiler/tools/resolve_imports.sh", f], { cwd: REPO });
+    return `sha256: ${crypto.createHash("sha256").update(bron).digest("hex")} ${f} (met #imports)`;
+  });
+  const binRegels = [];
+  for (const t of R2W_TOOLS_NAMES) {
+    for (const ext of ["mk.wasm", "mk.json", "mt.wasm", "mt.json"]) {
+      const f = `websapl/engine/r2w/tool_${t}.${ext}`;
+      binRegels.push(`sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
+    }
+  }
+  return srcRegels.concat(binRegels);
+}
+function checkR2wTools() {
+  const stempel = path.join(WEBSAPL, "engine", "r2w", "tools.BRON.txt");
+  if (!fs.existsSync(stempel)) return "websapl/engine/r2w/tools.BRON.txt ontbreekt (bash websapl/tools/build_r2w_tools.sh)";
+  const staat = new Set(fs.readFileSync(stempel, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
+  let regels;
+  try { regels = r2wToolsStempelRegels(); } catch (e) { return `tools van retag2wasm: ${e.message}`; }
+  const anders = regels.filter((r) => !staat.has(r)).map((r) => r.split(" ").pop());
+  return anders.length ? `compiler-tools van retag2wasm horen niet (meer) bij hun bron (${anders.join(", ")}); bash websapl/tools/build_r2w_tools.sh` : null;
+}
+
 function main() {
   if (process.argv.includes("--sapl2c-stempel")) { console.log(sapl2cStempelRegel()); return; }
   if (process.argv.includes("--r2w-stempel")) { console.log(r2wStempelRegels().join("\n")); return; }
+  if (process.argv.includes("--r2w-nb-base-stempel")) { console.log(r2wNbBaseStempelRegels().join("\n")); return; }
+  if (process.argv.includes("--r2w-tools-stempel")) { console.log(r2wToolsStempelRegels().join("\n")); return; }
   const check = process.argv.includes("--check");
   const sandbox = checkCleanSandbox();
   if (sandbox) console.log(`LET OP   ${sandbox}`);
-  const r2w = checkR2wRuntime() || checkSapl2c();
+  const r2w = checkR2wRuntime() || checkSapl2c() || checkR2wNbBase() || checkR2wTools();
   if (r2w) console.log(`LET OP   ${r2w}`);
   let drift = (sandbox ? 1 : 0) + (r2w ? 1 : 0);
   let written = 0;

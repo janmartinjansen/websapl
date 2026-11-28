@@ -244,22 +244,81 @@ async function resolveImports(source, currentFile = "/workspace/main.cfp", seen 
 /**
  * Initialize the JMVM Module and VFS
  */
+// data.lazyJmvm (28 november 2026): de JMVM (jmvm.js/.wasm en de compilers als
+// .jvb) pas laden bij het eerste bericht dat hem nodig heeft (ensureJmvm); een
+// notebook op engine r2w heeft hem niet nodig (docs/2026-11-28_per_cel_jmvm_wasm_plan.md).
+let jmvmLazyData = null, jmvmLoadPromise = null;
 async function initEngine(data = {}) {
-  if (isInitialized && jmvmModule) {
+  if (isInitialized && (jmvmModule || jmvmLazyData)) {
     postMessage({ type: "INIT_DONE" });
     return;
   }
-
-  if (typeof importScripts === "function") {
-    importScripts("./jmvm.js?v=" + Date.now());
+  await initEngineBasis(data);
+  if (data.lazyJmvm) {
+    jmvmLazyData = data;
+    isInitialized = true;
+    postMessage({ type: "INIT_DONE" });
+    return;
   }
+  await initEngineJmvm(data);
+  isInitialized = true;
+  postMessage({ type: "INIT_DONE" });
+}
 
+function ensureJmvm() {
+  if (jmvmModule || !jmvmLazyData) return Promise.resolve();
+  if (!jmvmLoadPromise) {
+    jmvmLoadPromise = initEngineJmvm(jmvmLazyData)
+      .then(() => { jmvmLazyData = null; })
+      .catch((err) => { jmvmLoadPromise = null; throw err; });
+  }
+  return jmvmLoadPromise;
+}
+
+// alleen de notebookberichten van engine r2w kunnen zonder JMVM
+function needsJmvm(msg) {
+  if (msg.type === "INIT") return false;
+  if (["NB_RUN", "NB_MSG", "NB_WARM", "NB_RESET"].includes(msg.type) && msg.engine === "r2w") return false;
+  return true;
+}
+
+// stdlib en de bronnen voor #import (ook voor de compiler-tools van r2w)
+async function initEngineBasis(data) {
   stdlibContent = data.stdlib || "";
   if (!stdlibContent) {
     try {
       const res = await fetch("../lib/stdlib.cfp?v=" + Date.now());
       if (res.ok) stdlibContent = await res.text();
     } catch (_) {}
+  }
+
+  // Sapl+ (.spp) #import dependencies -- see the sppDeps declaration above
+  // for why these exact repo-root-relative VFS paths matter.
+  const sppDepFiles = [
+    { url: "../sapl_compiler/ast.cfp", vfsPath: "/sapl_compiler/ast.cfp" },
+    { url: "../sapl_compiler/lexer2.cfp", vfsPath: "/sapl_compiler/lexer2.cfp" },
+    { url: "../sapl_compiler/ast_helpers.cfp", vfsPath: "/sapl_compiler/ast_helpers.cfp" },
+    { url: "../sapl_compiler/stage_dump.cfp", vfsPath: "/sapl_compiler/stage_dump.cfp" },
+    // stage_dump.cfp #import't sinds 13 sep 2026 ook stage5_codegen.cfp
+    // (escapeStr/primInstr/genFuncMetas voor de defs-/typedefs-uitvoer).
+    { url: "../sapl_compiler/stage5_codegen.cfp", vfsPath: "/sapl_compiler/stage5_codegen.cfp" },
+    { url: "../parser_combinators/parsecomb.spp", vfsPath: "/parser_combinators/parsecomb.spp" },
+    { url: "../parser_combinators/saplParse.spp", vfsPath: "/parser_combinators/saplParse.spp" },
+    { url: "../benchmarks_saplplus/prologlib.spp", vfsPath: "/benchmarks_saplplus/prologlib.spp" },
+    { url: "../repl/stddyn.cfp", vfsPath: "/repl/stddyn.cfp" }
+  ];
+  for (const dep of sppDepFiles) {
+    try {
+      const res = await fetch(dep.url + "?v=" + Date.now());
+      if (res.ok) sppDeps[dep.vfsPath] = await res.text();
+    } catch (_) {}
+  }
+}
+
+// de JMVM: jmvm.js, de compilers als .jvb, de VM zelf en het opwarmen
+async function initEngineJmvm(data) {
+  if (typeof importScripts === "function") {
+    importScripts("./jmvm.js?v=" + Date.now());
   }
 
   if (data.saplcompBase64) {
@@ -304,28 +363,6 @@ async function initEngine(data = {}) {
     retaglinkBytecode = await fetchEngine("retaglink");
   }
 
-  // Sapl+ (.spp) #import dependencies -- see the sppDeps declaration above
-  // for why these exact repo-root-relative VFS paths matter.
-  const sppDepFiles = [
-    { url: "../sapl_compiler/ast.cfp", vfsPath: "/sapl_compiler/ast.cfp" },
-    { url: "../sapl_compiler/lexer2.cfp", vfsPath: "/sapl_compiler/lexer2.cfp" },
-    { url: "../sapl_compiler/ast_helpers.cfp", vfsPath: "/sapl_compiler/ast_helpers.cfp" },
-    { url: "../sapl_compiler/stage_dump.cfp", vfsPath: "/sapl_compiler/stage_dump.cfp" },
-    // stage_dump.cfp #import't sinds 13 sep 2026 ook stage5_codegen.cfp
-    // (escapeStr/primInstr/genFuncMetas voor de defs-/typedefs-uitvoer).
-    { url: "../sapl_compiler/stage5_codegen.cfp", vfsPath: "/sapl_compiler/stage5_codegen.cfp" },
-    { url: "../parser_combinators/parsecomb.spp", vfsPath: "/parser_combinators/parsecomb.spp" },
-    { url: "../parser_combinators/saplParse.spp", vfsPath: "/parser_combinators/saplParse.spp" },
-    { url: "../benchmarks_saplplus/prologlib.spp", vfsPath: "/benchmarks_saplplus/prologlib.spp" },
-    { url: "../repl/stddyn.cfp", vfsPath: "/repl/stddyn.cfp" }
-  ];
-  for (const dep of sppDepFiles) {
-    try {
-      const res = await fetch(dep.url + "?v=" + Date.now());
-      if (res.ok) sppDeps[dep.vfsPath] = await res.text();
-    } catch (_) {}
-  }
-
   jmvmModule = await createJMVMModule({
     noInitialRun: true,
     locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM + "?v=" + Date.now() : (prefix || "") + p)
@@ -363,9 +400,6 @@ async function initEngine(data = {}) {
   }
 
   await warmUpEngine();
-
-  isInitialized = true;
-  postMessage({ type: "INIT_DONE" });
 }
 
 /**
@@ -1660,10 +1694,20 @@ async function nbRun(input, onProgress) {
   rsOutput = [];
   let lineBuf = [];
   let sent = 0;
+  // rekentijd per expressiecel (ms, op nummer n van @@begin/@@end): de REPL
+  // schrijft die regels synchroon tijdens jmvm_rs_feed, dus de tijd ertussen
+  // is wat de cel kostte (voor de keuze JMVM of Wasm per cel)
+  const cellMs = {};
+  let tBegin = 0;
   rsOnChar = (c) => {
     if (c !== 10) { lineBuf.push(c); return; }
     const l = new TextDecoder().decode(Uint8Array.from(lineBuf));
     lineBuf = [];
+    const mb = l.match(/^@@(begin|end) (\d+)/);
+    if (mb) {
+      if (mb[1] === "begin") tBegin = performance.now();
+      else cellMs[mb[2]] = Math.round((performance.now() - tBegin) * 10) / 10;
+    }
     if (onProgress && /^@@(begin|end) /.test(l)) {
       const text = rsText();
       onProgress(text.slice(sent));
@@ -1675,12 +1719,12 @@ async function nbRun(input, onProgress) {
   } catch (e) {
     rsInstance = null;
     rsJournal = [];
-    return { trapped: true, restarted, output: rsText() };
+    return { trapped: true, restarted, output: rsText(), cellMs };
   } finally {
     rsOnChar = null;
   }
   const text = rsText();
-  return { trapped: false, restarted, output: text.endsWith("repl> ") ? text.slice(0, -6) : text, saved: nbCollectSaved(text) };
+  return { trapped: false, restarted, output: text.endsWith("repl> ") ? text.slice(0, -6) : text, saved: nbCollectSaved(text), cellMs };
 }
 
 // Een gebeurtenis voor een interactieve cel (fase E van het notebookplan,
@@ -1855,17 +1899,87 @@ async function hsRun(source) {
 // en geen float-literals (hij stopt met een melding); een programma dat te
 // diep gaat voor de stack van de browser geeft een RangeError (V8, JSC) of
 // InternalError (SpiderMonkey).
-let sapl2cBytecode = null, r2wRuntime = null;
-async function r2wLoad() {
-  if (r2wRuntime) return r2wRuntime;
-  sapl2cBytecode = await fetchEngine("sapl2c");
-  if (!sapl2cBytecode) throw new Error("engine/sapl2c.jvb niet gevonden");
-  importScripts("./r2w/rt.js?v=" + Date.now());
-  importScripts("./r2w/r2w_laad.js?v=" + Date.now());
-  const res = await fetch("./r2w/rt.wasm?v=" + Date.now());
-  if (!res.ok) throw new Error("engine/r2w/rt.wasm niet gevonden");
-  r2wRuntime = { create: maak_rt, module: await WebAssembly.compile(await res.arrayBuffer()) };
-  return r2wRuntime;
+let sapl2cBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
+
+// == Vaste URL's voor de bestanden van retag2wasm ==
+// De drie stempels (r2w/BRON.txt, nb_base.BRON.txt, tools.BRON.txt) noemen de
+// sha256 van elk gebouwd bestand. Die hash (en niet Date.now()) gaat als ?v=
+// mee, zodat de browser de ~20 MB wasm uit zijn HTTP-cache haalt zolang het
+// bestand niet veranderd is (en Chrome dan ook zijn gecompileerde code van
+// compileStreaming hergebruikt). Alleen de kleine stempels zelf halen we
+// altijd vers op. Een bestand zonder hash in een stempel: Date.now().
+let r2wVersiesPromise = null;
+function r2wVersies() {
+  if (!r2wVersiesPromise) {
+    r2wVersiesPromise = (async () => {
+      const v = new Map();
+      await Promise.all(["BRON.txt", "nb_base.BRON.txt", "tools.BRON.txt"].map(async (f) => {
+        try {
+          const r = await fetch(`./r2w/${f}?v=${Date.now()}`);
+          if (!r.ok) return;
+          for (const l of (await r.text()).split("\n")) {
+            const m = l.match(/^sha256: ([0-9a-f]{64}) websapl\/engine\/r2w\/(\S+)$/);
+            if (m) v.set(m[2], m[1].slice(0, 16));
+          }
+        } catch (_) {}
+      }));
+      return v;
+    })();
+  }
+  return r2wVersiesPromise;
+}
+async function r2wUrl(file) {
+  const v = (await r2wVersies()).get(file);
+  return `./r2w/${file}?v=${v || Date.now()}`;
+}
+// fetch + compileren; in de browser via compileStreaming (sneller, en Chrome
+// bewaart dan de machinecode bij het gecachete antwoord), anders via de bytes
+async function r2wCompileUrl(file) {
+  const res = await fetch(await r2wUrl(file));
+  if (!res.ok) throw new Error(`engine/r2w/${file} niet gevonden`);
+  if (typeof WebAssembly.compileStreaming === "function" && typeof Response !== "undefined" && res instanceof Response) {
+    const reserve = res.clone();
+    try { return await WebAssembly.compileStreaming(res); }
+    catch (_) { return WebAssembly.compile(await reserve.arrayBuffer()); }  // bv. geen application/wasm
+  }
+  return WebAssembly.compile(await res.arrayBuffer());
+}
+async function r2wFetchTxt(file) {
+  const res = await fetch(await r2wUrl(file));
+  if (!res.ok) throw new Error(`engine/r2w/${file} niet gevonden`);
+  return res.text();
+}
+
+// alleen de runtime (rt.js, r2w_laad.js, rt.wasm): genoeg voor de notebooks
+let r2wRuntimePromise = null;
+function r2wLoadRuntime() {
+  if (r2wRuntime) return Promise.resolve(r2wRuntime);
+  if (!r2wRuntimePromise) {
+    r2wRuntimePromise = (async () => {
+      importScripts(await r2wUrl("rt.js"));
+      importScripts(await r2wUrl("r2w_laad.js"));
+      r2wRuntime = { create: maak_rt, module: await r2wCompileUrl("rt.wasm") };
+      return r2wRuntime;
+    })().catch((err) => { r2wRuntimePromise = null; throw err; });
+  }
+  return r2wRuntimePromise;
+}
+
+// runtime + de generator sapl2c.jvb (voor de JMVM-keten van sapl2wasm.html)
+function r2wLoad() {
+  if (r2wRuntime && sapl2cBytecode) return Promise.resolve(r2wRuntime);
+  if (r2wLoadPromise) return r2wLoadPromise;
+  r2wLoadPromise = (async () => {
+    try {
+      sapl2cBytecode = await fetchEngine("sapl2c");
+      if (!sapl2cBytecode) throw new Error("engine/sapl2c.jvb niet gevonden");
+      return await r2wLoadRuntime();
+    } catch (err) {
+      r2wLoadPromise = null;
+      throw err;
+    }
+  })();
+  return r2wLoadPromise;
 }
 
 // Antwoord: { success, stage (waar het misging: imports, gen1, generator,
@@ -1947,11 +2061,1164 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
   };
 }
 
+// == Incrementeel Wasm-notebook (`?engine=r2w`) ================================
+// Draait naast `nbRun`/`nbMsg` (JMVM-REPL) zonder daar iets aan te wijzigen.
+// De basismodule `nb_base` (stdlib, stddyn, D, G, notebook_glue) wordt één keer
+// geladen; de 4 compiler-tools (`tool_driver`, `tool_typecheck`,
+// `tool_saplcomp_module`, `tool_sapl2c`) draaien zelf ook als incrementele
+// Wasm-modules in één vaste `nbR2wCompilerSession`. Elke notebookcel en elke
+// geïmporteerde bibliotheek wordt afzonderlijk naar incrementeel Wasm
+// gecompileerd en in `nbR2wSession` (`maakSessie`) geladen.
+let nbR2wAssetsCache = null;
+let nbR2wAssetsPromise = null;
+let nbR2wSession = null;
+let nbR2wCompilerSession = null;
+
+function nbR2wHasTailCall() {
+  try {
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]));
+  } catch (_) { return false; }
+}
+
+function nbR2wPickMode() {
+  const ua = typeof navigator !== "undefined" ? (navigator.userAgent || "") : "";
+  const isSafari = /Safari/.test(ua) && !/Chrome|Chromium|Edg|Firefox|Android/.test(ua);
+  return (!nbR2wHasTailCall() || isSafari) ? "mt" : "mk";
+}
+
+function nbR2wLoadAssets() {
+  if (nbR2wAssetsCache) return Promise.resolve(nbR2wAssetsCache);
+  if (nbR2wAssetsPromise) return nbR2wAssetsPromise;
+  nbR2wAssetsPromise = (async () => {
+    try {
+      const rt = await r2wLoadRuntime();
+      const mode = nbR2wPickMode();
+      const toolNames = ["driver", "typecheck", "saplcomp_module", "sapl2c"];
+      const [baseWasm, baseMetaTxt, baseDefsTxt, baseTypedefsTxt, toolPairs] = await Promise.all([
+        r2wCompileUrl(`nb_base.${mode}.wasm`),
+        r2wFetchTxt(`nb_base.${mode}.json`),
+        r2wFetchTxt("nb_base.defs.txt"),
+        r2wFetchTxt("nb_base.typedefs.txt"),
+        Promise.all(toolNames.map(async (t) => {
+          const [wasm, metaTxt] = await Promise.all([
+            r2wCompileUrl(`tool_${t}.${mode}.wasm`),
+            r2wFetchTxt(`tool_${t}.${mode}.json`),
+          ]);
+          return [t, { wasm, meta: JSON.parse(metaTxt) }];
+        })),
+      ]);
+      const baseMeta = JSON.parse(baseMetaTxt);
+      const baseFuncs = new Set(baseDefsTxt.split("\n").map((l) => l.trim().split(/\s+/)[0]).filter(Boolean));
+      const baseAdts = baseTypedefsTxt.split("\n").filter((l) => l.startsWith("::") && !/^::(?:list|List)\b/.test(l));
+      const baseAdtNames = new Set(baseTypedefsTxt.split("\n").filter((l) => l.startsWith("::")).map((l) => l.split("=")[0].trim()));
+      const tools = Object.fromEntries(toolPairs);
+      nbR2wAssetsCache = {
+        rt, mode, baseWasm, baseMeta, baseDefsTxt, baseTypedefsTxt,
+        baseFuncs, baseAdts, baseAdtNames, tools,
+      };
+      return nbR2wAssetsCache;
+    } catch (err) {
+      nbR2wAssetsPromise = null;
+      throw err;
+    }
+  })();
+  return nbR2wAssetsPromise;
+}
+
+async function nbR2wEnsureCompiler() {
+  if (nbR2wCompilerSession) return nbR2wCompilerSession;
+  // één belofte tegelijk: nbR2wWarm en een eerste NB_RUN mogen niet elk een sessie bouwen
+  if (!nbR2wCompilerPromise) {
+    const tE0 = performance.now();
+    nbR2wCompilerPromise = nbR2wEnsureCompiler1()
+      .finally(() => { nbR2wProfAdd("compilerLaden", performance.now() - tE0); nbR2wCompilerPromise = null; });
+  }
+  return nbR2wCompilerPromise;
+}
+let nbR2wCompilerPromise = null;
+
+async function nbR2wEnsureCompiler1() {
+  const assets = await nbR2wLoadAssets();
+  const sess = await maakSessie(assets.rt, {});
+  const [driverMod, typecheckMod, scmMod, sapl2cMod] = await Promise.all([
+    sess.laadModule(assets.tools.driver.wasm, assets.tools.driver.meta),
+    sess.laadModule(assets.tools.typecheck.wasm, assets.tools.typecheck.meta),
+    sess.laadModule(assets.tools.saplcomp_module.wasm, assets.tools.saplcomp_module.meta),
+    sess.laadModule(assets.tools.sapl2c.wasm, assets.tools.sapl2c.meta),
+  ]);
+  const fs = sess.m.FS;
+  for (const d of ["/tmp", "/lib", "/sapl_compiler", "/parser_combinators", "/benchmarks_saplplus", "/repl"]) {
+    try { if (!fs.analyzePath(d).exists) fs.mkdir(d); } catch (_) {}
+  }
+  const mounted = new Map();
+  if (stdlibContent) {
+    fs.writeFile("/lib/stdlib.cfp", stdlibContent);
+    mounted.set("/lib/stdlib.cfp", stdlibContent);
+  }
+  for (const [p, content] of Object.entries(sppDeps)) {
+    mkdirsFor(fs, p);
+    fs.writeFile(p, content);
+    mounted.set(p, content);
+  }
+  nbR2wCompilerSession = { sess, fs, driverMod, typecheckMod, scmMod, sapl2cMod, mounted, mode: assets.mode };
+  return nbR2wCompilerSession;
+}
+
+function nbR2wUnlink(fs, p) {
+  try { if (fs.analyzePath(p).exists) fs.unlink(p); } catch (_) {}
+}
+
+async function nbR2wMountCompilerDeps(cs, source) {
+  if (stdlibContent && cs.mounted.get("/lib/stdlib.cfp") !== stdlibContent) {
+    cs.fs.writeFile("/lib/stdlib.cfp", stdlibContent);
+    cs.mounted.set("/lib/stdlib.cfp", stdlibContent);
+  }
+  const extraDeps = await collectSppImports(source);
+  for (const [p, content] of Object.entries(extraDeps)) {
+    if (cs.mounted.get(p) === content) continue;
+    mkdirsFor(cs.fs, p);
+    cs.fs.writeFile(p, content);
+    cs.mounted.set(p, content);
+  }
+}
+
+// Tijd per compileerstap (ms), per NB_RUN opnieuw op nul; gaat mee in `ms.prof`.
+const NB_R2W_PROF_STAP = { r2wDriverRun: "preprocess", r2wTypecheckRun: "typecheck", r2wScmRun: "saplcomp", r2wSapl2cRun: "sapl2c" };
+let nbR2wProf = {};
+function nbR2wProfAdd(k, ms) { nbR2wProf[k] = (nbR2wProf[k] || 0) + ms; }
+function nbR2wProfOut() {
+  const o = {};
+  for (const [k, v] of Object.entries(nbR2wProf)) o[k] = Math.round(v);
+  return o;
+}
+
+function nbR2wCallTool(cs, mod, fnName, argStr) {
+  const { sess } = cs;
+  const tP0 = performance.now();
+  sess.output();
+  let argRoot = 0, resRoot = 0;
+  try {
+    argRoot = sess.rootString(argStr);
+    resRoot = sess.call(mod, fnName, [argRoot]);
+    const rc = sess.getInt(resRoot);
+    const output = sess.output().join("\n");
+    nbR2wProfAdd(NB_R2W_PROF_STAP[fnName] || fnName, performance.now() - tP0);
+    return { rc, output };
+  } catch (err) {
+    nbR2wCompilerSession = null;
+    throw err;
+  } finally {
+    if (argRoot) try { sess.rootFree(argRoot); } catch (_) {}
+    if (resRoot) try { sess.rootFree(resRoot); } catch (_) {}
+  }
+}
+
+async function nbR2wToolPreprocess(source, tag = "") {
+  const cs = await nbR2wEnsureCompiler();
+  await nbR2wMountCompilerDeps(cs, source);
+  cs.fs.writeFile("/tmp/nb_in.spp", source);
+  nbR2wUnlink(cs.fs, "/tmp/nb_out.cfp");
+  const { rc, output } = nbR2wCallTool(cs, cs.driverMod, "r2wDriverRun", `/tmp/nb_in.spp\n/tmp/nb_out.cfp\n${tag}`);
+  if (rc !== 0 || !cs.fs.analyzePath("/tmp/nb_out.cfp").exists) {
+    throw new Error(nbR2wCleanVmText(output) || "preprocessen mislukt");
+  }
+  return cs.fs.readFile("/tmp/nb_out.cfp", { encoding: "utf8" });
+}
+
+async function nbR2wToolTypecheck(source, srcPath) {
+  const cs = await nbR2wEnsureCompiler();
+  await nbR2wMountCompilerDeps(cs, source);
+  const inPath = (srcPath || "").endsWith(".spp") ? "/tmp/nb_tc.spp" : "/tmp/nb_tc.cfp";
+  cs.fs.writeFile(inPath, source);
+  const { output } = nbR2wCallTool(cs, cs.typecheckMod, "r2wTypecheckRun", inPath);
+  return { report: output };
+}
+
+async function nbR2wToolScmBoth(cfpSource, defsList, typedefsList) {
+  const cs = await nbR2wEnsureCompiler();
+  cs.fs.writeFile("/tmp/nb_mod.cfp", cfpSource);
+  const nonEmptyDefs = defsList.filter((x) => x && x.trim());
+  const nonEmptyTds = typedefsList.filter((x) => x && x.trim());
+  let defsLine = "";
+  let tdsLine = "";
+  if (nonEmptyDefs.length) {
+    cs.fs.writeFile("/tmp/nb_ext.defs.txt", nonEmptyDefs.map((x) => x.replace(/\n+$/, "")).join("\n") + "\n");
+    defsLine = "/tmp/nb_ext.defs.txt";
+  }
+  if (nonEmptyTds.length) {
+    cs.fs.writeFile("/tmp/nb_ext.typedefs.txt", nonEmptyTds.map((x) => x.replace(/\n+$/, "")).join("\n") + "\n");
+    tdsLine = "/tmp/nb_ext.typedefs.txt";
+  }
+  nbR2wUnlink(cs.fs, "/tmp/nb_mod.defs.txt");
+  nbR2wUnlink(cs.fs, "/tmp/nb_mod.retag.txt");
+  const { rc, output } = nbR2wCallTool(
+    cs, cs.scmMod, "r2wScmRun",
+    `/tmp/nb_mod.cfp\n/tmp/nb_mod.defs.txt\nboth\n${defsLine}\n${tdsLine}\n/tmp/nb_mod.retag.txt`
+  );
+  if (rc !== 0 || !cs.fs.analyzePath("/tmp/nb_mod.defs.txt").exists || !cs.fs.analyzePath("/tmp/nb_mod.retag.txt").exists) {
+    throw new Error(nbR2wCleanVmText(output) || "saplcomp_module mislukt");
+  }
+  return {
+    defsText: cs.fs.readFile("/tmp/nb_mod.defs.txt", { encoding: "utf8" }),
+    retagText: cs.fs.readFile("/tmp/nb_mod.retag.txt", { encoding: "utf8" }),
+  };
+}
+
+async function nbR2wEnsureSession() {
+  if (nbR2wSession) return { sessState: nbR2wSession, wasRestarted: false };
+  const assets = await nbR2wLoadAssets();
+  const sess = await maakSessie(assets.rt, {});
+  const baseMod = await sess.laadModule(assets.baseWasm, assets.baseMeta);
+  nbR2wSession = {
+    sess,
+    assets,
+    baseMod,
+    libs: new Map(),      // libPath -> { path, canon, lowPrefix, modHandle, defsText, typedefsText, funcSet, adtLines, adtNames }
+    units: new Map(),     // unitKey -> { key, cellIds, hash, modHandle, defsText, typedefsText, funcSet, defsMeta }
+    widgets: new Map(),   // tok -> { stepperRoot, modHandle }
+    mountedFiles: new Set(),
+    seq: 0,
+    runSeq: 0,
+    prevDefUnitKeys: [],
+  };
+  return { sessState: nbR2wSession, wasRestarted: true };
+}
+
+async function nbR2wWarm() {
+  await Promise.all([nbR2wEnsureSession(), nbR2wEnsureCompiler()]);
+}
+
+function nbR2wHashStr(s) {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function nbR2wCodeLines(source) {
+  return source.split("\n").filter((l) => l.trim() !== "" && !l.trim().startsWith("//"));
+}
+
+function nbR2wDefinedNames(source) {
+  const names = [];
+  for (const l of nbR2wCodeLines(source)) {
+    if (/^\s/.test(l) || /^(::|#|import |module )/.test(l)) continue;
+    const m = l.match(/^\(([^)\s]+)\)/) || l.match(/^([A-Za-z_][A-Za-z0-9_']*)/);
+    if (m && !names.includes(m[1])) names.push(m[1]);
+  }
+  return names;
+}
+
+const NB_R2W_KEYWORDS = new Set(["let", "in", "case", "if", "then", "else", "import", "as", "module", "nomatch", "try", "throw", "otherwise"]);
+
+function nbR2wProvidedNames(source) {
+  const names = new Set(nbR2wDefinedNames(source));
+  let global = false;
+  for (const l of nbR2wCodeLines(source)) {
+    if (/^#import\b/.test(l)) global = true;
+    const imp = l.match(/^import\s+"[^"]*"\s+as\s+([A-Z][A-Za-z0-9_]*)/);
+    if (imp) names.add(imp[1]);
+    const rec = l.match(/^::\s*([A-Z][A-Za-z0-9_]*)\s*=\s*\{([^}]*)\}?/);
+    if (rec) {
+      names.add(rec[1]);
+      for (const f of rec[2].split(",")) {
+        const m = f.trim().match(/^!?\s*([a-z_][A-Za-z0-9_']*)/);
+        if (m) { names.add(m[1]); names.add("set" + m[1][0].toUpperCase() + m[1].slice(1)); }
+      }
+    } else if (/^::/.test(l)) {
+      const rhs = l.split("=").slice(1).join("=");
+      for (const alt of rhs.split("|")) {
+        const c = alt.trim().match(/^([A-Z][A-Za-z0-9_]*)/);
+        if (c) names.add(c[1]);
+      }
+    }
+  }
+  for (const n of [...names]) {
+    const m = n.match(/^(?:render|show)_(.+)$/);
+    if (m) names.add(m[1]);
+  }
+  return { names, global };
+}
+
+function nbR2wReferencedNames(source) {
+  const stripped = source.replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/'(?:\\.|[^'\\])'/g, " ").replace(/\/\/.*$/gm, " ");
+  const refs = new Set();
+  for (const m of stripped.matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)) {
+    if (!NB_R2W_KEYWORDS.has(m[0])) refs.add(m[0]);
+  }
+  return refs;
+}
+
+function nbR2wCleanVmText(raw) {
+  return raw
+    .replace(/^[\s\S]*?execution started[^\n]*\r?\n?/, "")
+    .replace(/\r?\n?(res:|stop|Elapsed time:)[\s\S]*$/, "")
+    .replace(/^preprocess:\s*wrote[^\n]*\r?\n?/gm, "")
+    .trim();
+}
+
+function nbR2wCanonName(path, src) {
+  const m = (src || "").match(/^\s*module\s+([A-Z][A-Za-z0-9_]*)/m);
+  if (m) return m[1];
+  const base = path.split("/").pop().replace(/\.[^.]+$/, "");
+  return base ? base[0].toUpperCase() + base.slice(1) : "Mod";
+}
+
+function nbR2wParseNbInput(raw) {
+  const lines = raw.split("\n");
+  let mode = "any";
+  let defsAll = false;
+  let prune = false;
+  const defs = [];
+  const exprs = [];
+  const types = [];
+  let cur = null;
+  const flush = () => {
+    if (!cur) return;
+    const src = cur.lines.join("\n").replace(/\n+$/, "");
+    if (cur.kind === "def") defs.push({ cellId: cur.cellId, source: src });
+    else if (cur.kind === "expr") exprs.push({ cellId: cur.cellId, n: cur.n, source: src });
+    else if (cur.kind === "type") types.push({ cellId: cur.cellId, source: src });
+    cur = null;
+  };
+  for (const l of lines) {
+    let m;
+    if ((m = l.match(/^@@mode\s+(any|top)$/))) { flush(); mode = m[1]; continue; }
+    if (l === "@@defsall") { flush(); defsAll = true; continue; }
+    // @@prune: alleen de definitiecellen die de expressie-/typecellen van deze run
+    // (transitief) nodig hebben (per cel kiezen tussen JMVM en Wasm)
+    if (l === "@@prune") { flush(); prune = true; continue; }
+    if (/^@@values\b/.test(l)) { flush(); continue; }
+    if ((m = l.match(/^@@def\s+(\d+)$/))) { flush(); cur = { kind: "def", cellId: +m[1], lines: [] }; continue; }
+    if ((m = l.match(/^@@expr\s+(\d+)\s+(\d+)$/))) { flush(); cur = { kind: "expr", cellId: +m[1], n: +m[2], lines: [] }; continue; }
+    if ((m = l.match(/^@@type\s+(\d+)$/))) { flush(); cur = { kind: "type", cellId: +m[1], lines: [] }; continue; }
+    if (cur) cur.lines.push(l);
+  }
+  flush();
+  return { mode, defsAll, prune, defs, exprs, types };
+}
+
+function nbR2wExtractImports(source) {
+  const out = [];
+  const body = [];
+  for (const l of source.split("\n")) {
+    const m = l.match(/^\s*import\s+"([^"]+)"\s+as\s+([A-Z][A-Za-z0-9_]*)(.*)$/);
+    if (m) out.push({ path: m[1].replace(/^\//, ""), alias: m[2], rest: m[3] || "", line: l.trim() });
+    else body.push(l);
+  }
+  return { imports: out, body: body.join("\n") };
+}
+
+// Compileer .retag.txt (+ samengevoegde typedefs van afhankelijkheden) met tool_sapl2c
+// in nbR2wCompilerSession naar incrementeel Wasm (.mk.wasm of .mt.wasm + .json).
+// defsList: de defs van nb_base, bibliotheken en eerdere cellen; sapl2c krijgt ze als
+// ariteit van de externe namen (anders gaat `f 4` mis als f een CAF met een functie is)
+async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = []) {
+  const rtLines = retagText.split("\n").filter((l) => l.trim() !== "");
+  const adtsOut = [];
+  const seenType = new Set();
+  const addAdt = (l) => {
+    const key = l.split("=")[0].trim();
+    if (!seenType.has(key)) { seenType.add(key); adtsOut.push(l); }
+  };
+  // ::list altijd eerst, gevolgd door nb_base + geladen modules, daarna eigen ADT's
+  for (const l of allTypedefsList) if (l.startsWith("::list ")) addAdt(l);
+  for (const l of allTypedefsList) if (l.startsWith("::") && !l.startsWith("::__Char")) addAdt(l);
+  const fnLines = [];
+  for (const l of rtLines) {
+    if (l.startsWith("::")) addAdt(l);
+    else fnLines.push(l);
+  }
+  // Alleen ADT's die deze module noemt (plus ::list en de eigen ADT's): sapl2c maakt
+  // voor elke meegegeven ADT constructorfuncties (met t_/a_/s_-varianten); die van
+  // Display/Graphics/... staan al in nb_base. Scheelt ~500 wasm-functies per cel.
+  const fnTokens = new Set();
+  for (const l of fnLines) for (const m of l.replace(/'(?:\\.|[^'\\])'/g, " ").replace(/"(?:\\.|[^"\\])*"/g, " ").matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)) fnTokens.add(m[0]);
+  const ownAdts = new Set(rtLines.filter((l) => l.startsWith("::")).map((l) => l.split("=")[0].trim()));
+  const adtNoemd = (l) => {
+    const key = l.split("=")[0].trim();
+    if (key === "::list" || ownAdts.has(key)) return true;
+    const rhs = l.slice(l.indexOf("=") + 1);
+    return rhs.split("|").some((alt) => { const c = alt.trim().split(/\s+/)[0]; return c && fnTokens.has(c); });
+  };
+  const combined = adtsOut.filter(adtNoemd).concat(fnLines).join("\n") + "\n";
+  const cs = await nbR2wEnsureCompiler();
+  const doel = `/tmp/nb_uit.${mode}.wasm`;
+  cs.fs.writeFile("/tmp/nb_in.retag.txt", combined);
+  cs.fs.writeFile("/tmp/nb_s2c_ext.defs.txt", defsList.filter((x) => x && x.trim()).map((x) => x.replace(/\n+$/, "")).join("\n") + "\n");
+  nbR2wUnlink(cs.fs, doel);
+  nbR2wUnlink(cs.fs, "/tmp/nb_uit.json");
+  const { rc, output } = nbR2wCallTool(cs, cs.sapl2cMod, "r2wSapl2cRun", `/tmp/nb_in.retag.txt\n${doel}\n/tmp/nb_uit.json\n/tmp/nb_s2c_ext.defs.txt`);
+  let wasmBytes = null, meta = null;
+  if (rc === 0) {
+    try {
+      wasmBytes = cs.fs.readFile(doel);
+      meta = JSON.parse(cs.fs.readFile("/tmp/nb_uit.json", { encoding: "utf8" }));
+    } catch (_) {}
+  }
+  if (!wasmBytes || !meta) {
+    throw new Error(nbR2wCleanVmText(output) || "sapl2c leverde geen module");
+  }
+  // diagnose (alleen tests in Node zetten dit): wat ging er in en wat kwam eruit
+  if (typeof self.nbR2wDump === "function") self.nbR2wDump(combined, wasmBytes, meta);
+  const tW0 = performance.now();
+  const wasmMod = await WebAssembly.compile(wasmBytes);
+  nbR2wProfAdd("wasmCompile", performance.now() - tW0);
+  nbR2wProfAdd("wasmBytes", wasmBytes.length);
+  return { wasmMod, meta };
+}
+
+// Haalt alleen de eigen ADT's en functies (+ bereikbare driver-hulpfuncties) uit
+// driver.jmvm's uitvoer; wat al in `nb_base` of geladen bibliotheken zit vervalt.
+function nbR2wFilterCfp(cfpText, isLib, libCanon, dropPrefixes, dropFuncSet, dropAdtSet, dropAdtPrefixes = []) {
+  const lowCanon = libCanon ? (libCanon[0].toLowerCase() + libCanon.slice(1) + "__") : "";
+  const adts = [];
+  const fnMap = new Map();
+  const fnOrder = [];
+  for (const l of cfpText.split("\n")) {
+    const t = l.trim();
+    if (!t) continue;
+    if (t.startsWith("::")) {
+      const k = t.split("=")[0].trim();
+      if (/^::(?:list|List)\b/.test(k) || dropAdtSet.has(k)) continue;
+      if (dropAdtPrefixes.some((p) => k.startsWith(p))) continue;
+      if (isLib) {
+        if (k.startsWith(`::${libCanon}__`) || k.startsWith("::__Tuple")) adts.push(t);
+      } else {
+        adts.push(t);
+      }
+      continue;
+    }
+    const eq = t.indexOf(" =");
+    const sp = t.search(/[\s=]/);
+    const fn = sp > 0 ? t.slice(0, sp) : "";
+    if (fn && eq > 0) { fnMap.set(fn, t); fnOrder.push(fn); }
+  }
+  const isDropped = (fn) => {
+    if (dropFuncSet.has(fn) || fn.startsWith("__deepEq") || fn === "__deepNeq") return true;
+    for (const p of dropPrefixes) if (fn.startsWith(p)) return true;
+    return false;
+  };
+  const roots = [];
+  for (const fn of fnOrder) {
+    if (isLib) {
+      if (fn.startsWith(lowCanon) || fn.startsWith(`show_${libCanon}__`) || fn.startsWith(`render_${libCanon}__`) ||
+          fn.startsWith(`__fields_${libCanon}__`) || fn.startsWith(`__alts_${libCanon}__`)) {
+        roots.push(fn);
+      }
+    } else if (!isDropped(fn) && !/^__(?:lam|pat|zf|ap)\w/.test(fn)) {
+      // opgetilde hulpfuncties (__lam_/__pat_/__zf_/__apN) alleen als iets ze bereikt:
+      // de driver tilt ook de lambda's van geïmporteerde bibliotheken op (met een
+      // tag per run), en die zitten al in nb_base of de bibliotheekmodule
+      roots.push(fn);
+    }
+  }
+  const keep = new Set(roots);
+  const queue = [...roots];
+  while (queue.length) {
+    const fn = queue.shift();
+    const line = fnMap.get(fn);
+    if (!line) continue;
+    const rhs = line.slice(line.indexOf("=") + 1);
+    for (const m of rhs.matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)) {
+      const id = m[0];
+      if (!keep.has(id) && fnMap.has(id) && !isDropped(id)) {
+        keep.add(id);
+        queue.push(id);
+      }
+    }
+  }
+  const fnsOut = [];
+  for (const fn of fnOrder) if (keep.has(fn)) fnsOut.push(fnMap.get(fn));
+  return {
+    cfp: adts.concat(fnsOut).join("\n") + (adts.length || fnsOut.length ? "\n" : ""),
+    adts,
+    fnNames: fnsOut.map((l) => l.slice(0, l.search(/[\s=]/))),
+  };
+}
+
+function nbR2wExtContext(sessState, extraUnits = []) {
+  const { assets, libs } = sessState;
+  const defsList = [assets.baseDefsTxt];
+  const typedefsList = [assets.baseTypedefsTxt];
+  const dropPrefixes = ["display__", "graphics__"];
+  const dropAdtPrefixes = ["::Display__", "::Graphics__"];
+  const dropFuncs = new Set(assets.baseFuncs);
+  const dropAdts = new Set(assets.baseAdtNames);
+  const allAdtLines = [...assets.baseTypedefsTxt.split("\n").filter((l) => l.startsWith("::") && !l.startsWith("::__Char"))];
+  for (const lib of libs.values()) {
+    if (lib.defsText) defsList.push(lib.defsText);
+    if (lib.typedefsText) {
+      typedefsList.push(lib.typedefsText);
+      for (const l of lib.adtLines) allAdtLines.push(l);
+    }
+    dropPrefixes.push(lib.lowPrefix);
+    dropAdtPrefixes.push(`::${lib.canon}__`);
+    for (const fn of lib.funcSet) dropFuncs.add(fn);
+    for (const adt of lib.adtNames) dropAdts.add(adt);
+  }
+  for (const u of extraUnits) {
+    if (u.defsText) defsList.push(u.defsText);
+    if (u.typedefsText) {
+      typedefsList.push(u.typedefsText);
+      for (const l of u.typedefsText.split("\n")) if (l.startsWith("::")) allAdtLines.push(l);
+    }
+  }
+  return { defsList, typedefsList, dropPrefixes, dropAdtPrefixes, dropFuncs, dropAdts, allAdtLines };
+}
+
+async function nbR2wCompileCfpToMod(sessState, cfpSource, defsList, typedefsList, allAdtLines, isLib, libCanon) {
+  if (!cfpSource.trim()) {
+    return { modHandle: null, defsText: "", typedefsText: "", funcSet: new Set() };
+  }
+  const { assets, sess } = sessState;
+  const { defsText, retagText } = await nbR2wToolScmBoth(cfpSource, defsList, typedefsList);
+  const rtLines = retagText.split("\n");
+  const tdLines = rtLines.filter((l) => l.startsWith("::") && !l.startsWith("::__Char"));
+  const typedefsText = tdLines.join("\n") + (tdLines.length ? "\n" : "");
+  const funcSet = new Set(defsText.split("\n").map((l) => l.trim().split(/\s+/)[0]).filter(Boolean));
+  // Alleen functie- of type-dragende modules laden (bij enkel imports is niets te laden)
+  const hasFn = rtLines.some((l) => l.trim() && !l.startsWith("::"));
+  if (!hasFn && !tdLines.length) {
+    return { modHandle: null, defsText, typedefsText, funcSet };
+  }
+  const { wasmMod, meta } = await nbR2wRetagToWasm(retagText, allAdtLines, assets.mode, defsList);
+  const tL0 = performance.now();
+  const modHandle = await sess.laadModule(wasmMod, meta);
+  nbR2wProfAdd("laadModule", performance.now() - tL0);
+  return { modHandle, defsText, typedefsText, funcSet };
+}
+
+const NB_R2W_BUILTIN_LIBS = new Set(["lib/display.spp", "grafisch/graphics.cfp"]);
+
+async function nbR2wEnsureLibs(sessState, allImports) {
+  // Topologische volgorde van alle benodigde (niet-ingebouwde) bibliotheken
+  const seed = allImports.filter((im) => !NB_R2W_BUILTIN_LIBS.has(im.path));
+  if (!seed.length) return;
+  const header = seed.map((s) => `import "${s.path}" as T${s.alias}`).join("\n") + "\n";
+  const foundFiles = await collectSppImports(header);
+  const visiting = new Set(), visited = new Set(), order = [];
+  const visit = (rel) => {
+    if (NB_R2W_BUILTIN_LIBS.has(rel) || visited.has(rel)) return;
+    if (visiting.has(rel)) return;
+    visiting.add(rel);
+    const src = foundFiles["/" + rel] || "";
+    const { imports } = nbR2wExtractImports(src);
+    for (const sub of imports) visit(sub.path);
+    visiting.delete(rel);
+    visited.add(rel);
+    order.push({ path: rel, src });
+  };
+  for (const s of seed) visit(s.path);
+
+  for (const { path: rel, src } of order) {
+    if (sessState.libs.has(rel)) continue;
+    const canon = nbR2wCanonName(rel, src);
+    const lowPrefix = canon[0].toLowerCase() + canon.slice(1) + "__";
+    const tag = "L" + (++sessState.seq);
+    const preCfp = await nbR2wToolPreprocess(`import "${rel}" as Imp\n`, tag);
+    const ctx = nbR2wExtContext(sessState);
+    const flt = nbR2wFilterCfp(preCfp, true, canon, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
+    const compiled = await nbR2wCompileCfpToMod(sessState, flt.cfp, ctx.defsList, ctx.typedefsList, ctx.allAdtLines, true, canon);
+    sessState.libs.set(rel, {
+      path: rel,
+      canon,
+      lowPrefix,
+      modHandle: compiled.modHandle,
+      defsText: compiled.defsText,
+      typedefsText: compiled.typedefsText,
+      funcSet: compiled.funcSet,
+      adtLines: flt.adts,
+      adtNames: new Set(flt.adts.map((l) => l.split("=")[0].trim())),
+    });
+  }
+}
+
+function nbR2wBuildUnits(defCells, mode) {
+  const n = defCells.length;
+  const parsed = defCells.map((c) => ({ ...c, prov: nbR2wProvidedNames(c.source), refs: nbR2wReferencedNames(c.source) }));
+  if (mode === "top") {
+    return parsed.map((c, idx) => {
+      const deps = [];
+      for (let j = 0; j < idx; j++) {
+        const p = parsed[j].prov;
+        if (p.global || [...p.names].some((nm) => c.refs.has(nm))) deps.push(j);
+      }
+      return {
+        key: "t:" + c.cellId,
+        cells: [c],
+        cellIds: [c.cellId],
+        depUnitIdxs: deps,
+        unitIdx: idx,
+      };
+    });
+  }
+  // `any`: onderlinge afhankelijkheden -> Tarjan SCC -> topologische volgorde
+  const adj = Array.from({ length: n }, () => new Set());
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const p = parsed[j].prov;
+      if (p.global || [...p.names].some((nm) => parsed[i].refs.has(nm))) adj[i].add(j);
+    }
+  }
+  let idx = 0;
+  const indices = new Array(n).fill(-1), low = new Array(n).fill(0), onStack = new Array(n).fill(false), stack = [], sccs = [];
+  function strong(v) {
+    indices[v] = low[v] = idx++;
+    stack.push(v); onStack[v] = true;
+    for (const w of adj[v]) {
+      if (indices[w] === -1) { strong(w); low[v] = Math.min(low[v], low[w]); }
+      else if (onStack[w]) low[v] = Math.min(low[v], indices[w]);
+    }
+    if (low[v] === indices[v]) {
+      const comp = [];
+      while (true) { const w = stack.pop(); onStack[w] = false; comp.push(w); if (w === v) break; }
+      comp.sort((a, b) => a - b);
+      sccs.push(comp);
+    }
+  }
+  for (let i = 0; i < n; i++) if (indices[i] === -1) strong(i);
+  // Tarjan levert SCC's al in omgekeerde topologische volgorde (dependencies eerst!)
+  const sccOf = new Array(n);
+  sccs.forEach((comp, si) => comp.forEach((v) => { sccOf[v] = si; }));
+  return sccs.map((comp, si) => {
+    const deps = new Set();
+    for (const v of comp) for (const w of adj[v]) if (sccOf[w] !== si) deps.add(sccOf[w]);
+    const cells = comp.map((v) => parsed[v]);
+    return {
+      key: "u:" + cells.map((c) => c.cellId).join(","),
+      cells,
+      cellIds: cells.map((c) => c.cellId),
+      depUnitIdxs: [...deps].sort((a, b) => a - b),
+      unitIdx: si,
+    };
+  });
+}
+
+function nbR2wImportHeader(imports) {
+  const lines = [];
+  const seen = new Set();
+  const hasD = imports.some((im) => im.alias === "D" || im.path === "lib/display.spp");
+  const hasG = imports.some((im) => im.alias === "G" || im.path === "grafisch/graphics.cfp");
+  if (!hasD) { lines.push('import "lib/display.spp" as D'); seen.add('import "lib/display.spp" as D'); }
+  if (!hasG) { lines.push('import "grafisch/graphics.cfp" as G'); seen.add('import "grafisch/graphics.cfp" as G'); }
+  for (const im of imports) {
+    if (!seen.has(im.line)) { seen.add(im.line); lines.push(im.line); }
+  }
+  return lines.join("\n") + (lines.length ? "\n" : "");
+}
+
+function nbR2wParseTypeReport(report) {
+  const ok = new Map();
+  const err = new Map();
+  for (const l of (report || "").split("\n")) {
+    let m;
+    if ((m = l.match(/^([A-Za-z0-9_']+):\s*FOUT:\s*(.*)$/))) { err.set(m[1], m[2]); continue; }
+    if ((m = l.match(/^([A-Za-z0-9_']+)\s*::\s*(.*)$/))) { ok.set(m[1], m[2]); continue; }
+  }
+  return { ok, err };
+}
+
+async function nbR2wRun(input, onProgress) {
+  const tStart = performance.now();
+  let compileMs = 0, runMs = 0;
+  nbR2wProf = {};
+  const { sessState, wasRestarted } = await nbR2wEnsureSession();
+  const { sess, assets } = sessState;
+  const parsed = nbR2wParseNbInput(input);
+  const out = [];
+
+  // 1. Verzamel imports & databestanden uit het hele notebook
+  const allDefsSrc = parsed.defs.map((d) => d.source).join("\n");
+  const allExprsSrc = parsed.exprs.map((e) => e.source).join("\n");
+  const allCombinedSrc = allDefsSrc + "\n" + allExprsSrc;
+  const nbImps = nbR2wExtractImports(allDefsSrc).imports;
+  const impHeader = nbR2wImportHeader(nbImps);
+
+  const dataFiles = await collectDataFiles(allCombinedSrc);
+  for (const [vp, bytes] of Object.entries(dataFiles)) {
+    mkdirsFor(sess.m.FS, vp);
+    sess.m.FS.writeFile(vp, bytes);
+    sessState.mountedFiles.add(vp);
+  }
+
+  let tc0 = performance.now();
+  try {
+    await nbR2wEnsureLibs(sessState, nbImps);
+  } catch (err) {
+    compileMs += Math.round(performance.now() - tc0);
+    return { output: `@@error ${err.message}\n@@nbdone\n`, trapped: false, restarted: wasRestarted, saved: [], ms: { compile: compileMs, run: 0, prof: nbR2wProfOut() } };
+  }
+  compileMs += Math.round(performance.now() - tc0);
+
+  // tbl voor nbCellI: "<lowCanon> <Alias> ..."
+  const tblParts = [];
+  for (const im of nbImps) {
+    const lib = sessState.libs.get(im.path);
+    const canon = lib ? lib.canon : (im.path === "lib/display.spp" ? "Display" : im.path === "grafisch/graphics.cfp" ? "Graphics" : nbR2wCanonName(im.path, ""));
+    tblParts.push(canon[0].toLowerCase() + canon.slice(1), im.alias);
+  }
+  const tbl = tblParts.join(" ");
+
+  // 2. Definitiecellen ordenen, incrementeel hashen en compileren
+  const units = nbR2wBuildUnits(parsed.defs, parsed.mode);
+  const newKeys = new Set(units.map((u) => u.key));
+  for (const oldKey of [...sessState.units.keys()]) {
+    if (!newKeys.has(oldKey)) {
+      const oldU = sessState.units.get(oldKey);
+      if (oldU && oldU.modHandle) sess.schrijfModuleAf(oldU.modHandle);
+      sessState.units.delete(oldKey);
+    }
+  }
+
+  // @@prune: welke eenheden de expressie-/typecellen transitief nodig hebben
+  let needed = null;
+  if (parsed.prune) {
+    const refs = nbR2wReferencedNames(parsed.exprs.map((e) => e.source).concat(parsed.types.map((t) => t.source)).join("\n"));
+    needed = new Set();
+    const todo = [];
+    units.forEach((u, i) => {
+      if (u.cells.some((c) => c.prov.global || [...c.prov.names].some((nm) => refs.has(nm)))) { needed.add(i); todo.push(i); }
+    });
+    while (todo.length) for (const d of units[todo.pop()].depUnitIdxs) if (!needed.has(d)) { needed.add(d); todo.push(d); }
+  }
+  const prunedCells = new Set();
+  if (needed) units.forEach((u, i) => { if (!needed.has(i)) for (const c of u.cells) prunedCells.add(c.cellId); });
+
+  const activeUnits = []; // gecompileerde/geldige eenheden tot nu toe
+  const unitFailed = new Array(units.length).fill(false);
+  const brokenCells = new Set();
+  const unitHashes = new Array(units.length).fill("");
+  const definedGlobalNames = new Set();
+  const changedCellIds = new Set();
+
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (needed && !needed.has(i)) continue;
+    const depFailed = u.depUnitIdxs.some((d) => unitFailed[d]);
+    if (depFailed) {
+      unitFailed[i] = true;
+      for (const c of u.cells) {
+        brokenCells.add(c.cellId);
+        out.push(`@@deferror ${c.cellId} overgeslagen door fout in een cel waar deze van afhangt`);
+      }
+      const prev = sessState.units.get(u.key);
+      if (prev && prev.modHandle) sess.schrijfModuleAf(prev.modHandle);
+      sessState.units.delete(u.key);
+      continue;
+    }
+
+    // Check dubbele definities over eerdere eenheden heen
+    const ownNames = [];
+    let dupMsg = null;
+    for (const c of u.cells) {
+      for (const nm of nbR2wDefinedNames(c.source)) {
+        if (definedGlobalNames.has(nm)) { dupMsg = `'${nm}' is al in een eerdere cel gedefinieerd`; break; }
+        ownNames.push(nm);
+      }
+      if (dupMsg) break;
+    }
+    if (dupMsg) {
+      unitFailed[i] = true;
+      for (const c of u.cells) { brokenCells.add(c.cellId); out.push(`@@deferror ${c.cellId} ${dupMsg}`); }
+      const prev = sessState.units.get(u.key);
+      if (prev && prev.modHandle) sess.schrijfModuleAf(prev.modHandle);
+      sessState.units.delete(u.key);
+      continue;
+    }
+    for (const nm of ownNames) definedGlobalNames.add(nm);
+
+    const depHashPart = u.depUnitIdxs.map((d) => unitHashes[d]).join(",");
+    const fullHash = nbR2wHashStr(impHeader + "\n" + u.cells.map((c) => c.source).join("\n---\n") + "\n#" + depHashPart);
+    unitHashes[i] = fullHash;
+
+    const prev = sessState.units.get(u.key);
+    if (prev && prev.hash === fullHash && !parsed.mode.startsWith("force")) {
+      activeUnits.push(prev);
+      for (const c of u.cells) {
+        if (parsed.defsAll && prev.defsByCell && prev.defsByCell[c.cellId]) {
+          for (const d of prev.defsByCell[c.cellId]) out.push(`@@def ${c.cellId} ${d.name}${d.type ? " :: " + d.type : ""}`);
+        } else {
+          out.push(`@@defsame ${c.cellId}`);
+        }
+      }
+      continue;
+    }
+
+    // Hercompileren
+    const tcU0 = performance.now();
+    try {
+      const strippedBodies = u.cells.map((c) => nbR2wExtractImports(c.source).body).join("\n");
+      const tag = "D" + (++sessState.seq);
+      const preCfp = await nbR2wToolPreprocess(impHeader + strippedBodies + "\n", tag);
+      const ctx = nbR2wExtContext(sessState, activeUnits);
+      const flt = nbR2wFilterCfp(preCfp, false, null, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
+      const compiled = await nbR2wCompileCfpToMod(sessState, flt.cfp, ctx.defsList, ctx.typedefsList, ctx.allAdtLines, false, null);
+      if (prev && prev.modHandle) sess.schrijfModuleAf(prev.modHandle);
+      const stored = {
+        key: u.key,
+        cellIds: u.cellIds,
+        hash: fullHash,
+        modHandle: compiled.modHandle,
+        defsText: compiled.defsText,
+        typedefsText: compiled.typedefsText,
+        funcSet: compiled.funcSet,
+        defsByCell: {},
+      };
+      sessState.units.set(u.key, stored);
+      activeUnits.push(stored);
+      for (const c of u.cells) changedCellIds.add(c.cellId);
+    } catch (err) {
+      unitFailed[i] = true;
+      for (const c of u.cells) {
+        brokenCells.add(c.cellId);
+        out.push(`@@deferror ${c.cellId} ${err.message}`);
+      }
+      if (prev && prev.modHandle) sess.schrijfModuleAf(prev.modHandle);
+      sessState.units.delete(u.key);
+    }
+    compileMs += Math.round(performance.now() - tcU0);
+  }
+
+  // 3. Typechecking voor Bool-herkenning, @@def-typen, @@typewarn en @@type-cellen
+  const tcT0 = performance.now();
+  const validDefs = parsed.defs.filter((d) => !brokenCells.has(d.cellId) && !prunedCells.has(d.cellId));
+  const validDefSrc = '#import "lib/stdlib.cfp"\n#import "repl/stddyn.cfp"\n' + impHeader + validDefs.map((d) => nbR2wExtractImports(d.source).body).join("\n") + "\n";
+  const exprTypes = {};
+  const exprTcName = (n) => `__nb_tc_e_${n}`;
+  const typeTcName = (cid, k) => `__nb_tc_t_${cid}_${k}`;
+
+  if (parsed.exprs.length || parsed.types.length || changedCellIds.size || parsed.defsAll) {
+    const tcExtras = [];
+    for (const ec of parsed.exprs) {
+      const ind = ec.source.split("\n").map((l) => "  " + l).join("\n");
+      tcExtras.push(`${exprTcName(ec.n)} =\n${ind}`);
+    }
+    const typeCellItems = [];
+    for (const tc of parsed.types) {
+      const lines = tc.source.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("//"));
+      typeCellItems.push({ cellId: tc.cellId, lines });
+      lines.forEach((line, k) => { tcExtras.push(`${typeTcName(tc.cellId, k)} = ${line}`); });
+    }
+    let report = "";
+    try {
+      const r = await nbR2wToolTypecheck(validDefSrc + tcExtras.join("\n") + "\n", "/tmp/nb_tc.spp");
+      report = r.report || "";
+    } catch (_) {}
+    let { ok: tcOk, err: tcErr } = nbR2wParseTypeReport(report);
+    // Als één expressie- of typecel een syntaxfout had, viel de hele parse weg;
+    // val dan terug op defs-only + individueel checken zodat geldige cellen gewoon typen krijgen.
+    if (!tcOk.size && !tcErr.size && tcExtras.length) {
+      try {
+        const rDefs = await nbR2wToolTypecheck(validDefSrc, "/tmp/nb_tc_defs.spp");
+        const pd = nbR2wParseTypeReport(rDefs.report || "");
+        tcOk = pd.ok; tcErr = pd.err;
+      } catch (_) {}
+      for (const ec of parsed.exprs) {
+        const ind = ec.source.split("\n").map((l) => "  " + l).join("\n");
+        try {
+          const rOne = await nbR2wToolTypecheck(validDefSrc + `${exprTcName(ec.n)} =\n${ind}\n`, "/tmp/nb_tc_one.spp");
+          const pOne = nbR2wParseTypeReport(rOne.report || "");
+          if (pOne.ok.has(exprTcName(ec.n))) tcOk.set(exprTcName(ec.n), pOne.ok.get(exprTcName(ec.n)));
+        } catch (_) {}
+      }
+      for (const item of typeCellItems) {
+        for (let k = 0; k < item.lines.length; k++) {
+          const nm = typeTcName(item.cellId, k);
+          try {
+            const rOne = await nbR2wToolTypecheck(validDefSrc + `${nm} = ${item.lines[k]}\n`, "/tmp/nb_tc_t.spp");
+            const pOne = nbR2wParseTypeReport(rOne.report || "");
+            if (pOne.ok.has(nm)) tcOk.set(nm, pOne.ok.get(nm));
+            else if (pOne.err.has(nm)) tcErr.set(nm, pOne.err.get(nm));
+            else tcErr.set(nm, nbR2wCleanVmText(rOne.report || "") || "typefout");
+          } catch (e) { tcErr.set(nm, e.message); }
+        }
+      }
+    }
+
+    for (const d of validDefs) {
+      if (!changedCellIds.has(d.cellId) && !parsed.defsAll) continue;
+      const nms = nbR2wDefinedNames(d.source);
+      const metas = [];
+      for (const nm of nms) {
+        if (tcErr.has(nm)) out.push(`@@typewarn ${d.cellId} ${nm}: ${tcErr.get(nm)}`);
+        const ty = tcOk.get(nm) || "";
+        metas.push({ name: nm, type: ty });
+        out.push(`@@def ${d.cellId} ${nm}${ty ? " :: " + ty : ""}`);
+      }
+      // Bewaar in cache voor latere @@defsall
+      for (const u of activeUnits) if (u.cellIds.includes(d.cellId)) u.defsByCell[d.cellId] = metas;
+    }
+    for (const ec of parsed.exprs) exprTypes[ec.n] = tcOk.get(exprTcName(ec.n)) || "";
+    for (const item of typeCellItems) {
+      for (let k = 0; k < item.lines.length; k++) {
+        const nm = typeTcName(item.cellId, k);
+        if (tcOk.has(nm)) out.push(`@@typeok ${item.cellId} ${item.lines[k]} :: ${tcOk.get(nm)}`);
+        else out.push(`@@typeerr ${item.cellId} ${item.lines[k]} @@ ${tcErr.get(nm) || "typefout"}`);
+      }
+    }
+  }
+  compileMs += Math.round(performance.now() - tcT0);
+
+  if (onProgress && out.length) onProgress(out.join("\n") + "\n");
+
+  // 4. Expressiecellen compileren en uitvoeren
+  const runId = ++sessState.runSeq;
+  const ctx = nbR2wExtContext(sessState, activeUnits);
+  for (const ec of parsed.exprs) {
+    const tC0 = performance.now();
+    const fnGo = `__nb_expr_${ec.n}`;
+    const fnVal = `__nb_val_${ec.n}`;
+    const tok = `${runId}_${ec.cellId}`;
+    const ty = exprTypes[ec.n] || "";
+    const ind = ec.source.split("\n").map((l) => "  " + l).join("\n");
+    const cellSpp = `${impHeader}${fnVal} __dummy =\n${ind}\n${fnGo} = nbR2wExecCell ${ec.n} ${JSON.stringify(tbl)} ${JSON.stringify(tok)} ${JSON.stringify(ty)} (${fnVal} 0)\n`;
+    let compiled;
+    try {
+      const tag = "E" + (++sessState.seq);
+      const preCfp = await nbR2wToolPreprocess(cellSpp, tag);
+      const flt = nbR2wFilterCfp(preCfp, false, null, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
+      compiled = await nbR2wCompileCfpToMod(sessState, flt.cfp, ctx.defsList, ctx.typedefsList, ctx.allAdtLines, false, null);
+    } catch (err) {
+      compileMs += Math.round(performance.now() - tC0);
+      const errOut = `@@begin ${ec.n}\n${err.message}\n`;
+      out.push(errOut.trimEnd());
+      if (onProgress) onProgress(errOut);
+      continue;
+    }
+    compileMs += Math.round(performance.now() - tC0);
+
+    const tR0 = performance.now();
+    sess.output(); // drain
+    if (onProgress) onProgress(`@@begin ${ec.n}\n`);
+    let rRoot;
+    try {
+      rRoot = sess.call(compiled.modHandle, fnGo, []);
+    } catch (err) {
+      runMs += Math.round(performance.now() - tR0);
+      const partial = sess.output().join("\n");
+      if (partial) { out.push(partial); if (onProgress) onProgress(partial + "\n"); }
+      nbR2wSession = null;
+      return { output: out.join("\n") + (out.length ? "\n" : ""), trapped: true, restarted: true, saved: [], ms: { compile: compileMs, run: runMs, prof: nbR2wProfOut() } };
+    }
+    runMs += Math.round(performance.now() - tR0);
+    const cellOut = sess.output().join("\n");
+    if (cellOut) {
+      out.push(cellOut);
+      if (onProgress) onProgress(cellOut + "\n");
+    }
+    if (/^@@interactive$/m.test(cellOut)) {
+      for (const [oldTok, oldW] of [...sessState.widgets.entries()]) {
+        if (oldTok.endsWith(`_${ec.cellId}`)) {
+          if (oldW.stepperRoot) sess.rootFree(oldW.stepperRoot);
+          if (oldW.modHandle) sess.schrijfModuleAf(oldW.modHandle);
+          sessState.widgets.delete(oldTok);
+        }
+      }
+      sessState.widgets.set(tok, { stepperRoot: rRoot, modHandle: compiled.modHandle });
+    } else {
+      sess.rootFree(rRoot);
+      if (compiled.modHandle) sess.schrijfModuleAf(compiled.modHandle);
+    }
+  }
+  sess.ruimOp();
+  out.push("@@nbdone");
+  return { output: out.join("\n") + "\n", trapped: false, restarted: wasRestarted, saved: [], ms: { compile: compileMs, run: runMs, prof: nbR2wProfOut() } };
+}
+
+// == Engine "auto": per cel kiezen tussen JMVM en Wasm (28 november 2026) ==
+// docs/2026-11-28_per_cel_jmvm_wasm_plan.md. De JMVM draait alles behalve de
+// hete expressiecellen; die draait r2w (met @@prune: alleen de definities die
+// ze nodig hebben). De blokken @@begin n .. @@end n van r2w komen in de uitvoer
+// van de JMVM; elke cel houdt zijn eigen n (de worker filtert de invoer zelf),
+// dus de pagina merkt niets. Heet wordt een cel die op de JMVM langer dan
+// NB_AUTO_DREMPEL_MS rekende (of een interactieve cel die per stap langer dan
+// NB_AUTO_TIK_MS nodig had), of met `// @wasm` als eerste regel; nooit met
+// `// @jmvm` of met reflectie. Een hete cel die in r2w niet afmaakt draait
+// meteen nog eens op de JMVM; na een trap in r2w, of als de JMVM hem wel
+// afmaakt, gaat hij daarna niet meer naar r2w (ook niet met @wasm). Alleen in
+// de sessie onthouden (niet in het notebook).
+const NB_AUTO_DREMPEL_MS = 300;
+const NB_AUTO_TIK_MS = 8;
+const nbAuto = {
+  hot: new Set(),       // cel-id's die naar r2w gaan
+  noWasm: new Set(),    // cel-id's die in r2w faalden en op de JMVM niet
+  tokEngine: new Map(), // sleutel van een interactieve cel -> "r2w"
+  tokCell: new Map(),   // sleutel -> cel-id
+};
+const NB_AUTO_REFLECTIE = /lookup\s*"@|\btypeId\b|\bfuncAddr\b|\bcodehash\b|@meta:/;
+
+// de invoer in blokken: een kopregel (@@...) met de regels erna
+function nbAutoBlocks(input) {
+  const blocks = [];
+  for (const l of input.split("\n")) {
+    if (/^@@/.test(l)) blocks.push({ head: l, lines: [] });
+    else if (blocks.length) blocks[blocks.length - 1].lines.push(l);
+    else blocks.push({ head: "", lines: [l] });
+  }
+  return blocks;
+}
+const nbAutoText = (blocks) => blocks.map((b) => [b.head, ...b.lines].filter((x, i) => i > 0 || x !== "").join("\n")).join("\n").replace(/\n*$/, "\n");
+
+function nbAutoWil(cellId, src) {
+  const eerste = (src.split("\n").find((l) => l.trim() !== "") || "").trim();
+  if (/^\/\/\s*@jmvm\b/.test(eerste)) return false;
+  if (NB_AUTO_REFLECTIE.test(src) || nbAuto.noWasm.has(cellId)) return false;
+  if (/^\/\/\s*@wasm\b/.test(eerste)) return true;
+  return nbAuto.hot.has(cellId);
+}
+
+// uit een uitvoer de blokken @@begin n .. @@end n van de nummers in `ns`;
+// een blok zonder @@end telt als niet afgemaakt
+function nbAutoTake(output, ns) {
+  const got = new Map();
+  let cur = null;
+  for (const l of output.split("\n")) {
+    const b = l.match(/^@@begin (\d+)$/), e = l.match(/^@@end (\d+)$/);
+    if (b && ns.has(+b[1])) { cur = { n: +b[1], lines: [l], ended: false }; got.set(cur.n, cur); continue; }
+    if (cur) {
+      cur.lines.push(l);
+      if (e && +e[1] === cur.n) { cur.ended = true; cur = null; }
+      else if (/^@@(begin \d+|nbdone)$/.test(l)) { cur.lines.pop(); cur = null; }
+    }
+  }
+  return got;
+}
+
+// sleutels van interactieve cellen in een blok (de regel na @@interactive)
+function nbAutoToks(lines) {
+  const toks = [];
+  lines.forEach((l, i) => { if (l === "@@interactive" && lines[i + 1]) toks.push(lines[i + 1].split(/\s+/)[0]); });
+  return toks;
+}
+
+function nbAutoMerge(jOutput, extra) {
+  const lines = jOutput.split("\n");
+  const at = lines.lastIndexOf("@@nbdone");
+  const add = extra.flatMap((b) => b.lines);
+  if (at >= 0) lines.splice(at, 0, ...add); else lines.push(...add);
+  return lines.join("\n");
+}
+
+async function nbAutoRun(input, onProgress) {
+  const blocks = nbAutoBlocks(input);
+  const exprs = [];   // { cellId, n, src, block }
+  for (const b of blocks) {
+    const m = b.head.match(/^@@expr (\d+) (\d+)$/);
+    if (m) exprs.push({ cellId: +m[1], n: +m[2], src: b.lines.join("\n"), block: b });
+  }
+  const hot = exprs.filter((e) => nbAutoWil(e.cellId, e.src));
+  const hotSet = new Set(hot.map((e) => e.block));
+  const modeLine = (blocks.find((b) => /^@@mode /.test(b.head)) || { head: "@@mode any" }).head;
+  const defBlocks = blocks.filter((b) => /^@@def /.test(b.head));
+
+  // 1. de JMVM: alles behalve de hete expressiecellen
+  const jInput = nbAutoText(blocks.filter((b) => !hotSet.has(b)));
+  const rJ = await nbRun(jInput, onProgress);
+  const nToCell = new Map(exprs.map((e) => [e.n, e.cellId]));
+  for (const [n, ms] of Object.entries(rJ.cellMs || {})) {
+    const c = nToCell.get(+n);
+    if (c !== undefined && ms > NB_AUTO_DREMPEL_MS) nbAuto.hot.add(c);
+  }
+  for (const [tok, eng] of [...nbAuto.tokEngine]) if (eng === "r2w") nbAuto.tokEngine.delete(tok);
+  const jTaken = nbAutoTake(rJ.output, new Set(exprs.filter((e) => !hotSet.has(e.block)).map((e) => e.n)));
+  for (const [n, b] of jTaken) for (const t of nbAutoToks(b.lines)) nbAuto.tokCell.set(t, nToCell.get(n));
+  const result = { output: rJ.output, trapped: rJ.trapped, restarted: rJ.restarted, saved: rJ.saved || [], cellMs: rJ.cellMs,
+                   auto: { wasm: [], fallback: [], hot: [] }, ms: null };
+  if (!hot.length || rJ.trapped) { result.auto.hot = [...nbAuto.hot]; return result; }
+
+  // 2. r2w: alleen de hete cellen, met de definities die ze nodig hebben
+  const wInput = nbAutoText([{ head: modeLine, lines: [] }, { head: "@@prune", lines: [] }, ...defBlocks, ...hot.map((e) => e.block)]);
+  let rW;
+  try { rW = await nbR2wRun(wInput, null); }
+  catch (err) { rW = { output: "", trapped: true, restarted: true }; nbR2wSession = null; }
+  const hotNs = new Set(hot.map((e) => e.n));
+  const wTaken = nbAutoTake(rW.output || "", hotNs);
+  const klaar = [], terug = [];
+  for (const e of hot) {
+    const b = wTaken.get(e.n);
+    if (b && b.ended) klaar.push(b); else terug.push(e);
+  }
+  for (const b of klaar) {
+    for (const t of nbAutoToks(b.lines)) { nbAuto.tokEngine.set(t, "r2w"); nbAuto.tokCell.set(t, nToCell.get(b.n)); }
+  }
+  // 3. terugvallen: wat r2w niet afmaakte, op de JMVM (de definities zijn er al)
+  const extra = [...klaar];
+  if (terug.length) {
+    const fInput = nbAutoText([{ head: modeLine, lines: [] }, ...defBlocks, ...terug.map((e) => e.block)]);
+    const rF = await nbRun(fInput, null);
+    const fTaken = nbAutoTake(rF.output, new Set(terug.map((e) => e.n)));
+    // alleen de eerste cel die r2w niet afmaakte kan de oorzaak zijn; de cellen
+    // erna draaiden na een trap gewoon niet
+    const schuldig = terug.reduce((a, e) => (a && a.n < e.n ? a : e), null);
+    for (const e of terug) {
+      const b = fTaken.get(e.n);
+      if (!b) continue;
+      extra.push(b);
+      // na een trap (heap of stack vol in r2w; de JMVM vangt dat per cel) altijd, na een
+      // gewone fout alleen als de JMVM de cel wel afmaakt
+      if (e === schuldig && (b.ended || rW.trapped)) nbAuto.noWasm.add(e.cellId);
+      for (const t of nbAutoToks(b.lines)) nbAuto.tokCell.set(t, e.cellId);
+    }
+    if (rF.trapped) result.trapped = true;
+  }
+  if (onProgress && extra.length) onProgress(extra.flatMap((b) => b.lines).join("\n") + "\n");
+  result.output = nbAutoMerge(rJ.output, extra.sort((a, b) => a.n - b.n));
+  result.restarted = result.restarted || !!rW.restarted;
+  result.ms = rW.ms || null;
+  result.auto = { wasm: klaar.map((b) => nToCell.get(b.n)), fallback: terug.map((e) => e.cellId), hot: [...nbAuto.hot] };
+  return result;
+}
+
+// een gebeurtenis van een interactieve cel naar de engine die hem draait; duurt
+// een stap op de JMVM langer dan NB_AUTO_TIK_MS, dan wordt de cel heet (bij de
+// volgende run, als de cel opnieuw start)
+async function nbAutoMsg(tok, event) {
+  if (nbAuto.tokEngine.get(tok) === "r2w") return nbR2wMsg(tok, event);
+  const t0 = performance.now();
+  const r = await nbMsg(tok, event);
+  const c = nbAuto.tokCell.get(tok);
+  if (c !== undefined && /^tick\b/.test(event) && performance.now() - t0 > NB_AUTO_TIK_MS) nbAuto.hot.add(c);
+  return r;
+}
+
+async function nbR2wMsg(tok, event) {
+  if (!nbR2wSession) return { trapped: false, output: "@@error de Wasm-sessie is niet actief\n", saved: [] };
+  const w = nbR2wSession.widgets.get(tok);
+  if (!w) return { trapped: false, output: "@@error interactieve cel niet meer actief\n", saved: [] };
+  const { sess, baseMod } = nbR2wSession;
+  sess.output();
+  let evRoot = 0;
+  try {
+    evRoot = sess.rootString(event);
+    const nextRoot = sess.call(baseMod, "nbR2wStep", [w.stepperRoot, evRoot]);
+    sess.rootFree(evRoot); evRoot = 0;
+    sess.rootFree(w.stepperRoot);
+    w.stepperRoot = nextRoot;
+    const text = sess.output().join("\n");
+    return { trapped: false, output: text ? text + "\n" : "", saved: [] };
+  } catch (err) {
+    if (evRoot) try { sess.rootFree(evRoot); } catch (_) {}
+    nbR2wSession = null;
+    const text = sess.output().join("\n");
+    return { trapped: true, output: text ? text + "\n" : "", saved: [] };
+  }
+}
+
 /**
  * Handle messages from the UI thread
  */
 self.onmessage = async function (e) {
   const msg = e.data;
+  // lui geladen JMVM (INIT met lazyJmvm): eerst laden als dit bericht hem nodig heeft
+  if (jmvmLazyData && !jmvmModule && needsJmvm(msg)) {
+    try { await ensureJmvm(); }
+    catch (err) { console.error("JMVM laden mislukt: " + err.message); }
+  }
   switch (msg.type) {
     case "INIT":
       await initEngine(msg);
@@ -2123,11 +3390,22 @@ self.onmessage = async function (e) {
     case "NB_RUN":
       nbQueued(async () => {
         try {
-          for (const v of msg.values || []) nbValueStore.set(v.path, v.bytes);
-          const r = await nbRun(msg.input, (text) => postMessage({ type: "NOTEBOOK_PROGRESS", id: msg.id, text }));
-          postMessage({ type: "NB_RESULT", id: msg.id, success: true, output: r.output, trapped: r.trapped, restarted: r.restarted, saved: r.saved || [] });
+          if (msg.engine === "r2w") {
+            const r = await nbR2wRun(msg.input, (text) => postMessage({ type: "NOTEBOOK_PROGRESS", id: msg.id, text }));
+            postMessage({ type: "NB_RESULT", id: msg.id, success: true, engine: "r2w", output: r.output, trapped: r.trapped, restarted: r.restarted, saved: r.saved || [], ms: r.ms });
+          } else if (msg.engine === "auto") {
+            for (const v of msg.values || []) nbValueStore.set(v.path, v.bytes);
+            const r = await nbAutoRun(msg.input, (text) => postMessage({ type: "NOTEBOOK_PROGRESS", id: msg.id, text }));
+            postMessage({ type: "NB_RESULT", id: msg.id, success: true, engine: "auto", output: r.output, trapped: r.trapped, restarted: r.restarted, saved: r.saved || [], cellMs: r.cellMs, ms: r.ms, auto: r.auto });
+          } else {
+            for (const v of msg.values || []) nbValueStore.set(v.path, v.bytes);
+            const r = await nbRun(msg.input, (text) => postMessage({ type: "NOTEBOOK_PROGRESS", id: msg.id, text }));
+            postMessage({ type: "NB_RESULT", id: msg.id, success: true, output: r.output, trapped: r.trapped, restarted: r.restarted, saved: r.saved || [], cellMs: r.cellMs });
+          }
         } catch (err) {
-          rsInstance = null;
+          if (msg.engine === "r2w") nbR2wSession = null;
+          else if (msg.engine === "auto") { rsInstance = null; nbR2wSession = null; }
+          else rsInstance = null;
           postMessage({ type: "NB_RESULT", id: msg.id, success: false, error: err.message });
         }
       });
@@ -2136,7 +3414,8 @@ self.onmessage = async function (e) {
     case "NB_MSG":
       nbQueued(async () => {
         try {
-          const r = await nbMsg(msg.tok, msg.event);
+          const r = msg.engine === "r2w" ? await nbR2wMsg(msg.tok, msg.event)
+            : msg.engine === "auto" ? await nbAutoMsg(msg.tok, msg.event) : await nbMsg(msg.tok, msg.event);
           postMessage({ type: "NB_MSG_RESULT", id: msg.id, success: true, output: r.output, trapped: r.trapped, saved: r.saved || [] });
         } catch (err) {
           postMessage({ type: "NB_MSG_RESULT", id: msg.id, success: false, error: err.message });
@@ -2150,8 +3429,30 @@ self.onmessage = async function (e) {
     // Geen antwoord; mislukt het, dan begint de eerste run gewoon vers.
     case "NB_WARM":
       nbQueued(async () => {
-        try { await nbRun("@@mode any\n"); } catch (_) { rsInstance = null; }
+        if (msg.engine === "r2w" || (msg.engine === "auto" && nbAuto.hot.size)) {
+          try { await nbR2wWarm(); } catch (_) { nbR2wSession = null; }
+        }
+        if (msg.engine !== "r2w") {
+          try { await nbRun("@@mode any\n"); } catch (_) { rsInstance = null; }
+        }
       });
+      break;
+
+    case "NB_RESET":
+      if (msg.engine === "r2w") {
+        nbR2wSession = null;
+      } else if (msg.engine === "auto") {
+        // de sessies opnieuw; welke cellen heet zijn blijft (dat is kennis over de cellen)
+        nbR2wSession = null;
+        rsInstance = null;
+        rsJournal = [];
+        nbAuto.tokEngine.clear();
+        nbAuto.tokCell.clear();
+      } else {
+        rsInstance = null;
+        rsJournal = [];
+      }
+      if (msg.id !== undefined) postMessage({ type: "NB_RESET_DONE", id: msg.id, success: true });
       break;
 
     case "RSAPL_SAVE":

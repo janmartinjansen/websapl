@@ -100,6 +100,7 @@
     body.hide-code .cell:hover .cell-body, body.hide-code .cell.focus .cell-body { border-color: transparent; }
     .cell.stale .out { opacity: .45; }
     .cell.stale .gutter::after { content: " •"; color: var(--accent); }
+    .cell[data-engine="wasm"] .gutter::before { content: "⚡"; color: var(--accent); }
     .table-wrap { overflow-x: auto; max-width: 100%; }
     .out table { border-collapse: collapse; font-size: 13px; font-family: var(--font-mono); margin: 2px 0; }
     .out th, .out td { border: 1px solid var(--border); padding: 3px 10px; text-align: right; }
@@ -191,6 +192,8 @@
         <option value="notebooks/taal_bouwen.spp">Een eigen taal bouwen</option>
         <option value="notebooks/waarden_bewaren.spp">Waarden bewaren</option>
         <option value="notebooks/vm_metingen.spp">Metingen aan VM en compiler</option>
+        <option value="notebooks/wasm_snelheid.spp">WebAssembly: snelheid en diepe recursie</option>
+        <option value="notebooks/wasm_simulatie.spp">WebAssembly: interactieve 2D-simulatie</option>
         <option value="notebooks/haskell_lite.spp">Haskell lite</option>
         <optgroup label="Presentaties">
           <option value="top2026/presentatie.spp">TOP Software, 26 November 2026 (English, in progress)</option>
@@ -201,6 +204,11 @@
       </select>
       <label class="btn" title="Een .spp-notebook openen">Openen<input type="file" id="file-open" accept=".spp,.txt" /></label>
       <button id="btn-save" title="Opslaan als .spp">Opslaan</button>
+      <select id="sel-engine" title="Uitvoeringsmotor voor notebookcellen (JMVM of gecompileerd WebAssembly)">
+        <option value="jmvm">Engine: JMVM</option>
+        <option value="r2w">Engine: Wasm (r2w)</option>
+        <option value="auto">Engine: Auto (JMVM + Wasm per cel)</option>
+      </select>
       <select id="sel-order" title="Mag een cel een definitie uit een latere cel gebruiken? (wordt in het notebook bewaard)">
         <option value="any">in elke volgorde</option>
         <option value="top">van boven naar beneden</option>
@@ -270,6 +278,9 @@
     // ./rs-driver-proces) en lc_repl native via /api/notebook/*, met de
     // repo-root als werkmap, en gaan openen en opslaan naar echte bestanden.
     const SERVER = new URLSearchParams(location.search).get("engine") === "server";
+    // auto: per cel JMVM of Wasm (docs/2026-11-28_per_cel_jmvm_wasm_plan.md)
+    const ENGINES = ["jmvm", "r2w", "auto"];
+    let currentEngine = SERVER ? "server" : (ENGINES.includes(new URLSearchParams(location.search).get("engine")) ? new URLSearchParams(location.search).get("engine") : "jmvm");
     const STORE_KEY = SERVER ? "workbench_notebook" : "websapl_notebook";
     const TIMEOUT_MS = 30000;
     const el = (id) => document.getElementById(id);
@@ -297,6 +308,8 @@
       if (fileLbl) { fileLbl.title = "Open a .spp notebook"; setLabelText(fileLbl, "Open"); }
       el("btn-save").textContent = "Save";
       el("btn-save").title = "Save as .spp";
+      const eng = el("sel-engine");
+      if (eng) eng.title = "Execution engine for code cells (JMVM or compiled WebAssembly)";
       const order = el("sel-order");
       order.title = "May a cell use a definition from a later cell? (saved in the notebook)";
       if (order.options[0]) order.options[0].textContent = "any order";
@@ -370,6 +383,13 @@
     }
 
     // ---- worker ---------------------------------------------------------
+    let warmed = false;
+    function warmWhenReady() {
+      if (warmed || !worker || !ready || !loaded) return;
+      warmed = true;
+      worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+    }
+
     function startWorker() {
       if (SERVER) {
         ready = true;
@@ -388,7 +408,9 @@
           ready = true; el("btn-run").disabled = false;
           // Alvast de REPL en de uitvoerlaag laden (de worker zet een run
           // daarachter in de rij); de eerste run doet dan alleen de cellen.
-          worker.postMessage({ type: "NB_WARM" });
+          // Pas als ook het notebook er is: zijn instelling engine= bepaalt
+          // welke engine opwarmt (op r2w wordt de JMVM dan niet geladen).
+          warmWhenReady();
           // Na een tijdslimiet blijft zichtbaar dat de vorige run gestopt is.
           setStatus((el("status").textContent === "gestopt" || el("status").textContent === "stopped") ? "gestopt (engine opnieuw klaar)" : "klaar");
           // ?run=1: na het laden één keer alles uitvoeren (demo-links,
@@ -409,7 +431,10 @@
         }
         if (m.id !== undefined && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
       };
-      worker.postMessage({ type: "INIT" });
+      // lazyJmvm: de JMVM pas laden als een bericht hem nodig heeft (een notebook
+      // op engine r2w heeft hem niet nodig; anders laadt het opwarmen hem meteen)
+      warmed = false;
+      worker.postMessage({ type: "INIT", lazyJmvm: true });
     }
 
     async function serverCall(msg) {
@@ -495,13 +520,18 @@
       const t0 = performance.now();
       let n = 0;
       try {
+        lastNbMs = null;
         if (exprT.size || defT.length || typeT.size) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT); }
         if (lcT) { n += 1; await runLc(); }
         lastHsRoute = "";
         if (hsT) { n += 1; await runHs(); }
         const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "waarde" : "waarden"} teruggezet` : "")
           + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
-        setStatus(`klaar (${Math.round(performance.now() - t0)} ms, ${targets.size === cells.length ? "alles" : targets.size + " cel" + (targets.size === 1 ? "" : "len")}${rest})`);
+        const nWasm = currentEngine === "auto" && lastAuto ? lastAuto.wasm.length : 0;
+        const tijdTxt = currentEngine === "r2w" && lastNbMs
+          ? `Wasm: ${lastNbMs.compile} ms comp., ${lastNbMs.run} ms run`
+          : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ${nWasm} ${nWasm === 1 ? "cel" : "cellen"} in Wasm` : "");
+        setStatus(`klaar (${tijdTxt}, ${targets.size === cells.length ? "alles" : targets.size + " cel" + (targets.size === 1 ? "" : "len")}${rest})`);
       } catch (err) {
         showBanner(err.message);
         for (const i of targets) if (cells[i] && cells[i].output && cells[i].output.pending) cells[i].output = { notRun: true };
@@ -522,7 +552,7 @@
       progressText = "";
       currentGen = gen;
       lastRestored = 0;
-      const msg = { type: "NB_RUN", input: gen.input };
+      const msg = { type: "NB_RUN", input: gen.input, engine: currentEngine };
       if (!SERVER && vdir && !valuesInWorker.has(vdir)) msg.values = await valuesLoad(vdir);
       let r;
       try {
@@ -581,7 +611,17 @@
       });
       const banner = [p.error, p.loose].filter(Boolean).join("\n");
       if (banner) showBanner(banner);
+      if (r.ms) lastNbMs = r.ms;
+      // auto: welke cellen in Wasm draaiden (⚡ in de kantlijn)
+      lastAuto = r.auto || null;
+      for (const e of gen.exprCells) {
+        const o = cells[e.cell].output;
+        if (o) o.engine = lastAuto && lastAuto.wasm.includes(e.cell) ? "wasm" : (lastAuto && lastAuto.fallback.includes(e.cell) ? "terug" : "");
+      }
     }
+
+    let lastNbMs = null;
+    let lastAuto = null;
 
     // ---- bewaarde waarden (fase F, docs/2026-10-23_waarden_bewaren_plan.md) --
     // Na een run bewaart de REPL elke uitgerekende `=:`-waarde; in een
@@ -813,6 +853,12 @@
         const c = cells[+row.dataset.index];
         const out = row.querySelector(".out");
         if (c) row.classList.toggle("stale", !!c.stale);
+        if (c) {
+          const eng = (c.output && c.output.engine) || "";
+          row.dataset.engine = eng;
+          const g = row.querySelector(".gutter");
+          if (g) g.title = eng === "wasm" ? "deze cel draaide in WebAssembly (engine auto)" : eng === "terug" ? "deze cel lukte niet in WebAssembly en draaide op de JMVM" : "";
+        }
         if (c && out) fillOutput(out, c);
       });
       sweepWidgets();
@@ -1101,7 +1147,7 @@
       }
       w.busy = true;
       const t = performance.now();
-      call({ type: "NB_MSG", tok: w.tok, event: ev }, TIMEOUT_MS).then((r) => {
+      call({ type: "NB_MSG", tok: w.tok, event: ev, engine: currentEngine }, TIMEOUT_MS).then((r) => {
         w.busy = false;
         widgetResult(w, r, performance.now() - t);
       }, (err) => {
@@ -1396,9 +1442,20 @@
       el("chk-hide-code").checked = !!settings.hideCode;
       document.body.classList.toggle("hide-code", !!settings.hideCode);
       applyStyle();
+      // engine= uit het notebook, tenzij ?engine= in de adresbalk staat
+      if (!SERVER && !new URLSearchParams(location.search).get("engine")) {
+        const eng = settings.engine || "jmvm";
+        if (eng !== currentEngine) {
+          currentEngine = eng;
+          if (el("sel-engine")) el("sel-engine").value = eng;
+          stopAllWidgets("engine gewijzigd");
+          if (warmed && worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+        }
+      }
       fileName = name || "notebook.spp";
       save(); renderAll(); hideBanner();
       loaded = true;
+      warmWhenReady();
       if (!presentStarted) {
         presentStarted = true;
         // ?presenteer=1: meteen presenteren, bij #dia=n op die dia.
@@ -1620,6 +1677,7 @@
       if (t === "gestopt") return "stopped";
       if (t === "gestopt (engine opnieuw klaar)") return "stopped (engine ready)";
       if (t === "volgorde gewijzigd: voer opnieuw uit") return "order changed: run again";
+      if (t === "engine gewijzigd: voer opnieuw uit") return "engine changed: run again";
       if (t === "opslaan mislukt") return "save failed";
       if (t.startsWith("opgeslagen: ")) return "saved: " + t.slice("opgeslagen: ".length);
       const cellM = t.match(/^cel \[(\d+)\] bezig…$/);
@@ -1652,6 +1710,27 @@
     el("btn-present-theme").addEventListener("click", toggleTheme);
     el("btn-present-full").addEventListener("click", toggleFullscreen);
     el("btn-present-exit").addEventListener("click", () => setPresent(false));
+    if (el("sel-engine")) {
+      if (SERVER) el("sel-engine").style.display = "none";
+      else {
+        el("sel-engine").value = currentEngine;
+        el("sel-engine").addEventListener("change", (e) => {
+          currentEngine = ENGINES.includes(e.target.value) ? e.target.value : "jmvm";
+          // gaat mee in het notebook (engine=wasm|auto), net als de volgorde
+          if (currentEngine === "jmvm") delete settings.engine; else settings.engine = currentEngine;
+          save();
+          const u = new URL(location.href);
+          if (currentEngine === "jmvm") u.searchParams.delete("engine");
+          else u.searchParams.set("engine", currentEngine);
+          history.replaceState(null, "", u.pathname + u.search + u.hash);
+          stopAllWidgets("engine gewijzigd: voer de cel opnieuw uit");
+          for (const c of cells) if (c.output) c.stale = true;
+          renderOutputs();
+          if (worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+          setStatus("engine gewijzigd: voer opnieuw uit");
+        });
+      }
+    }
     el("sel-order").addEventListener("change", (e) => {
       settings.order = e.target.value;
       save();

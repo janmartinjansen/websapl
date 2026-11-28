@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sapl-app (WebAssembly)</title>
+<!--
+  Een losse app uit een vooraf vertaald notebook (websapl/tools/build_r2w_app.js):
+  alleen de runtime van retag2wasm (rt.wasm), nb_base en de modules van de app.
+  Geen worker, geen JMVM, geen compiler. Plan: docs/2026-11-28_top_app_lader_plan.md.
+    apps/app.html?app=wasm_simulatie
+-->
+<style>
+  :root { color-scheme: light; }
+  body { background: #fff; font: 15px/1.5 system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; color: #1d1d1f; }
+  .md h1 { font-size: 1.6em; margin: .2em 0; }
+  .cel { margin: 12px 0; }
+  .cel pre { background: #f5f5f7; padding: 6px 10px; border-radius: 6px; overflow-x: auto; }
+  .cel pre.err { color: #b00020; }
+  .cel canvas { width: 100%; max-width: 560px; aspect-ratio: 1; display: block; border: 1px solid #ddd; border-radius: 6px; }
+  .cel table { border-collapse: collapse; } .cel td, .cel th { border: 1px solid #ccc; padding: 3px 10px; }
+  .widget:focus { outline: 2px solid #4a7cff; outline-offset: 4px; border-radius: 6px; }
+  #status { color: #666; font-size: 13px; }
+</style>
+<script src="../js/marked.min.js"></script>
+<script src="../js/notebook_core.js?v=20261128"></script>
+<script src="../js/graphics_renderer.js?v=20260926_modtag"></script>
+<script src="../engine/r2w/rt.js"></script>
+<script src="../engine/r2w/r2w_laad.js"></script>
+</head>
+<body>
+<div id="status">laden…</div>
+<div id="app"></div>
+<script>
+"use strict";
+const NB = window.SaplNotebook;
+const el = (t, cls, txt) => { const e = document.createElement(t); if (cls) e.className = cls; if (txt !== undefined) e.textContent = txt; return e; };
+
+// mk (staartaanroepen) of mt (trampoline, Safari): dezelfde keuze als de worker
+function kiesSmaak() {
+  const ua = navigator.userAgent || "";
+  const safari = /Safari/.test(ua) && !/Chrome|Chromium|Edg|Firefox|Android/.test(ua);
+  let tail = false;
+  try {   // een module met return_call valideren
+    tail = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,6,1,4,0,18,0,11]));
+  } catch (_) {}
+  return !tail || safari ? "mt" : "mk";
+}
+async function compileer(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(url + " niet gevonden");
+  try { return await WebAssembly.compileStreaming(res.clone()); } catch (_) { return WebAssembly.compile(await res.arrayBuffer()); }
+}
+
+function tekenBlokken(doel, blokken) {
+  for (const b of blokken) {
+    if (b.kind === "graphics") {
+      const cv = el("canvas"); doel.appendChild(cv);
+      requestAnimationFrame(() => { (cv._r = cv._r || new SaplGraphicsRenderer(cv)).renderOutput(b.content); });
+    } else if (b.kind === "markdown") { const d = el("div", "md"); d.innerHTML = marked.parse(b.content); doel.appendChild(d); }
+    else if (b.kind === "table") {
+      const t = el("table");
+      for (const rij of b.content.split("\n")) { const tr = el("tr"); for (const v of rij.split("\t")) tr.appendChild(el("td", "", v)); t.appendChild(tr); }
+      doel.appendChild(t);
+    } else doel.appendChild(el("pre", "", b.content));
+  }
+}
+
+(async () => {
+  const naam = new URLSearchParams(location.search).get("app") || "wasm_simulatie";
+  const t0 = performance.now();
+  const app = await (await fetch(`${naam}/app.json`)).json();
+  document.title = app.titel;
+  const smaak = kiesSmaak();
+  const deel = app[smaak];
+  // 1. runtime en nb_base, 2. de modules van de app in laadvolgorde
+  const rt = { create: maak_rt, module: await compileer("../engine/r2w/rt.wasm") };
+  const sess = await maakSessie(rt, {});
+  const [baseMod, baseMeta, ...mods] = await Promise.all([
+    compileer(`../engine/r2w/nb_base.${smaak}.wasm`),
+    fetch(`../engine/r2w/nb_base.${smaak}.json`).then((r) => r.json()),
+    ...deel.modules.map((m) => compileer(`${naam}/${m.wasm}`)),
+  ]);
+  const base = await sess.laadModule(baseMod, baseMeta);
+  const handles = [];
+  for (let i = 0; i < mods.length; i++) handles.push(await sess.laadModule(mods[i], deel.modules[i].meta));
+  const tLaden = performance.now() - t0;
+
+  // de uitvoer van een cel of stap: de blokken van de (enige) cel erin
+  const blokkenVan = (tekst) => { const c = Object.values(NB.parseOutput(tekst).cells)[0]; return c ? (c.blocks || []) : [{ kind: "text", content: tekst }]; };
+  const root = document.getElementById("app");
+  let tRun = 0;
+  for (const item of app.items) {
+    if (item.md !== undefined) { const d = el("div", "md"); d.innerHTML = marked.parse(item.md); root.appendChild(d); continue; }
+    const c = deel.cells.find((x) => x.cell === item.cell);
+    const vak = el("div", "cel"); root.appendChild(vak);
+    const tr0 = performance.now();
+    sess.output();
+    let wortel;
+    try { wortel = sess.call(handles[c.mod], c.fn, []); }
+    catch (err) { vak.appendChild(el("pre", "err", "gestopt: " + err.message)); continue; }
+    const blokken = blokkenVan(sess.output().join("\n"));
+    tRun += performance.now() - tr0;
+    if (!blokken.length || blokken[0].kind !== "interactive") { tekenBlokken(vak, blokken); sess.rootFree(wortel); continue; }
+    // interactief: het model (wortel) gaat met elke gebeurtenis door nbR2wStep van nb_base
+    const info = NB.parseInteractive(blokken[0].content);
+    const w = el("div", "widget"); w.tabIndex = 0; vak.appendChild(w);
+    const beeld = (bl) => { w.innerHTML = ""; tekenBlokken(w, bl.slice(1)); };
+    beeld(blokken);
+    let stepper = wortel, stop = false;
+    const stap = (ev) => {
+      if (stop) return;
+      const e = sess.rootString(ev);
+      try {
+        sess.output();
+        const volgende = sess.call(base, "nbR2wStep", [stepper, e]);
+        sess.rootFree(stepper); stepper = volgende;
+        const bl = blokkenVan(sess.output().join("\n"));
+        if (bl.length && bl[0].kind === "interactive") beeld(bl); else if (bl.length) tekenBlokken(w, bl);
+      } catch (err) { stop = true; w.appendChild(el("pre", "err", "gestopt: " + err.message)); }
+      finally { sess.rootFree(e); }
+    };
+    w.addEventListener("click", (e) => {
+      w.focus();
+      const cv = w.querySelector("canvas");
+      const p = cv && cv._r ? cv._r.getEventPoint(e) : { x: 0, y: 0 };
+      stap(NB.eventLine("click", p.x.toFixed(4), p.y.toFixed(4)));
+    });
+    w.addEventListener("keydown", (e) => { if (e.key.length === 1 || /^Arrow|Enter|Escape/.test(e.key)) { e.preventDefault(); stap(NB.eventLine("key", e.key)); } });
+    if (info && info.ms > 0) { const tStart = performance.now(); setInterval(() => stap(NB.eventLine("tick", String(Math.round(performance.now() - tStart)))), info.ms); }
+  }
+  document.getElementById("status").textContent =
+    `${app.titel} — WebAssembly (${smaak}), ${deel.modules.length} modules; laden ${Math.round(tLaden)} ms, cellen ${Math.round(tRun)} ms; geen JMVM, geen compiler`;
+  window.__app = { smaak, laden: tLaden, run: tRun, modules: deel.modules.length };
+})().catch((e) => { document.getElementById("status").textContent = "fout: " + e.message; console.error(e); });
+</script>
+</body>
+</html>

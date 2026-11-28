@@ -1,0 +1,114 @@
+//%% [markdown]
+// # WebAssembly-snelheid in het notebook (`?engine=r2w`)
+//
+// Kies rechtsboven **Engine: Wasm (r2w)** (of open `notebook.html?engine=r2w`) en
+// voer het notebook uit. Schakel daarna terug naar **Engine: JMVM** om het
+// verschil in rekentijd direct te vergelijken!
+//
+// Wat dit notebook laat zien:
+// 1. **Rekenkracht**: pure Sapl-functies als `fib`, priemgetallen en
+//    `nqueens` draaien in WebAssembly vele malen sneller dan geïnterpreteerd
+//    op de JMVM.
+// 2. **Diepe niet-staartrecursie**: elke cel draait in `r2w` op de groeiende
+//    eigen stack (`mk`/`mt`), zodat diepe recursie niet op de browserstack
+//    vastloopt.
+// 3. **Blijvende `=:`-waarden (CAF's)**: definitiecellen behouden hun
+//    uitgerekende module en `=:`-waarden zolang ze niet veranderen; bewerk
+//    alleen een expressiecel eronder en hij hergebruikt het resultaat in ~0 ms.
+// 4. **Zwaar grafisch rekenwerk**: een 40×40 Mandelbrot-raster met 48
+//    iteraties per pixel tekent vrijwel instantaan.
+//%%
+import "lib/list.spp" as L
+
+// 1. Recursieve Fibonacci
+fib !n = if (n <= 1) n (fib (n - 1) + fib (n - 2))
+
+// 2. Priemgetallen tellen via proefdeling
+heeftDeler !n !d =
+  if (d * d > n) False
+  (if (n % d == 0) True (heeftDeler n (d + 1)))
+
+isPriem !n = if (n < 2) False (if (heeftDeler n 2) False True)
+
+telPriemenAcc !k !lim !acc =
+  if (k > lim) acc
+  (telPriemenAcc (k + 1) lim (if (isPriem k) (acc + 1) acc))
+
+telPriemen !lim = telPriemenAcc 2 lim 0
+
+// 3. N-koninginnen (aantal oplossingen tellen)
+veilig !col !q !d qs = case qs
+  (Nil -> True)
+  (Cons r rest ->
+    if (r == q \/ (r + d == q) \/ (r - d == q)) False
+    (veilig col q (d + 1) rest))
+
+queensZoek !n !col !row qs =
+  if (col == n) 1
+  (if (row >= n) 0
+  ((if (veilig col row 1 qs) (queensZoek n (col + 1) 0 (Cons row qs)) 0)
+   + queensZoek n col (row + 1) qs))
+
+queens !n = queensZoek n 0 0 Nil
+//%%
+D.table ["Berekening", "Invoer", "Uitkomst"]
+  [ ["Fibonacci (recursief)", "n = 37", fib 37]
+  , ["Priemgetallen tellen", "tot 120000", telPriemen 120000]
+  , ["N-koninginnen", "n = 11", queens 11]
+  ]
+//%% [markdown]
+// ## Diepe niet-staartrecursie (eigen groeiende stack)
+//
+// `diepSom n = if (n <= 0) 0 (n + diepSom (n - 1))` bouwt `n` uitgestelde
+// optellingen op vóór de terugweg begint. Met `r2w` groeit de eigen stack
+// in het Wasm-geheugen automatisch mee (tot ver voorbij wat de JS-/C-stack
+// van de browser normaal toelaat).
+//%%
+diepSom !n = if (n <= 0) 0 (n + diepSom (n - 1))
+//%%
+diepSom 300000
+//%% [markdown]
+// ## Blijvende `=:`-CAF (gedeeld resultaat tussen cellen)
+//
+// `zwareSom` gebruikt `=:`: de eerste run rekent haar éénmalig uit in de
+// geladen Wasm-module. Pas gerust de expressiecel eronder aan (bijv. verander
+// `+ 1` in `+ 2`) en druk op `Shift+Enter`: de definitiecel krijgt
+// `@@defsame` en `zwareSom` wordt niet opnieuw berekend!
+//%%
+zwareSom =: telPriemen 120000 + fib 35
+//%%
+zwareSom + 1
+//%% [markdown]
+// ## Mandelbrot-raster (`G` + `D.picture`)
+//
+// 40×40 = 1600 gekleurde rechthoeken met tot 48 iteraties in drijvende-kommagetallen.
+//%%
+mandelIter !cx !cy !zx !zy !k !maxK =
+  if (k >= maxK) maxK
+  (let zx2 = zx * zx, zy2 = zy * zy in
+   if (zx2 + zy2 > 4.0) k
+   (mandelIter cx cy (zx2 - zy2 + cx) (2.0 * zx * zy + cy) (k + 1) maxK))
+
+mandelKleur !k !maxK =
+  if (k == maxK) 0
+  (let r = k % 6 in
+   if (r == 0) 1
+   (if (r == 1) 9
+   (if (r == 2) 3
+   (if (r == 3) 11
+   (if (r == 4) 14 12)))))
+
+mandelTegel !nx !ny !maxK !ix !iy =
+  let x0 = (0.0 - 2.1) + (itof ix / itof nx) * 2.9,
+      y0 = (0.0 - 1.3) + (itof iy / itof ny) * 2.6,
+      sx = (itof ix / itof nx) * 1.8 - 0.9,
+      sy = 0.9 - (itof iy / itof ny) * 1.8,
+      dx = 1.8 / itof nx,
+      dy = 1.8 / itof ny,
+      k = mandelIter x0 y0 0.0 0.0 0 maxK in
+  G.GraphRectangle (mandelKleur k maxK) (G.Pt sx (sy - dy)) (G.Pt (sx + dx) sy)
+
+mandelRaster !nx !ny =
+  [ mandelTegel nx ny 48 ix iy | iy <- L.range 0 (ny - 1), ix <- L.range 0 (nx - 1) ]
+//%%
+D.picture (mandelRaster 40 40)

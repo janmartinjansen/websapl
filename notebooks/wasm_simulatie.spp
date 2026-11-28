@@ -1,0 +1,119 @@
+//%% [instellingen] engine=wasm
+//%% [markdown]
+// # Interactieve 2D-simulatie in WebAssembly (`?engine=r2w`)
+//
+// **Conway's Game of Life** op een 24×24-rooster (576 cellen per stap) met
+// `D.animated` en `G`. In **Engine: Wasm (r2w)** tekent elke generatie
+// vloeiend binnen enkele milliseconden per gebeurtenis. Dit notebook opent
+// meteen op Wasm (`engine=wasm` in de instellingen); de JMVM wordt dan niet
+// geladen, tenzij je rechtsboven naar JMVM overschakelt.
+//
+// Bediening (klik eerst eenmaal in het plaatje voor toetsfocus):
+// - **Klik** op een cel: maak haar levend of dood
+// - **Spatie**: pauzeren / hervatten
+// - **`n`**: één generatie vooruit
+// - **`1` / `2` / `3`**: laad patroon (*Glider & Blinker*, *R-pentomino*, *Glider-kanon-kern / Pulsar-kruis*)
+// - **`r`**: begin opnieuw met het huidige patroon
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+
+rasterN = 24
+
+::Life = { !gen : Int, !loopt : Bool, !keuze : Int, !cellen : [Int] }
+
+isAan !x !y xs =
+  if (x < 0 \/ x >= rasterN \/ y < 0 \/ y >= rasterN) 0
+  (isAanAt (y * rasterN + x) xs)
+
+isAanAt !idx xs = case xs
+  (Nil -> 0)
+  (Cons c rest -> if (idx == 0) c (isAanAt (idx - 1) rest))
+
+zetCellen !x !y !idx xs = case xs
+  (Nil -> Nil)
+  (Cons c rest ->
+    if (idx == 0) (Cons (if (c == 0) 1 0) rest)
+    (Cons c (zetCellen x y (idx - 1) rest)))
+
+buren !x !y xs =
+  isAan (x - 1) (y - 1) xs + isAan x (y - 1) xs + isAan (x + 1) (y - 1) xs +
+  isAan (x - 1) y xs + isAan (x + 1) y xs +
+  isAan (x - 1) (y + 1) xs + isAan x (y + 1) xs + isAan (x + 1) (y + 1) xs
+
+volgendeCel !x !y xs =
+  let a = isAan x y xs,
+      b = buren x y xs in
+  if (a == 1) (if (b == 2 \/ b == 3) 1 0) (if (b == 3) 1 0)
+
+volgendeStap xs =
+  [ volgendeCel ix iy xs | iy <- L.range 0 (rasterN - 1), ix <- L.range 0 (rasterN - 1) ]
+
+heeftPunt !ix !iy pts = case pts
+  (Nil -> False)
+  (Cons p rest ->
+    if (L.head p == ix /\ L.head (L.tail p) == iy) True (heeftPunt ix iy rest))
+
+patroonPunten !keuze =
+  if (keuze == 1)
+    [ [2, 1], [3, 2], [1, 3], [2, 3], [3, 3]
+    , [13, 10], [14, 10], [15, 10]
+    , [10, 14], [11, 14], [10, 15], [11, 15]
+    ]
+  (if (keuze == 2)
+    [ [10, 8], [11, 8], [9, 9], [10, 9], [10, 10] ]
+    [ [8, 7], [9, 7], [10, 7], [8, 12], [9, 12], [10, 12]
+    , [6, 9], [6, 10], [12, 9], [12, 10]
+    ])
+
+maakPatroon !keuze =
+  let pts = patroonPunten keuze in
+  [ if (heeftPunt ix iy pts) 1 0 | iy <- L.range 0 (rasterN - 1), ix <- L.range 0 (rasterN - 1) ]
+
+lifeBegin = Life 0 True 2 (maakPatroon 2)
+
+lifeReset !keuze = Life 0 True keuze (maakPatroon keuze)
+
+klikNaarCel !coord !omgekeerd =
+  let norm = if omgekeerd ((0.85 - coord) / 1.7) ((coord + 0.85) / 1.7),
+      idx = ftoi (floor (norm * itof rasterN)) in
+  if (idx < 0) 0 (if (idx >= rasterN) (rasterN - 1) idx)
+
+lifeStap ev m = case ev
+  (D.Tick t ->
+    if (loopt m) (Life (gen m + 1) True (keuze m) (volgendeStap (cellen m))) m)
+  (D.Click x y ->
+    let ix = klikNaarCel x False,
+        iy = klikNaarCel y True in
+    Life (gen m) (loopt m) (keuze m) (zetCellen ix iy (iy * rasterN + ix) (cellen m)))
+  (D.Key k ->
+    if (k == " ") (Life (gen m) (loopt m == False) (keuze m) (cellen m))
+    (if (k == "n") (Life (gen m + 1) False (keuze m) (volgendeStap (cellen m)))
+    (if (k == "1") (lifeReset 1)
+    (if (k == "2") (lifeReset 2)
+    (if (k == "3") (lifeReset 3)
+    (if (k == "r") (lifeReset (keuze m)) m))))))
+  (_ -> m)
+
+telLevend xs = case xs (Nil -> 0) (Cons c rest -> c + telLevend rest)
+
+tekenCel !ix !iy !val =
+  let stap = 1.7 / itof rasterN,
+      x0 = (0.0 - 0.85) + itof ix * stap,
+      y1 = 0.85 - itof iy * stap,
+      kleur = if (val == 1) 10 8 in
+  G.GraphRectangle kleur (G.Pt (x0 + 0.005) (y1 - stap + 0.005)) (G.Pt (x0 + stap - 0.005) (y1 - 0.005))
+
+tekenRooster !idx xs = case xs
+  (Nil -> Nil)
+  (Cons v rest ->
+    let ix = idx % rasterN,
+        iy = idx / rasterN in
+    Cons (tekenCel ix iy v) (tekenRooster (idx + 1) rest))
+
+lifeBeeld m = D.column
+  [ D.text (T.concat ["Generatie ", T.showInt (gen m), " · levende cellen: ", T.showInt (telLevend (cellen m)), if (loopt m) " · loopt (spatie = pauze)" " · gepauzeerd (spatie = verder, n = stap)"])
+  , D.picture (tekenRooster 0 (cellen m))
+  ]
+//%%
+D.animated 80 lifeBegin lifeStap lifeBeeld
