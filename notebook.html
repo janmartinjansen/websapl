@@ -368,12 +368,14 @@
     if (SERVER) addEventListener("pagehide", () => navigator.sendBeacon("/api/notebook/close", JSON.stringify({ tab: TAB })));
 
     let cells = [];          // [{ kind, source, output: {…} | null }]
+    let notebookGen = 0;
     let settings = { order: "any" };   // NB.parseSettings; gaat mee in het bestand
     let fileName = "notebook.spp";
     let worker = null;
     let ready = false;
     let running = false;
     let autoRan = false;
+    let pendingRunAll = false;
     let seq = 0;
     const pending = new Map();
     let progressText = "";   // NOTEBOOK_PROGRESS van de lopende run
@@ -385,6 +387,7 @@
     // worker door de tijdslimiet.
     let loaded = false;
     function maybeAutoRun() {
+      if (pendingRunAll && ready && loaded && !running) { pendingRunAll = false; runAll(); return; }
       if (autoRan || !ready || !loaded || running) return;
       if (new URLSearchParams(location.search).get("run") !== "1") return;
       autoRan = true;
@@ -431,6 +434,7 @@
         // Tussentijdse uitvoer van een notebookrun: bewaren, en tonen welke
         // cel bezig is (geen antwoord op de call zelf).
         if (m.type === "NOTEBOOK_PROGRESS") {
+          if (!currentGen || currentGen._nbGen !== notebookGen) return;
           progressText += m.text;
           const begins = [...progressText.matchAll(/^@@begin (\d+)$/gm)];
           const last = begins.length ? +begins[begins.length - 1][1] : 0;
@@ -506,6 +510,7 @@
     async function runCells(targets) {
       if (!ready || running) return;
       running = true;
+      const myGen = notebookGen;
       el("btn-run").disabled = true;
       hideBanner();
       const exprT = new Set(), typeT = new Set(), defT = [];
@@ -530,72 +535,89 @@
       let n = 0;
       try {
         lastNbMs = null;
-        if (exprT.size || defT.length || typeT.size) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT); }
-        if (lcT) { n += 1; await runLc(); }
+        if (exprT.size || defT.length || typeT.size) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT, myGen); }
+        if (myGen === notebookGen && lcT) { n += 1; await runLc(myGen); }
         lastHsRoute = "";
-        if (hsT) { n += 1; await runHs(); }
-        const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "waarde" : "waarden"} teruggezet` : "")
-          + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
-        const nWasm = currentEngine === "auto" && lastAuto ? lastAuto.wasm.length : 0;
-        const tijdTxt = currentEngine === "r2w" && lastNbMs
-          ? `Wasm: ${lastNbMs.compile} ms comp., ${lastNbMs.run} ms run`
-          : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ⚡ ${nWasm} ${nWasm === 1 ? "cel" : "cellen"} in Wasm` : "");
-        setStatus(`klaar (${tijdTxt}, ${targets.size === cells.length ? "alles" : targets.size + " cel" + (targets.size === 1 ? "" : "len")}${rest})`);
+        if (myGen === notebookGen && hsT) { n += 1; await runHs(myGen); }
+        if (myGen === notebookGen) {
+          const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "waarde" : "waarden"} teruggezet` : "")
+            + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
+          const nWasm = currentEngine === "auto" && lastAuto ? lastAuto.wasm.length : 0;
+          const tijdTxt = currentEngine === "r2w" && lastNbMs
+            ? `Wasm: ${lastNbMs.compile} ms comp., ${lastNbMs.run} ms run`
+            : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ⚡ ${nWasm} ${nWasm === 1 ? "cel" : "cellen"} in Wasm` : "");
+          setStatus(`klaar (${tijdTxt}, ${targets.size === cells.length ? "alles" : targets.size + " cel" + (targets.size === 1 ? "" : "len")}${rest})`);
+        }
       } catch (err) {
-        showBanner(err.message);
-        for (const i of targets) if (cells[i] && cells[i].output && cells[i].output.pending) cells[i].output = { notRun: true };
-        setStatus("gestopt");
+        if (myGen === notebookGen) {
+          showBanner(err.message);
+          for (const i of targets) if (cells[i] && cells[i].output && cells[i].output.pending) cells[i].output = { notRun: true };
+          setStatus("gestopt");
+        }
       }
-      renderOutputs();
       running = false;
       el("btn-run").disabled = !ready;
+      if (myGen !== notebookGen) {
+        if (pendingRunAll && ready) { pendingRunAll = false; runAll(); return; }
+        if (ready) setStatus(SERVER ? "klaar (lokale tools)" : "klaar");
+        return;
+      }
+      renderOutputs();
+      if (pendingRunAll && ready) { pendingRunAll = false; runAll(); return; }
       if (formRunQueued !== null) { const k = formRunQueued; formRunQueued = null; runCell(k); }
     }
 
     // De notebookmodus van de REPL in Sapl: het hele notebook als `:nb`-
     // invoer; de engine compileert zelf alleen wat veranderde, typeert de
     // expressiecellen (Bool als True/False) en zet elke cel in een eigen try.
-    async function runProgram(exprT, defT, typeT) {
+    async function runProgram(exprT, defT, typeT, myGen) {
       const vdir = valuesDir();
       const gen = NB.generateNbInput(cells, new Set([...exprT, ...typeT]), settings.order, vdir);
+      gen._nbGen = myGen;
       progressText = "";
       currentGen = gen;
       lastRestored = 0;
       const msg = { type: "NB_RUN", input: gen.input, engine: currentEngine };
-      if (!SERVER && vdir && !valuesInWorker.has(vdir)) msg.values = await valuesLoad(vdir);
+      if (!SERVER && vdir && !valuesInWorker.has(vdir)) {
+        msg.values = await valuesLoad(vdir);
+        if (myGen !== notebookGen) return;
+      }
       let r;
       try {
         r = await call(msg, TIMEOUT_MS);
       } catch (err) {
+        if (myGen !== notebookGen) return;
         stopAllWidgets("de engine is opnieuw gestart: voer de cel opnieuw uit");
         const parsed = NB.parseNbOutput(progressText);
         let hung = false;
         for (const e of gen.exprCells) {
+          if (!cells[e.cell]) continue;
           const res = parsed.cells[e.n];
           if (res && res.ended) cells[e.cell].output = { blocks: res.blocks };
           else if (res && !hung) { hung = true; cells[e.cell].output = { error: `Geen resultaat binnen ${TIMEOUT_MS / 1000} s: deze cel bleef rekenen (een oneindige berekening?).` }; }
           else cells[e.cell].output = { notRun: true, afterStop: hung };
         }
-        for (const i of defT) cells[i].output = { def: true };
-        for (const i of typeT) cells[i].output = { notRun: true };
+        for (const i of defT) if (cells[i]) cells[i].output = { def: true };
+        for (const i of typeT) if (cells[i]) cells[i].output = { notRun: true };
         throw err;
       }
+      if (myGen !== notebookGen) return;
       // Een verse sessie (of een trap/tijdslimiet): de sleutels beginnen
       // opnieuw, dus geen enkel oud widget mag nog een gebeurtenis sturen.
       if (r.restarted || r.trapped || r.timedOut) stopAllWidgets("de engine is opnieuw gestart: voer de cel opnieuw uit");
       if (!r.success) {
         showBanner(r.error);
-        for (const e of gen.exprCells) cells[e.cell].output = { notRun: true };
-        for (const i of defT) cells[i].output = { notRun: true };
-        for (const i of typeT) cells[i].output = { notRun: true };
+        for (const e of gen.exprCells) if (cells[e.cell]) cells[e.cell].output = { notRun: true };
+        for (const i of defT) if (cells[i]) cells[i].output = { notRun: true };
+        for (const i of typeT) if (cells[i]) cells[i].output = { notRun: true };
         return;
       }
       const p = NB.parseNbOutput(r.output);
       if (!SERVER && vdir) { valuesInWorker.add(vdir); if (r.saved && r.saved.length) { valuesStoreSoon(r.saved); valuesFlush(); } }
       lastRestored = p.restored.length;
       for (const e of p.valueErrors) console.info(`waarde ${e.name}: ${e.error}`);
-      for (const i of defT) cells[i].output = { def: true, warnings: p.typeWarnings[i] || [], defs: p.defs[i] || (p.defsSame.includes(i) && cells[i].output && cells[i].output.defs) || [] };
-      for (const i of typeT) cells[i].output = { types: p.types[i] || [] };
+      for (const i of defT) if (cells[i]) cells[i].output = { def: true, warnings: p.typeWarnings[i] || [], defs: p.defs[i] || (p.defsSame.includes(i) && cells[i].output && cells[i].output.defs) || [] };
+      for (const i of typeT) if (cells[i]) cells[i].output = { types: p.types[i] || [] };
       // Alle definitiecellen gaan mee: een fout ook tonen bij een cel die
       // niet gekozen was (bv. die afhangt van de gewijzigde cel).
       for (const [i, msg] of Object.entries(p.defErrors)) if (+i >= 0 && cells[+i]) cells[+i].output = { error: msg };
@@ -611,6 +633,7 @@
         trapAt = last && !last.ended && last.error === NB.NO_MESSAGE ? k : k + 1;
       }
       gen.exprCells.forEach((e, j) => {
+        if (!cells[e.cell]) return;
         const res = p.cells[e.n];
         if (j === trapAt) cells[e.cell].output = { error: "De engine stopte in deze cel (bv. 1 / 0 in de browser). De volgende run bouwt het notebook opnieuw op." };
         else if (trapAt >= 0 && j > trapAt) cells[e.cell].output = { notRun: true, afterStop: true };
@@ -624,7 +647,7 @@
       // auto: welke cellen in Wasm draaiden (⚡ in de kantlijn)
       lastAuto = r.auto || null;
       for (const e of gen.exprCells) {
-        const o = cells[e.cell].output;
+        const o = cells[e.cell] && cells[e.cell].output;
         if (o) o.engine = lastAuto && lastAuto.wasm.includes(e.cell) ? "wasm" : (lastAuto && lastAuto.fallback.includes(e.cell) ? "terug" : "");
       }
     }
@@ -706,9 +729,10 @@
 
     addEventListener("pagehide", valuesFlush);
 
-    async function runLc() {
+    async function runLc(myGen) {
       const inp = NB.lcInput(cells);
       const r = await call({ type: "LC_RUN", stdin: inp.stdin }, TIMEOUT_MS);
+      if (myGen !== notebookGen) return;
       if (!r.success) { showBanner("lc_repl: " + r.error); return; }
       const byCell = NB.parseLcOutput(r.output, inp.lines);
       cells.forEach((c, i) => { if (c.kind === "lc") c.output = { lc: byCell[i] || [] }; });
@@ -719,21 +743,23 @@
     // De route van de laatste Haskell-run: "hlite" (de eigen front-end,
     // Haskell lite) of "microhs" (MicroHs, als Haskell lite iets nog niet kent).
     let lastHsRoute = "";
-    async function runHs() {
+    async function runHs(myGen) {
       const prog = NB.hsProgram(cells);
       const r = await call({ type: "HS_RUN", source: prog.source }, TIMEOUT_MS);
+      if (myGen !== notebookGen) return;
       lastHsRoute = r && r.route ? r.route : "";
       const alle = prog.cells.map((h) => h.cell);
-      if (!r.success) { alle.forEach((i) => { cells[i].output = { error: r.error }; }); return; }
+      if (!r.success) { alle.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return; }
       if (r.compileError) {
         const e = NB.hsCompileError(r.compileError, prog);
-        alle.forEach((i) => { cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+        alle.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
         if (e.cell === null) showBanner("Haskell: " + e.text);
         return;
       }
       const p = NB.parseHsOutput(r.output, r.stderr, prog);
       if (p.all) showBanner("Haskell: " + p.all);
       for (const i of alle) {
+        if (!cells[i]) continue;
         const o = p.cells[i] || { notRun: true };
         cells[i].output = o.error ? { hs: o.text || "", error: o.error } : o.defs ? null : o.notRun ? { notRun: true } : o.blocks ? { hs: o.text, hsBlocks: o.blocks } : { hs: o.text };
       }
@@ -1471,7 +1497,13 @@
     }
 
     // ---- bestanden ------------------------------------------------------
-    function load(text, name) {
+    function load(text, name, autoRun) {
+      notebookGen++;
+      pendingRunAll = !!autoRun;
+      formRunQueued = null;
+      lastAuto = null;
+      currentGen = null;
+      stopAllWidgets(null);
       cells = NB.parseNotebook(text).map((c) => ({ ...c, output: null }));
       settings = NB.parseSettings(text);
       el("sel-order").value = settings.order;
@@ -1485,14 +1517,13 @@
         if (eng !== currentEngine) {
           currentEngine = eng;
           if (el("sel-engine")) el("sel-engine").value = eng;
-          stopAllWidgets("engine gewijzigd");
-          if (warmed && worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+          if (!autoRun && warmed && worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
         }
       }
       fileName = name || "notebook.spp";
       save(); renderAll(); hideBanner();
       loaded = true;
-      warmWhenReady();
+      if (!(autoRun && ready && !running)) warmWhenReady();
       if (!presentStarted) {
         presentStarted = true;
         // ?presenteer=1: meteen presenteren, bij #dia=n op die dia.
@@ -1680,15 +1711,15 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
 
-    async function loadExample(path) {
+    async function loadExample(path, autoRun) {
       if (SERVER) {
         const res = await fetch("/api/file?path=" + encodeURIComponent(path));
         if (!res.ok) return showBanner("Notebook niet gevonden: " + path);
-        return load((await res.json()).content, path);
+        return load((await res.json()).content, path, autoRun);
       }
       const res = await fetch(path + "?v=" + Date.now());
       if (!res.ok) return showBanner("Voorbeeld niet gevonden: " + path);
-      load(await res.text(), path.split("/").pop());
+      load(await res.text(), path.split("/").pop(), autoRun);
     }
 
     // Workbench: alle notebooks onder notebooks/ in de keuzelijst.
@@ -1755,6 +1786,7 @@
       else {
         el("sel-engine").value = currentEngine;
         el("sel-engine").addEventListener("change", (e) => {
+          const hadRun = running || cells.some((c) => c.output);
           currentEngine = ENGINES.includes(e.target.value) ? e.target.value : "jmvm";
           // gaat mee in het notebook (engine=wasm|auto), net als de volgorde
           if (currentEngine === "jmvm") delete settings.engine; else settings.engine = currentEngine;
@@ -1766,8 +1798,22 @@
           stopAllWidgets("engine gewijzigd: voer de cel opnieuw uit");
           for (const c of cells) if (c.output) c.stale = true;
           renderOutputs();
-          if (worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
-          setStatus("engine gewijzigd: voer opnieuw uit");
+          if (hadRun) {
+            if (running) {
+              notebookGen++;
+              formRunQueued = null;
+              currentGen = null;
+              pendingRunAll = true;
+              setStatus("uitvoeren…");
+            } else if (ready) {
+              runAll();
+            } else {
+              pendingRunAll = true;
+            }
+          } else {
+            if (worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+            setStatus("engine gewijzigd: voer opnieuw uit");
+          }
         });
       }
     }
@@ -1799,7 +1845,7 @@
       u.searchParams.delete("engine");
       history.replaceState(null, "", u.pathname + u.search + u.hash);
     }
-    el("sel-example").addEventListener("change", (e) => { if (e.target.value) { clearUrlEngine(); loadExample(e.target.value); } e.target.value = ""; });
+    el("sel-example").addEventListener("change", (e) => { if (e.target.value) { clearUrlEngine(); loadExample(e.target.value, true); } e.target.value = ""; });
     el("file-open").addEventListener("change", async (e) => {
       const f = e.target.files[0];
       if (f) { clearUrlEngine(); load(await f.text(), f.name); }
