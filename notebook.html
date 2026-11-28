@@ -194,6 +194,7 @@
         <option value="notebooks/vm_metingen.spp">Metingen aan VM en compiler</option>
         <option value="notebooks/wasm_snelheid.spp">WebAssembly: snelheid en diepe recursie</option>
         <option value="notebooks/wasm_simulatie.spp">WebAssembly: interactieve 2D-simulatie</option>
+        <option value="notebooks/wasm_auto_animatie.spp">WebAssembly: auto-animatie (JMVM → Wasm)</option>
         <option value="notebooks/haskell_lite.spp">Haskell lite</option>
         <optgroup label="Presentaties">
           <option value="top2026/presentatie.spp">TOP Software, 26 November 2026 (English, in progress)</option>
@@ -301,6 +302,9 @@
       sel.innerHTML = [
         '<option value="">Notebooks\u2026</option>',
         '<option value="notebooks/examples_en.spp">Interactive Examples (Tour)</option>',
+        '<option value="notebooks/wasm_speed_en.spp">WebAssembly: Speed &amp; Deep Recursion</option>',
+        '<option value="notebooks/wasm_simulation_en.spp">WebAssembly: Interactive 2D Simulation</option>',
+        '<option value="notebooks/wasm_auto_animation_en.spp">WebAssembly: Auto-Switch Animation (JMVM \u2192 Wasm)</option>',
         '<option value="notebookdemo/presentatie.spp">Notebooks: the Killer App</option>',
         '<option value="top2026/presentatie.spp">TOP Software 2026 Presentation</option>'
       ].join("");
@@ -309,7 +313,10 @@
       el("btn-save").textContent = "Save";
       el("btn-save").title = "Save as .spp";
       const eng = el("sel-engine");
-      if (eng) eng.title = "Execution engine for code cells (JMVM or compiled WebAssembly)";
+      if (eng) {
+        eng.title = "Execution engine for code cells (JMVM or compiled WebAssembly)";
+        if (eng.options[2]) eng.options[2].textContent = "Engine: Auto (JMVM + Wasm per cell)";
+      }
       const order = el("sel-order");
       order.title = "May a cell use a definition from a later cell? (saved in the notebook)";
       if (order.options[0]) order.options[0].textContent = "any order";

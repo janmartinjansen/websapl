@@ -1,0 +1,82 @@
+//%% [instellingen] engine=auto
+//%% [markdown]
+// # Auto-engine animatie: automatisch van JMVM naar WebAssembly (`?engine=auto`)
+//
+// Dit notebook opent op **Engine: Auto (JMVM + Wasm per cel)**: lichte cellen
+// blijven op de JMVM, en zodra een animatie op de JMVM **meer dan 8 ms per tik**
+// kost, schakelt de engine **alleen die cel** bij de volgende herberekening
+// automatisch over naar **WebAssembly (`⚡` in de kantlijn)**.
+//
+// Zo zie je het gebeuren met deze draaiende **Julia-fractal**:
+// 1. Start op `resolutie = 8` (`64` vakjes): elke tik duurt ruim onder de `8 ms` —
+//    de animatie draait op de JMVM (nog géén `⚡`).
+// 2. Sleep de schuifbalk omhoog naar **`18`–`28`**: onder het plaatje zie je de
+//    rondgangtijd oplopen ruim boven `8 ms`, waardoor `engine=auto` de cel als
+//    *heet* markeert.
+// 3. Schuif de balk één tikje verder (of druk op `Shift+Enter`): alleen de
+//    animatiecel krijgt **`⚡`** en draait vanaf dat moment in Wasm (3–6× sneller
+//    per tik!), terwijl de schuifbalk en de telcel op de JMVM blijven.
+//
+// Bediening: **klik** in het plaatje om de hoek te kiezen ·
+// **Spatie** = pauze/verder · **`r`** = reset.
+//%%
+resolutie = 8
+//%%
+D.slider 6 28 resolutie
+//%%
+T.concat [T.showInt (resolutie * resolutie), " vakjes per beeld"]
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+
+::Julia = { !hoek : Float, !loopt : Bool }
+
+juliaBegin = Julia 0.0 True
+
+juliaStap ev m = case ev
+  (D.Tick dt ->
+    if (loopt m) (Julia (hoek m + 0.09) True) m)
+  (D.Click x y ->
+    Julia (atan2 y x) (loopt m))
+  (D.Key k ->
+    if (k == " ") (Julia (hoek m) (loopt m == False))
+    (if (k == "r") juliaBegin m))
+  (_ -> m)
+
+juliaIter !cx !cy !zx !zy !k !maxK =
+  if (k >= maxK) maxK
+  (let zx2 = zx * zx, zy2 = zy * zy in
+   if (zx2 + zy2 > 4.0) k
+   (juliaIter cx cy (zx2 - zy2 + cx) (2.0 * zx * zy + cy) (k + 1) maxK))
+
+juliaKleur !k !maxK =
+  if (k == maxK) 0
+  (let r = k % 6 in
+   if (r == 0) 1
+   (if (r == 1) 9
+   (if (r == 2) 3
+   (if (r == 3) 11
+   (if (r == 4) 14 12)))))
+
+juliaTegel !n !cx !cy !ix !iy =
+  let step = 1.8 / itof n,
+      x0 = (0.0 - 0.9) + itof ix * step,
+      y0 = 0.9 - itof iy * step,
+      zx = (0.0 - 1.05) + (itof ix + 0.5) / itof n * 2.1,
+      zy = 1.05 - (itof iy + 0.5) / itof n * 2.1,
+      k = juliaIter cx cy zx zy 0 160 in
+  G.GraphRectangle (juliaKleur k 160) (G.Pt x0 (y0 - step)) (G.Pt (x0 + step) y0)
+
+juliaVeld m =
+  let !n = resolutie,
+      !a = hoek m,
+      !cx = (0.0 - 0.35) + 0.35 * cos a,
+      !cy = 0.45 * sin a in
+  [ juliaTegel n cx cy ix iy | iy <- L.range 0 (n - 1), ix <- L.range 0 (n - 1) ]
+
+juliaBeeld m = D.column
+  [ D.text (T.concat ["Julia-fractal (", T.showInt resolutie, "x", T.showInt resolutie, if (loopt m) ") · loopt (spatie = pauze)" ") · gepauzeerd"])
+  , D.picture (juliaVeld m)
+  ]
+//%%
+D.animated 40 juliaBegin juliaStap juliaBeeld
