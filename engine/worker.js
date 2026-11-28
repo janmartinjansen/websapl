@@ -3178,12 +3178,12 @@ async function nbAutoRun(input, onProgress) {
 // een stap op de JMVM langer dan NB_AUTO_TIK_MS, dan wordt de cel heet (bij de
 // volgende run, als de cel opnieuw start)
 async function nbAutoMsg(tok, event) {
-  if (nbAuto.tokEngine.get(tok) === "r2w") return nbR2wMsg(tok, event);
+  if (nbAuto.tokEngine.get(tok) === "r2w") return { ...(await nbR2wMsg(tok, event)), engine: "wasm", hot: true };
   const t0 = performance.now();
   const r = await nbMsg(tok, event);
   const c = nbAuto.tokCell.get(tok);
   if (c !== undefined && /^tick\b/.test(event) && performance.now() - t0 > NB_AUTO_TIK_MS) nbAuto.hot.add(c);
-  return r;
+  return { ...r, engine: "jmvm", hot: c !== undefined && nbAuto.hot.has(c) };
 }
 
 async function nbR2wMsg(tok, event) {
@@ -3416,7 +3416,7 @@ self.onmessage = async function (e) {
         try {
           const r = msg.engine === "r2w" ? await nbR2wMsg(msg.tok, msg.event)
             : msg.engine === "auto" ? await nbAutoMsg(msg.tok, msg.event) : await nbMsg(msg.tok, msg.event);
-          postMessage({ type: "NB_MSG_RESULT", id: msg.id, success: true, output: r.output, trapped: r.trapped, saved: r.saved || [] });
+          postMessage({ type: "NB_MSG_RESULT", id: msg.id, success: true, output: r.output, trapped: r.trapped, saved: r.saved || [], engine: r.engine || "", hot: !!r.hot });
         } catch (err) {
           postMessage({ type: "NB_MSG_RESULT", id: msg.id, success: false, error: err.message });
         }

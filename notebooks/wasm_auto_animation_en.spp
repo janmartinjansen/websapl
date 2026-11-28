@@ -9,12 +9,13 @@
 //
 // Watch it switch on this rotating **Julia fractal**:
 // 1. It starts at `resolution = 8` (`64` tiles): each tick takes well under
-//    `8 ms`, so the animation runs on the JMVM (no `⚡` yet).
-// 2. Drag the slider up to **`18`–`28`**: the round-trip timing under the
-//    canvas rises well above `8 ms/tick`, marking this cell as *hot*.
+//    `8 ms`, so below the canvas you see `… ms/event · JMVM` (no `⚡` yet).
+// 2. Drag the slider up to **`18`–`24`**: the timing below the canvas rises
+//    above `8 ms/event` and shows `hot → next run: ⚡ Wasm`.
 // 3. Nudge the slider one more step (or press `Shift+Enter`): only the
-//    animation cell gets **`⚡`** and switches to Wasm (3–6× faster per tick!),
-//    while the slider and counter cell stay on the JMVM.
+//    animation cell gets **`⚡`** in the gutter and **`· ⚡ Wasm`** below the
+//    canvas, and switches to Wasm (3–6× faster per tick!), while the slider and
+//    counter cell stay on the JMVM.
 //
 // Controls: **click** inside the canvas to jump to that angle ·
 // **Space** = pause/resume · **`r`** = reset.
@@ -24,7 +25,7 @@ resolution = 8
 D.slider 6 28 resolution
 //%%
 T.concat [T.showInt (resolution * resolution), " tiles per frame"]
-//%%
+//%% [ingeklapt]
 import "lib/list.spp" as L
 import "lib/text.spp" as T
 

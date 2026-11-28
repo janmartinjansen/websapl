@@ -9,13 +9,13 @@
 //
 // Zo zie je het gebeuren met deze draaiende **Julia-fractal**:
 // 1. Start op `resolutie = 8` (`64` vakjes): elke tik duurt ruim onder de `8 ms` —
-//    de animatie draait op de JMVM (nog géén `⚡`).
-// 2. Sleep de schuifbalk omhoog naar **`18`–`28`**: onder het plaatje zie je de
-//    rondgangtijd oplopen ruim boven `8 ms`, waardoor `engine=auto` de cel als
-//    *heet* markeert.
+//    onder het plaatje staat `… ms per gebeurtenis · JMVM` (nog géén `⚡`).
+// 2. Sleep de schuifbalk omhoog naar **`18`–`24`**: de rondgangtijd onder het
+//    plaatje loopt op boven `8 ms` en meldt `heet → volgende run: ⚡ Wasm`.
 // 3. Schuif de balk één tikje verder (of druk op `Shift+Enter`): alleen de
-//    animatiecel krijgt **`⚡`** en draait vanaf dat moment in Wasm (3–6× sneller
-//    per tik!), terwijl de schuifbalk en de telcel op de JMVM blijven.
+//    animatiecel krijgt **`⚡`** in de kantlijn en **`· ⚡ Wasm`** onder het
+//    plaatje, en draait vanaf dat moment in Wasm (3–6× sneller per tik!),
+//    terwijl de schuifbalk en de telcel op de JMVM blijven.
 //
 // Bediening: **klik** in het plaatje om de hoek te kiezen ·
 // **Spatie** = pauze/verder · **`r`** = reset.
@@ -25,7 +25,7 @@ resolutie = 8
 D.slider 6 28 resolutie
 //%%
 T.concat [T.showInt (resolutie * resolutie), " vakjes per beeld"]
-//%%
+//%% [ingeklapt]
 import "lib/list.spp" as L
 import "lib/text.spp" as T
 
