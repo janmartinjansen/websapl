@@ -3745,7 +3745,7 @@ window.WEBSAPL_TREE = [
         "path": "lib/task.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 45311,
+        "size": 51732,
         "isBinary": false
       },
       {
@@ -3793,7 +3793,7 @@ window.WEBSAPL_TREE = [
         "path": "lib/ui.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 8035,
+        "size": 8437,
         "isBinary": false
       },
       {
@@ -3914,6 +3914,30 @@ window.WEBSAPL_TREE = [
         "type": "directory",
         "children": [
           {
+            "name": "index.spp",
+            "path": "notebooks/task/index.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2297,
+            "isBinary": false
+          },
+          {
+            "name": "itasks_basics.spp",
+            "path": "notebooks/task/itasks_basics.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 3712,
+            "isBinary": false
+          },
+          {
+            "name": "itasks_multiuser.spp",
+            "path": "notebooks/task/itasks_multiuser.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 4119,
+            "isBinary": false
+          },
+          {
             "name": "layout.spp",
             "path": "notebooks/task/layout.spp",
             "type": "file",
@@ -3926,7 +3950,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/location.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 2012,
+            "size": 2531,
             "isBinary": false
           },
           {
@@ -5724,7 +5748,7 @@ window.WEBSAPL_TREE = [
     "path": "notebook.html",
     "type": "file",
     "ext": ".html",
-    "size": 99444,
+    "size": 100369,
     "isBinary": false
   },
   {

@@ -1,0 +1,90 @@
+//%% [markdown]
+// # iTasks examples on the new TOP kernel (2): several users
+//
+// Two of the multi-user examples of the iTasks SDK (`Examples/
+// BasicAPIExamples/MultiUserExamples`): a chat, and planning a meeting date.
+// Each user is a live tab, the shared data is on the server
+// (`lib/task_sim.spp`). In both, the users send **events** to a share
+// (`K.send`) and the server applies them one after the other, so nobody's
+// message or answer gets lost.
+//%%
+import "lib/text.spp" as T
+import "lib/list.spp" as L
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+import "lib/task_sim.spp" as Sim
+//%% [markdown]
+// ## Chat
+//
+// The history is a share that takes `Say` events. Each user sees it and has
+// a message field with *Send*; after sending, the field starts again
+// (`K.forever`).
+//%%
+::ChatEvent = Say !who !text
+
+chat =: K.shareWithEvents "chat" (Sh.TList Sh.TStr) Nil chatHandle
+
+chatHandle ev msgs = case ev (Say w t -> if (T.isEmpty (T.trim t)) (K.Refused "an empty message") (K.Applied (L.append msgs [T.concat [w, ": ", t]])))
+
+historyText msgs = if (L.isEmpty msgs) "(no messages yet)" (T.join K.nl msgs)
+
+chatWith me =
+  K.both (K.viewSharedWith "Chat" historyText chat)
+         (K.forever (K.onAction "Send" (K.enter "Message" Sh.TStr) (\m -> K.send chat (Say me m))))
+//%%
+Sim.cell [("Alice", chatWith "Alice"), ("Bob", chatWith "Bob"), ("Carol", chatWith "Carol")]
+//%% [markdown]
+// ## Planning a meeting
+//
+// Alice states the purpose and proposes dates (a `K.pool`: *Add* a date as
+// often as you like), then invites. Bob and Carol see the invitation, tick
+// the dates they can attend (`K.chooseMany`) and answer. Alice sees the
+// answers come in and decides; everyone sees the date.
+//%%
+::Meeting = { !purpose : String, !dates : [String], !answers : [Answer], !chosen : String }
+
+::Answer = { !who : String, !canAttend : [String] }
+
+::MeetingEvent = Invite !about proposed | Reply !from yes | Decide !date
+
+noMeeting =: Meeting "" Nil Nil ""
+
+meeting =: K.shareWithEvents "meeting" (Sh.ofValue noMeeting) noMeeting meetingHandle
+
+meetingHandle ev m =
+  case ev
+    (Invite p ds -> K.Applied (Meeting p ds Nil ""))
+    (Reply w ys -> if (T.isEmpty (purpose m)) (K.Refused "there is no invitation yet")
+                   (K.Applied (Meeting (purpose m) (dates m) (L.append (L.filter (\a -> notFrom w a) (answers m)) [Answer w ys]) (chosen m))))
+    (Decide d -> K.Applied (Meeting (purpose m) (dates m) (answers m) d))
+
+notFrom w a = T.equal (who a) w == False
+
+invited m = T.isEmpty (purpose m) == False
+
+meetingText m =
+  if (invited m == False) "(no invitation yet)"
+  (T.join K.nl (L.concat [[T.append "Purpose: " (purpose m), T.append "Proposed: " (T.join ", " (dates m))],
+                          L.map answerText (answers m),
+                          if (T.isEmpty (chosen m)) Nil [T.append "Decided: " (chosen m)]]))
+
+answerText a = T.concat [who a, " can attend: ", if (L.isEmpty (canAttend a)) "(none)" (T.join ", " (canAttend a))]
+
+// Alice: purpose and dates, then the answers and the decision.
+organizer =
+  K.onAction "Invite" (K.both (K.enter "Purpose" Sh.TStr) (K.pool (K.enter "Date" Sh.TStr)))
+    (\pr -> case pr ((p, ds) -> if (L.isEmpty ds) K.fail (K.andThen (K.send meeting (Invite p ds)) (\x -> decide ds))))
+
+decide ds =
+  K.onAction "Decide" (K.both (K.viewSharedWith "Answers" meetingText meeting) (K.choose "Meeting date" ds))
+    (\pr -> case pr ((v, d) -> K.andThen (K.send meeting (Decide d)) (\x -> K.viewSharedWith "Meeting" meetingText meeting)))
+
+// Bob and Carol: wait for the invitation, answer, then follow the meeting.
+attendee me =
+  K.stepWith (K.viewSharedWith "Meeting" meetingText meeting) [K.OnValue (\w -> K.hasValue w /\ invited (K.valueGet w)) (answer me)]
+
+answer me m =
+  K.onAction "Answer" (K.both (K.viewSharedWith "Invitation" meetingText meeting) (K.chooseMany "Dates you can attend" (dates m)))
+    (\pr -> case pr ((v, ys) -> K.andThen (K.send meeting (Reply me ys)) (\x -> K.viewSharedWith "Meeting" meetingText meeting)))
+//%%
+Sim.cell [("Alice", organizer), ("Bob", attendee "Bob"), ("Carol", attendee "Carol")]

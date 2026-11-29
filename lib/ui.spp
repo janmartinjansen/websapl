@@ -41,9 +41,12 @@ import "lib/shape.spp" as Sh
 // when there is no value yet. FSum name con alts fields: con is the current
 // constructor ("" without a value), alts the names of all constructors,
 // fields the fields of con. FText: a value we have no widget for (a list, an
-// unknown type), shown as text.
+// unknown type), shown as text. FChoice selected labels: one of a list
+// (selected -1: none yet); FChoices selected labels: several (selected: the
+// indices).
 ::Form = FInt !text | FFloat !text | FStr !text | FChar !text | FBool !state
        | FRec !name fields | FSum !name !con alts fields | FText !text
+       | FChoice !selected labels | FChoices selected labels
 
 ::FormField = FormField !name !form
 
@@ -160,6 +163,8 @@ formJson f =
     (FBool b -> obj [("t", str "bool"), ("v", if (b < 0) "null" (bool (b == 1)))])
     (FRec n fs -> obj [("t", str "rec"), ("name", str n), ("fields", arr (L.map fieldJson fs))])
     (FSum n c as fs -> obj [("t", str "sum"), ("name", str n), ("con", str c), ("alts", arr (L.map str as)), ("fields", arr (L.map fieldJson fs))])
+    (FChoice k ls -> obj [("t", str "choice"), ("v", T.showInt k), ("opts", arr (L.map str ls))])
+    (FChoices ks ls -> obj [("t", str "choices"), ("v", arr (L.map T.showInt ks)), ("opts", arr (L.map str ls))])
 
 prim t s = obj [("t", str t), ("v", str s)]
 

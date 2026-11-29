@@ -42,7 +42,8 @@
 // a continuation that fails is not available) and K8 (`Map`, transform) are
 // here, and K5 (Pool: a list the user adds to and removes from) and K6
 // (Reflect: the value of a task mirrored in a share); K7 are the laws in
-// tests/task/laws_test.spp. K1 and K4 wait.
+// tests/task/laws_test.spp. K1 and K4 wait. For the iTasks examples:
+// `forever`, and `choose`/`chooseMany` (one or several of a list).
 module Task
 import "lib/list.spp" as L
 import "lib/text.spp" as T
@@ -117,6 +118,10 @@ import "lib/ui.spp" as U
 //   name, to the slot (moving 1); once that is confirmed, this becomes a
 //   Remote of the same slot. If someone else moved a task there first, the
 //   write conflicts: the task stays here, with a message.
+// Choose id label options labels selected many: choose one (many False) or
+//   several (many True) of a list of values, shown by their labels. selected:
+//   the indices chosen. Value: one: Unstable the chosen value (NoValue
+//   before a choice); several: Unstable the list of chosen values.
 // Fail: a task that can never be taken (TopHat ↯, K3): no value, nothing to
 //   show. A button or OnValue whose continuation fails is not available, so
 //   which buttons are possible can be read from the tree (`fails`).
@@ -146,6 +151,7 @@ import "lib/ui.spp" as U
        | ViewText !id !label f source
        | Send !id share event value
        | Fail
+       | Choose !id !label options labels selected !many
        | Pool !id template tasks !count
        | Reflect !id share !version task
        | Remote !id share !version task !message
@@ -196,6 +202,20 @@ done x = Done x
 // A task that fails (K3): use it as a continuation that is not possible,
 // e.g. `\x -> if (x > 0) (next x) K.fail`.
 fail = Fail
+
+// Repeat t: as soon as it is stable, again from the start (iTasks forever).
+forever t = Step "" t [OnValue isStable (\x -> forever t)]
+
+// Choose one of a list of values (iTasks enterChoice); the values are shown
+// with showAny, or with f (chooseWith).
+choose label xs = chooseWith label showAny xs
+
+chooseWith label f xs = Choose "" label xs (L.map f xs) Nil False
+
+// Choose several (iTasks enterMultipleChoice); the value is the list chosen.
+chooseMany label xs = chooseManyWith label showAny xs
+
+chooseManyWith label f xs = Choose "" label xs (L.map f xs) Nil True
 
 // A pool (K5): starts empty, or with these tasks.
 pool template = Pool "" template Nil 0
@@ -390,6 +410,7 @@ number p t =
     (ViewText i l f src -> ViewText p l f src)
     (Send i sh e w -> Send p sh e w)
     (Fail -> Fail)
+    (Choose i l xs ls ks m -> Choose p l xs ls ks m)
     (Pool i tm ts n -> numberPool p tm ts)
     (Reflect i sh v u -> Reflect p sh v (number (child p 1) u))
     (Remote i sh v u m -> Remote p sh v u m)
@@ -424,6 +445,7 @@ taskId t =
     (ViewText i l f src -> i)
     (Send i sh e w -> i)
     (Fail -> "")
+    (Choose i l xs ls ks m -> i)
     (Pool i tm ts n -> i)
     (Reflect i sh v u -> i)
     (Remote i sh v u m -> i)
@@ -446,13 +468,14 @@ children t =
     (ViewText i l f src -> Nil)
     (Send i sh e w -> Nil)
     (Fail -> Nil)
+    (Choose i l xs ls ks m -> Nil)
     (Pool i tm ts n -> ts)
     (Reflect i sh v u -> [u])
     (Remote i sh v u m -> [u])
     (Movable i sh v fr mv u m -> [u])
 
 // The ids of all editors, in order.
-editIds t = case t (Edit i l s src m -> [i]) (_ -> L.concatMap editIds (children t))
+editIds t = case t (Edit i l s src m -> [i]) (Choose i l xs ls ks m -> [i]) (_ -> L.concatMap editIds (children t))
 
 // == The value ================================================================
 
@@ -472,6 +495,7 @@ valueOf t =
     (ViewText i l f src -> sourceValue src)
     (Send i sh e w -> w)
     (Fail -> NoValue)
+    (Choose i l xs ls ks m -> chosenValue xs ks m)
     (Pool i tm ts n -> Unstable (L.map valueGet (L.filter hasValue (L.map valueOf ts))))
     (Reflect i sh v u -> valueOf u)
     (Remote i sh v u m -> if (v >= 0) (valueOf u) NoValue)
@@ -569,6 +593,7 @@ stepNode ev t =
     (ViewText i l f src -> if (forSource src ev) (ViewText i l f (sourceAfter src ev)) t)
     (Send i sh e w -> case ev (Processed by m -> if (T.equal by i) (Send i sh e (Stable m)) t) (_ -> t))
     (Fail -> t)
+    (Choose i l xs ls ks m -> stepChoose ev i l xs ls ks m t)
     (Pool i tm ts n -> stepPool ev i tm ts n)
     (Reflect i sh v u -> stepReflect ev i sh v u)
     (Remote i sh v u m -> stepRemote ev i sh v u m t)
@@ -859,6 +884,33 @@ stepRemote ev i sh !v u m t =
     (Processed by msg -> if (T.equal by i) (Remote i sh v u msg) t)
     (_ -> if ((v >= 0) /\ forRemote (shareName sh) ev) (Out [Emit sh ev i] (Remote i sh v u "")) t))
 
+// == Choose =====================================================================
+
+chosenValue xs ks many =
+  if many (Unstable (L.map (nthOf xs) ks))
+  (case ks (Cons k r -> Unstable (nthOf xs k)) (Nil -> NoValue))
+
+nthOf xs !k = case xs (Cons x r -> if (k == 0) x (nthOf r (k - 1))) (Nil -> error "Task: no such option")
+
+firstOr ks d = case ks (Cons k r -> k) (Nil -> d)
+
+// The renderer sends the index (one) or the indices, comma-separated
+// (several); anything else is ignored.
+stepChoose ev i l xs ls ks many t =
+  case ev
+    (SetField j f text -> if (T.equal j i) (chooseFrom i l xs ls many t (parseIndices (L.length xs) text)) t)
+    (_ -> t)
+
+chooseFrom i l xs ls many t ps = case ps (Cons ok r -> if ok (Choose i l xs ls (if many r (L.take 1 r)) many) t) (Nil -> t)
+
+// (True : indices) when every part is an index below n.
+parseIndices !n text =
+  let parts = L.filter nonEmpty (T.split ',' (T.trim text)),
+      ks = L.map (\p -> T.readInt (T.trim p)) parts in
+  if (L.all (\p -> isDigits (T.trim p)) parts /\ L.all (\k -> (k >= 0) /\ (k < n)) ks) (Cons True ks) [False]
+
+isDigits s = (strlen s > 0) /\ L.all (\c -> (ord c >= 48) /\ (ord c <= 57)) (T.chars s)
+
 // A stable task takes no more events (K2), so it needs no share either.
 needs t = if (isStable (valueOf t)) Nil (needsNode t)
 
@@ -1001,6 +1053,7 @@ uiWith sub t =
     (ViewText i l f src -> if (known src) (U.UiView i l (U.FText (f (valueGet (sourceValue src))))) (waitingUi i l))
     (Send i sh e w -> if (hasValue w) U.UiEmpty (U.UiView i "" (U.FText "(sending …)")))
     (Fail -> U.UiEmpty)
+    (Choose i l xs ls ks m -> U.UiEdit i l (if m (U.FChoices ks ls) (U.FChoice (firstOr ks (0 - 1)) ls)) "")
     (Pool i tm ts n -> U.UiStep i (U.UiGroup i "pool" (L.map (poolItemUi sub) ts)) [U.UiAction addLabel True])
     (Reflect i sh v u -> sub u)
     (Remote i sh v u m -> withRefusal i m (if (fails u) (U.UiView (T.append i "/slot") "" (U.FText "(nothing has moved here yet)")) (sub u)))
@@ -1046,6 +1099,7 @@ textLines t =
     (Send i sh e w -> if (hasValue w) Nil [T.concat ["[", i, " Send] on the way"]])
     (Step i b cs -> L.append (textLines b) (buttonsLine i (enabledLabels (valueOf b) cs)))
     (Pool i tm ts n -> L.append (L.concatMap poolItemLines ts) (buttonsLine i [addLabel]))
+    (Choose i l xs ls ks m -> [T.concat ["[", i, " Choose ", l, "] ", if (L.isEmpty ks) "(none)" (T.join ", " (L.map (nthOf ls) ks))]])
     (Remote i sh v u m -> L.append (refusedLine i m) (if (fails u) [T.concat ["[", i, "/slot] (nothing has moved here yet)"]] (textLines u)))
     (Movable i sh v fr mv u m -> L.concat [refusedLine i m, textLines u, buttonsLine i (if (canMove v fr mv) [moveLabel] Nil), if (mv == 1) [T.concat ["[", i, "] moving to the server"]] Nil])
     (_ -> L.concatMap textLines (children t))

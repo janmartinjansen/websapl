@@ -1,0 +1,96 @@
+//%% [markdown]
+// # iTasks examples on the new TOP kernel (1): one user
+//
+// Four of the basic examples of the iTasks SDK (`Examples/BasicAPIExamples/
+// SequentialExamples`), written with `lib/task.spp`. They are small, and each
+// shows one idea of the kernel.
+//%%
+import "lib/text.spp" as T
+import "lib/list.spp" as L
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+//%% [markdown]
+// ## Palindrome
+//
+// *Ok* is only available when the text is a palindrome: the continuation
+// fails otherwise (`K.fail`, K3), so the button is disabled. *Cancel* is
+// always there.
+//%%
+isPalindrome s = T.equal (T.toLower s) (T.reverse (T.toLower s))
+
+palindrome =:
+  K.stepWith (K.enter "Enter a palindrome" Sh.TStr)
+    [ K.OnAction "Ok" K.hasValue (\s -> if (isPalindrome s) (K.view "Result" s) K.fail),
+      K.OnAction "Cancel" K.always (\s -> K.view "Result" "(cancelled)") ]
+//%%
+K.cell palindrome
+//%% [markdown]
+// ## Sum, step by step and back
+//
+// A wizard: *Next* and *Previous* are continuations that build the step
+// before or after, with the numbers entered so far.
+//%%
+step1 n1 n2 = K.stepWith (K.edit "Number 1" n1) [K.OnAction "Next" K.hasValue (\a -> step2 a n2)]
+
+step2 n1 n2 =
+  K.stepWith (K.edit "Number 2" n2)
+    [ K.OnAction "Previous" K.always (\b -> step1 n1 n2),
+      K.OnAction "Next" K.hasValue (\b -> step3 n1 b) ]
+
+step3 n1 n2 =
+  K.stepWith (K.view "Sum" (n1 + n2))
+    [ K.OnAction "Previous" K.always (\x -> step2 n1 n2),
+      K.OnAction "Ok" K.always (\x -> K.done (n1 + n2)) ]
+//%%
+K.cell (step1 0 0)
+//%% [markdown]
+// ## Calculator
+//
+// The state is a record; every button is a continuation to the next state.
+// Dividing by zero is not possible: that button fails while the number
+// entered is 0.
+//%%
+::CalcState = { !shown : Int, !entry : Int }
+
+calc st =
+  K.stepWith (K.view "Calculator" st)
+    (L.append (L.map (digit st) [7, 8, 9, 4, 5, 6, 1, 2, 3, 0])
+      [ K.OnAction "+" K.always (\x -> calc (apply (\a b -> a + b) st)),
+        K.OnAction "-" K.always (\x -> calc (apply (\a b -> a - b) st)),
+        K.OnAction "*" K.always (\x -> calc (apply (\a b -> a * b) st)),
+        K.OnAction "/" K.always (\x -> if (entry st == 0) K.fail (calc (apply (\a b -> a / b) st))),
+        K.OnAction "c" K.always (\x -> calc (CalcState 0 0)) ])
+
+digit st d = K.OnAction (T.showInt d) K.always (\x -> calc (CalcState (shown st) (entry st * 10 + d)))
+
+apply op st = CalcState (op (shown st) (entry st)) 0
+//%%
+K.cell (calc (CalcState 0 0))
+//%% [markdown]
+// ## Coffee machine
+//
+// Choose a product (`K.choose`, a list of values), then insert coins until
+// it is paid, or cancel. `K.forever` starts again when a round is done.
+//%%
+products =: [("Coffee", 100), ("Cappuccino", 150), ("Tea", 50), ("Chocolate", 100)]
+
+coins =: [5, 10, 20, 50, 100, 200]
+
+euro c = T.concat ["EUR ", T.showInt (c / 100), ".", if (c % 100 < 10) "0" "", T.showInt (c % 100)]
+
+productText p = case p ((name, price) -> T.concat [name, " (", euro price, ")"])
+
+coffeeMachine =: K.forever (K.onAction "Continue" (K.chooseWith "Product" productText products) (getCoins 0))
+
+getCoins paid p = case p ((name, toPay) ->
+  K.stepWith (K.both (K.view "To pay" (T.concat [name, ": ", euro toPay])) (K.chooseWith "Insert a coin" euro coins))
+    [ K.OnAction "Cancel" K.always (\x -> stop "Product cancelled" paid),
+      K.OnAction "Insert" K.hasValue (\pr -> case pr ((v, coin) -> pay paid name toPay coin)) ])
+
+pay paid name toPay coin =
+  if (toPay > coin) (getCoins (paid + coin) (name, toPay - coin))
+  (stop (T.append "Enjoy your " name) (coin - toPay))
+
+stop what back = K.onAction "Ok" (K.view "Coffee machine" (T.concat [what, "; returned: ", euro back])) K.done
+//%%
+K.cell coffeeMachine

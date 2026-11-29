@@ -49,6 +49,8 @@
 .top-ui select option { color: initial; }
 .top-ui .top-sum { display: flex; flex-direction: column; gap: .35em; align-items: flex-start; }
 .top-ui .top-value { white-space: pre-wrap; }
+.top-ui .top-choices { display: flex; flex-direction: column; gap: .15em; }
+.top-ui .top-choices label { display: flex; gap: .4em; align-items: center; }
 .top-ui .top-msg { color: #e5534b; font-size: .9em; margin-top: .2em; }
 .top-ui .top-msg:empty { display: none; }
 .top-ui .top-actions { display: flex; gap: .5em; flex-wrap: wrap; }
@@ -207,6 +209,8 @@
       case "sum": w = sumForm(ctx, key, id, path, f, readOnly); break;
       case "bool": w = readOnly ? valueText(ctx, key, f.v === null ? "" : f.v ? "True" : "False") : checkbox(ctx, key, id, path, f.v); break;
       case "text": w = valueText(ctx, key, f.v); break;
+      case "choice": w = readOnly ? valueText(ctx, key, f.v < 0 ? "" : f.opts[f.v]) : choiceSelect(ctx, key, id, path, f); break;
+      case "choices": w = readOnly ? valueText(ctx, key, f.v.map((k) => f.opts[k]).join(", ")) : choiceBoxes(ctx, key, id, path, f); break;
       default: w = readOnly ? valueText(ctx, key, f.v) : textInput(ctx, key, id, path, f.t, f.v);
     }
     if (w.tagName === "INPUT" || w.tagName === "SELECT") { w.style.width = h.width || ""; w.style.minWidth = h.width ? "0" : ""; }
@@ -287,6 +291,50 @@
     // message says what is wrong); others show the value of the model.
     if (ctx.doc.activeElement !== inp && inp.value !== value) inp.value = value;
     return inp;
+  }
+
+  // Choose one of a list (K.choose): a select; the event is the index.
+  function choiceSelect(ctx, key, id, path, f) {
+    const s = el(ctx, key, "select.choice", () => {
+      const x = ctx.doc.createElement("select");
+      x.addEventListener("change", () => x.__send(x.__field, x.value));
+      return x;
+    });
+    s.__send = ctx.send; s.__field = id + ":" + path;
+    s.className = "top-input top-choice";
+    const sig = (f.v < 0 ? "-\u0001" : "") + f.opts.join("\u0001");
+    if (s.__opts !== sig) {
+      s.innerHTML = "";
+      if (f.v < 0) { const op = ctx.doc.createElement("option"); op.value = ""; op.textContent = "—"; op.disabled = true; s.appendChild(op); }
+      f.opts.forEach((o, k) => { const op = ctx.doc.createElement("option"); op.value = String(k); op.textContent = o; s.appendChild(op); });
+      s.__opts = sig;
+    }
+    if (ctx.doc.activeElement !== s) s.value = f.v < 0 ? "" : String(f.v);
+    return s;
+  }
+
+  // Choose several (K.chooseMany): a checkbox per option; the event is the
+  // list of checked indices, comma-separated.
+  function choiceBoxes(ctx, key, id, path, f) {
+    const box = el(ctx, key, "div.choices", () => { const x = ctx.doc.createElement("div"); x.className = "top-choices"; return x; });
+    const items = f.opts.map((o, k) => {
+      const lab = el(ctx, key + ":" + k, "label.choice", () => {
+        const l = ctx.doc.createElement("label");
+        const c = ctx.doc.createElement("input"); c.type = "checkbox";
+        c.addEventListener("change", () => {
+          const all = [...l.parentNode.querySelectorAll("input[type=checkbox]")];
+          l.__send(l.__field, all.map((b, j) => (b.checked ? String(j) : null)).filter((x) => x !== null).join(","));
+        });
+        l.appendChild(c); l.appendChild(ctx.doc.createElement("span"));
+        return l;
+      });
+      lab.__send = ctx.send; lab.__field = id + ":" + path;
+      lab.firstChild.checked = f.v.includes(k);
+      text(lab.lastChild, o);
+      return lab;
+    });
+    placeChildren(box, items);
+    return box;
   }
 
   function checkbox(ctx, key, id, path, v) {
