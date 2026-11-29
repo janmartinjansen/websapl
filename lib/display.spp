@@ -19,6 +19,7 @@ import "grafisch/graphics.cfp" as G
 
 ::Display = DText !s | DTable !headers !rows | DMarkdown !s | DGraphics !gs | DForm !v | DSlider !lo !hi !v | DChoice !opts !v | DRecords !xs
            | DInteractive !ms model update view | DColumn !ds | DConnected !url model update view
+           | DUi !json
 
 // Een gebeurtenis voor een interactieve cel (zie hieronder): een klik in het
 // plaatje (x en y van -1.0 tot 1.0, zoals de Graphics-waarden), een toets
@@ -62,6 +63,12 @@ lineChart values = DGraphics (Cons baseLine (Cons (G.GraphPolyLine 11 (linePoint
 
 // Voor lib/notebook_glue.cfp: de tekst die WebSapl's graphics-renderer leest.
 graphicsText gs = G.graphicsout gs
+
+// The UI of a task (lib/ui.spp, lib/task.spp): the JSON of a Ui tree, shown
+// by websapl/js/ui_render.js (a `@@ui` block). In an interactive cell an
+// input becomes `Input "<task id>:<field path>" <text>` and a button
+// `Input "!<task id>" <label>` (see Task.cellStep).
+uiTree json = DUi json
 
 // == Invoer: formulieren (fase C van docs/2026-10-15_notebook_integraal_plan.md)
 //

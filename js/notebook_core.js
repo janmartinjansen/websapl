@@ -235,7 +235,7 @@
     for (const line of body) {
       const begin = line.match(/^@@begin (\d+)$/);
       const end = line.match(/^@@end (\d+)$/);
-      const kind = line.match(/^@@(value|text|markdown|table|graphics|form|interactive)$/);
+      const kind = line.match(/^@@(value|text|markdown|table|graphics|form|interactive|ui)$/);
       if (begin) {
         cur = { blocks: [], ended: false };
         result[+begin[1]] = cur;

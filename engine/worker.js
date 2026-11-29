@@ -1913,7 +1913,7 @@ function r2wVersies() {
   if (!r2wVersiesPromise) {
     r2wVersiesPromise = (async () => {
       const v = new Map();
-      await Promise.all(["BRON.txt", "nb_base.BRON.txt", "tools.BRON.txt"].map(async (f) => {
+      await Promise.all(["BRON.txt", "nb_base.BRON.txt", "tools.BRON.txt", "libs.BRON.txt"].map(async (f) => {
         try {
           const r = await fetch(`./r2w/${f}?v=${Date.now()}`);
           if (!r.ok) return;
@@ -2112,9 +2112,17 @@ function nbR2wLoadAssets() {
       const baseAdts = baseTypedefsTxt.split("\n").filter((l) => l.startsWith("::") && !/^::(?:list|List)\b/.test(l));
       const baseAdtNames = new Set(baseTypedefsTxt.split("\n").filter((l) => l.startsWith("::")).map((l) => l.split("=")[0].trim()));
       const tools = Object.fromEntries(toolPairs);
+      // Prebuilt library modules (websapl/tools/build_r2w_libs.js): optional.
+      let prebuilt = null;
+      if (self.nbR2wNoPrebuilt !== true) {
+        try {
+          const idx = JSON.parse(await r2wFetchTxt("libs/index.json"));
+          if (idx.nbBase === nbR2wHashStr(baseDefsTxt)) prebuilt = new Map(idx.libs.map((l) => [l.path, l]));
+        } catch (_) {}
+      }
       nbR2wAssetsCache = {
         rt, mode, baseWasm, baseMeta, baseDefsTxt, baseTypedefsTxt,
-        baseFuncs, baseAdts, baseAdtNames, tools,
+        baseFuncs, baseAdts, baseAdtNames, tools, prebuilt,
       };
       return nbR2wAssetsCache;
     } catch (err) {
@@ -2616,9 +2624,12 @@ async function nbR2wEnsureLibs(sessState, allImports) {
 
   for (const { path: rel, src } of order) {
     if (sessState.libs.has(rel)) continue;
+    if (await nbR2wLoadPrebuiltLib(sessState, rel, src)) continue;
     const canon = nbR2wCanonName(rel, src);
     const lowPrefix = canon[0].toLowerCase() + canon.slice(1) + "__";
-    const tag = "L" + (++sessState.seq);
+    // build_r2w_libs.js gives the prebuilt libraries their own tag (P1, ...),
+    // so their lifted names never clash with a library compiled later.
+    const tag = (typeof self.nbR2wLibTag === "function" && self.nbR2wLibTag(rel)) || "L" + (++sessState.seq);
     const preCfp = await nbR2wToolPreprocess(`import "${rel}" as Imp\n`, tag);
     const ctx = nbR2wExtContext(sessState);
     const flt = nbR2wFilterCfp(preCfp, true, canon, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
@@ -2635,6 +2646,38 @@ async function nbR2wEnsureLibs(sessState, allImports) {
       adtNames: new Set(flt.adts.map((l) => l.split("=")[0].trim())),
     });
   }
+}
+
+// A prebuilt library module (websapl/engine/r2w/libs/, made by
+// websapl/tools/build_r2w_libs.js) instead of compiling the library: only if
+// its source is the same as when it was built, nb_base is the same (checked
+// when the index is read), and every library it imports also came prebuilt
+// (it was compiled with those in its context). Otherwise compile as usual:
+// a stale prebuilt module costs time, never correctness.
+async function nbR2wLoadPrebuiltLib(sessState, rel, src) {
+  const pre = sessState.assets.prebuilt && sessState.assets.prebuilt.get(rel);
+  if (!pre || pre.src !== nbR2wHashStr(src)) return false;
+  for (const dep of nbR2wExtractImports(src).imports) {
+    if (NB_R2W_BUILTIN_LIBS.has(dep.path)) continue;
+    const d = sessState.libs.get(dep.path);
+    if (!d || !d.prebuilt) return false;
+  }
+  const mode = sessState.assets.mode;
+  let modHandle = null;
+  if (pre.hasModule) {
+    const tL0 = performance.now();
+    const [wasmMod, metaTxt] = await Promise.all([r2wCompileUrl(`libs/${pre.canon}.${mode}.wasm`), r2wFetchTxt(`libs/${pre.canon}.${mode}.json`)]);
+    modHandle = await sessState.sess.laadModule(wasmMod, JSON.parse(metaTxt));
+    nbR2wProfAdd("prebuiltLib", performance.now() - tL0);
+  }
+  sessState.libs.set(rel, {
+    path: rel, canon: pre.canon, lowPrefix: pre.lowPrefix, modHandle,
+    defsText: pre.defsText, typedefsText: pre.typedefsText,
+    funcSet: new Set(pre.funcs), adtLines: pre.adtLines,
+    adtNames: new Set(pre.adtLines.map((l) => l.split("=")[0].trim())),
+    prebuilt: true,
+  });
+  return true;
 }
 
 function nbR2wBuildUnits(defCells, mode) {

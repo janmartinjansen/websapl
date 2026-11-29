@@ -96,6 +96,7 @@ nbDisplay d =
     (D.DSlider lo hi v -> printString "@@form" <#> nbNl <#> nbLine (Cons "slider" (Cons (nbKind v) (Cons (nbPlain v) (Cons (nbPlain lo) (Cons (nbPlain hi) Nil))))))
     (D.DChoice opts v -> printString "@@form" <#> nbNl <#> nbLine (Cons "choice" (Cons v opts)))
     (D.DRecords xs -> nbRecords xs)
+    (D.DUi s -> printString "@@ui" <#> nbNl <#> printString s <#> nbNl)
     (D.DInteractive ms m u vw -> nbRender (vw m))
     (D.DColumn ds -> nbColumn ds)
     (D.DConnected url m u vw -> nbRender (vw m))

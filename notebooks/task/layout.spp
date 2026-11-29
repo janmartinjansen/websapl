@@ -1,0 +1,68 @@
+//%% [markdown]
+// # Layout and styling, apart from the task
+//
+// The task says *what* there is: fields, values, buttons. How it looks is up
+// to the renderer, with two separate means (design
+// `docs/2026-11-28_top_orthogonal_design.md` §6):
+//
+// - a **layout** (`U.Layout`, `lib/ui.spp`): rules by type, field name, action
+//   label or task id, with hints such as `Columns 2`, `Horizontal`,
+//   `HideLabel`, `Order`, `Hidden`, `Width` and `HideDisabled`. The most
+//   specific rule wins: type < field < id. The kernel never sees a layout,
+//   so the same task can be shown differently in another cell or app;
+// - **CSS**: the renderer puts classes on everything (`top-edit`,
+//   `top-type-Customer`, `top-field-age`, ...), and a `Class` hint adds your
+//   own.
+//
+// <style>
+// .card { background: rgba(80, 140, 255, .08); border-color: rgba(80, 140, 255, .55) !important; }
+// .top-ui button.primary { background: #2f6fde; color: #fff; border-color: #2f6fde; }
+// .top-ui .top-field-name input { font-weight: 600; }
+// </style>
+//%%
+import "lib/shape.spp" as Sh
+import "lib/ui.spp" as U
+import "lib/task.spp" as K
+
+::Customer = { !name : String, !age : Int, !member : Bool, !email : String }
+
+customer = K.withOk (K.enter "Customer" (Sh.ofCon Customer))
+//%% [markdown]
+// ## The default
+//
+// One field per row, the label above the editor, the Ok button greyed out
+// until there is a value.
+//%%
+K.cell customer
+//%% [markdown]
+// ## The same task, compact
+//
+// Two columns, `age` first and narrow, no labels or legend, the button shown
+// only when it can be pressed, and two classes for the stylesheet above
+// (`card` on the record, `primary` on Ok).
+//%%
+compact =: U.Layout
+  [ U.ForType "Customer" [U.Columns 2, U.HideLabel, U.Class "card"],
+    U.ForField "age" [U.Width "5em"],
+    U.ForId "0/1" [U.Order ["age", "name"]],
+    U.ForId "0" [U.HideDisabled],
+    U.ForAction "Ok" [U.Class "primary"] ]
+//%%
+K.cellWith compact customer
+//%% [markdown]
+// ## Side by side
+//
+// Two editors in parallel (`K.both`), shown next to each other. A rule by
+// type or field keeps working after a step; a rule by task id belongs to one
+// task (an id like `0/1` becomes `0#2/1` when the step starts again).
+//%%
+::Address = { !street : String, !city : String }
+
+pair = K.onAction "Save" (K.both (K.edit "Customer" (Customer "Ada" 36 True "ada@example.org")) (K.edit "Address" (Address "Kerkstraat 1" "Nijmegen"))) (\p -> K.done p)
+
+sideBySide =: U.Layout
+  [ U.ForId "0/1" [U.Horizontal],
+    U.ForField "member" [U.Hidden],
+    U.ForType "Address" [U.Class "card"] ]
+//%%
+K.cellWith sideBySide pair

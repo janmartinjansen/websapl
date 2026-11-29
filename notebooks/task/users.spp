@@ -1,0 +1,33 @@
+//%% [markdown]
+// # Users and assignment
+//
+// The `taxi_minimal` model of C2Sketch: Tom wants to get to his hotel,
+// Carrie drives a taxi. Each actor has their own tab with an ordinary task
+// (`lib/task_c2.spp`): their place, their task list with the status, the
+// messages in the spaces they read, and a message field. The buttons are what
+// the model and the current state allow: start or finish a task, say
+// something in a space, go to another place.
+//
+// The state of the model is a share on the server that takes **events**
+// (`K.shareWithEvents`): a button sends an event (`K.send`), not the whole
+// state, and the server checks it against the model before applying it.
+//%%
+import "lib/task_sim.spp" as Sim
+import "lib/task_c2.spp" as TC
+import "lib/taxi_minimal.spp" as X
+//%% [markdown]
+// ## Tom and Carrie
+//
+// Start `arrange_taxi_ride` as Tom, type a message and say it in Carrie's
+// space; Carrie sees it. Then Carrie can start `acquire_customers` and
+// answer in Tom's space.
+//%%
+Sim.cell [("Tom", TC.actorTask X.model X.tom), ("Carrie", TC.actorTask X.model X.carrie)]
+//%% [markdown]
+// ## Tom in two tabs
+//
+// The same user in two tabs, messages delivered by hand. Start the same task
+// in both before delivering: the server applies the first event and refuses
+// the second, and that tab says why.
+//%%
+Sim.cellManual [("Tom", TC.actorTask X.model X.tom), ("Tom on phone", TC.actorTask X.model X.tom)]

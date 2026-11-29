@@ -1,0 +1,312 @@
+/*
+ * ui_render.js -- renders the UI of a task (lib/ui.spp, lib/task.spp) in the DOM.
+ * Design: docs/2026-11-28_top_orthogonal_design.md, §4-§6.
+ *
+ *   SaplUi.render(container, tree, send, layout)
+ *   SaplUi.parseBlock(content)   // a @@ui block -> { tree, layout }
+ *
+ * `tree` is the parsed JSON of a Ui tree (a `@@ui` block). `send(field, value)`
+ * is called for every input: field "<task id>:<path>" with the text of a
+ * field, or "!<task id>" with the label of a button. The renderer has no state
+ * of its own: every step renders the whole tree again, but elements are reused
+ * by key (task id, field path), so focus, cursor and scroll position survive.
+ * An element is only moved when its position changes.
+ *
+ * Editors are derived from the shape of the value: text inputs for Int, Float,
+ * String and Char, a checkbox for Bool, a fieldset for a record, a select for
+ * the constructor of a sum type (plus the fields of that constructor). An
+ * input is committed on `change` (blur, Enter), not per keystroke.
+ *
+ * Styling: classes only (top-edit, top-view, top-step, top-actions, top-all,
+ * top-any, top-field-<name>, top-type-<Type>, plus a Class hint of the
+ * layout); a default stylesheet is added once and can be overridden by the
+ * page. Layout (§6): `layout` is the JSON of a U.Layout (rules by task id,
+ * field, type or action label, with hints such as horizontal, columns,
+ * hideLabel, order, hidden, width, hideDisabled, class); the kernel never
+ * sees it.
+ */
+(function (global) {
+  "use strict";
+
+  // Theme-neutral: colours are inherited or translucent, so the same sheet
+  // works on a light and a dark page.
+  const DEFAULT_CSS = `
+.top-ui { font: inherit; color: inherit; display: flex; flex-direction: column; gap: .6em; }
+.top-ui .top-label { font-weight: 600; margin-bottom: .2em; }
+.top-ui .top-edit, .top-ui .top-view { display: flex; flex-direction: column; }
+.top-ui .top-edit > input, .top-ui .top-edit > select { align-self: flex-start; }
+.top-ui fieldset { border: 1px solid rgba(127,127,127,.45); border-radius: 6px; padding: .4em .7em .6em; margin: 0; min-width: 0; }
+.top-ui .top-fields { display: flex; flex-direction: column; gap: .35em; }
+.top-ui .top-rec.top-horizontal > .top-fields, .top-ui .top-sum.top-horizontal { flex-direction: row; flex-wrap: wrap; gap: .35em 1.2em; }
+.top-ui .top-rec.top-columns > .top-fields { display: grid; gap: .35em 1.2em; }
+.top-ui .top-all.top-horizontal, .top-ui .top-any.top-horizontal, .top-ui .top-step.top-horizontal { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
+.top-ui .top-all.top-columns, .top-ui .top-any.top-columns, .top-ui .top-step.top-columns { display: grid; }
+.top-ui .top-field.top-nolabel { grid-template-columns: 1fr; }
+.top-ui legend { font-size: .85em; opacity: .7; padding: 0 .3em; }
+.top-ui .top-field { display: grid; grid-template-columns: 9em 1fr; align-items: start; gap: .5em; }
+.top-ui .top-field > .top-name { opacity: .8; padding-top: .25em; }
+.top-ui input[type=text], .top-ui select { font: inherit; color: inherit; background: rgba(127,127,127,.12); padding: .2em .4em; border: 1px solid rgba(127,127,127,.55); border-radius: 4px; min-width: 10em; max-width: 24em; }
+.top-ui select option { color: initial; }
+.top-ui .top-sum { display: flex; flex-direction: column; gap: .35em; align-items: flex-start; }
+.top-ui .top-value { white-space: pre-wrap; }
+.top-ui .top-msg { color: #e5534b; font-size: .9em; margin-top: .2em; }
+.top-ui .top-msg:empty { display: none; }
+.top-ui .top-actions { display: flex; gap: .5em; flex-wrap: wrap; }
+.top-ui .top-actions:empty { display: none; }
+.top-ui button { font: inherit; color: inherit; padding: .25em .9em; border-radius: 5px; border: 1px solid rgba(127,127,127,.7); background: rgba(127,127,127,.18); cursor: pointer; }
+.top-ui button:hover:not(:disabled) { background: rgba(127,127,127,.32); }
+.top-ui button:disabled { opacity: .4; cursor: default; }
+.top-ui .top-all, .top-ui .top-any, .top-ui .top-step, .top-ui .top-pool { display: flex; flex-direction: column; gap: .6em; }
+.top-ui .top-pool > .top-step { border-left: 3px solid rgba(127,127,127,.35); padding-left: .6em; }
+`;
+
+  function ensureStyle(doc) {
+    if (doc.getElementById("top-ui-default-style")) return;
+    const st = doc.createElement("style");
+    st.id = "top-ui-default-style";
+    st.textContent = DEFAULT_CSS;
+    doc.head.insertBefore(st, doc.head.firstChild);
+  }
+
+  // A class name from a name in the program (letters, digits, _ and -).
+  const cls = (s) => String(s).replace(/[^A-Za-z0-9_-]/g, "_");
+
+  // The content of a `@@ui` block: the tree, and optionally on a second line
+  // the layout (lib/ui.spp, U.withLayout).
+  function parseBlock(content) {
+    const lines = String(content).split("\n").filter((l) => l.trim() !== "");
+    return { tree: JSON.parse(lines[0]), layout: lines[1] ? JSON.parse(lines[1]) : null };
+  }
+
+  function render(container, tree, send, layout) {
+    const doc = container.ownerDocument;
+    ensureStyle(doc);
+    const old = container.__topUi || { byKey: new Map() };
+    const ctx = { doc, send, old: old.byKey, now: new Map(), rules: (layout && layout.rules) || [] };
+    let root = container.querySelector(":scope > .top-ui");
+    if (!root) { root = doc.createElement("div"); root.className = "top-ui"; container.appendChild(root); }
+    placeChildren(root, [node(ctx, tree)]);
+    container.__topUi = { byKey: ctx.now };
+  }
+
+  // The hints of the layout for a node. q: { id, fieldKey, field, type, action }
+  // (what the node is). Rules are applied from least to most specific, so a
+  // more specific rule wins: type < action < field < id.
+  const RANK = { type: 0, action: 1, field: 2, id: 3 };
+  function hints(ctx, q) {
+    const h = {};
+    const hit = (r) =>
+      r.on === "type" ? q.type !== undefined && r.key === q.type
+      : r.on === "action" ? q.action !== undefined && r.key === q.action
+      : r.on === "field" ? q.field !== undefined && r.key === q.field
+      : r.on === "id" ? (q.id !== undefined && r.key === q.id) || (q.fieldKey !== undefined && r.key === q.fieldKey)
+      : false;
+    ctx.rules.filter(hit).sort((x, y) => RANK[x.on] - RANK[y.on]).forEach((r) => Object.assign(h, r.hints));
+    return h;
+  }
+
+  // Classes and grid columns from the hints, on a box of children.
+  function boxClass(e, base, h, grid) {
+    e.className = base + (h.horizontal ? " top-horizontal" : "") + (h.columns ? " top-columns" : "") + (h.class ? " " + cls(h.class) : "");
+    (grid || e).style.gridTemplateColumns = h.columns ? `repeat(${h.columns}, minmax(0, 1fr))` : "";
+  }
+
+  // Put exactly these children in parent, in order, moving only what is out
+  // of place (moving a focused element would blur it).
+  function placeChildren(parent, kids) {
+    kids = kids.filter(Boolean);
+    kids.forEach((k, i) => {
+      const at = parent.childNodes[i];
+      if (at !== k) parent.insertBefore(k, at || null);
+    });
+    while (parent.childNodes.length > kids.length) parent.removeChild(parent.lastChild);
+  }
+
+  // The element for a key: the old one if it has the same signature, else new.
+  function el(ctx, key, sig, make) {
+    let e = ctx.old.get(key);
+    if (!e || e.__sig !== sig) { e = make(); e.__sig = sig; }
+    e.dataset.key = key;
+    ctx.now.set(key, e);
+    return e;
+  }
+
+  function div(ctx, key, className) {
+    return el(ctx, key, "div." + className, () => { const d = ctx.doc.createElement("div"); d.className = className; return d; });
+  }
+
+  function text(e, s) { if (e.textContent !== s) e.textContent = s; return e; }
+
+  // The type name of a form (records and sum types), for ForType.
+  const typeOf = (f) => (f && (f.t === "rec" || f.t === "sum") ? f.name : undefined);
+
+  function node(ctx, n) {
+    switch (n.k) {
+      case "edit": return editNode(ctx, n, false);
+      case "view": return editNode(ctx, n, true);
+      case "step": {
+        const h = hints(ctx, { id: n.id });
+        if (h.hidden) return null;
+        const d = div(ctx, "step:" + n.id, "top-step");
+        boxClass(d, "top-step", h);
+        const acts = div(ctx, "actions:" + n.id, "top-actions");
+        const shown = n.actions.filter((a) => a.enabled || !h.hideDisabled);
+        placeChildren(acts, shown.map((a) => button(ctx, n.id, a)));
+        placeChildren(d, [node(ctx, n.body), acts]);
+        return d;
+      }
+      case "all": case "any": case "pool": {   // pool: a list the user adds to (K5)
+        const h = hints(ctx, { id: n.id });
+        if (h.hidden) return null;
+        const d = div(ctx, n.k + ":" + n.id, "top-" + n.k);
+        boxClass(d, "top-" + n.k, h);
+        placeChildren(d, n.items.map((it) => node(ctx, it)));
+        return d;
+      }
+      default: return null;   // empty
+    }
+  }
+
+  function button(ctx, id, a) {
+    const h = hints(ctx, { action: a.label });
+    if (h.hidden) return null;
+    const b = el(ctx, "action:" + id + ":" + a.label, "button", () => {
+      const b = ctx.doc.createElement("button");
+      b.type = "button";
+      b.addEventListener("click", () => b.__send("!" + b.__id, b.__label));
+      return b;
+    });
+    b.__send = ctx.send; b.__id = id; b.__label = a.label;
+    b.className = h.class ? cls(h.class) : "";
+    text(b, a.label);
+    b.disabled = !a.enabled;
+    return b;
+  }
+
+  function editNode(ctx, n, readOnly) {
+    const kind = readOnly ? "view" : "edit";
+    const h = hints(ctx, { id: n.id, type: typeOf(n.form) });
+    if (h.hidden) return null;
+    const d = div(ctx, kind + ":" + n.id, "top-" + kind);
+    boxClass(d, "top-" + kind, { class: h.class });
+    const label = text(div(ctx, kind + "-label:" + n.id, "top-label"), n.label || "");
+    const parts = [n.label && !h.hideLabel ? label : null, form(ctx, n.id, "", null, n.form, readOnly)];
+    if (!readOnly) parts.push(text(div(ctx, "msg:" + n.id, "top-msg"), n.msg || ""));
+    placeChildren(d, parts);
+    return d;
+  }
+
+  // The widget(s) for a form at a path. name: the field name (null at the top).
+  function form(ctx, id, path, name, f, readOnly) {
+    const key = (readOnly ? "v:" : "f:") + id + ":" + path;
+    const h = hints(ctx, { fieldKey: id + ":" + path, field: name === null ? undefined : name });
+    if (h.hidden) return null;
+    let w;
+    switch (f.t) {
+      case "rec": w = recordForm(ctx, key, id, path, f, readOnly); break;
+      case "sum": w = sumForm(ctx, key, id, path, f, readOnly); break;
+      case "bool": w = readOnly ? valueText(ctx, key, f.v === null ? "" : f.v ? "True" : "False") : checkbox(ctx, key, id, path, f.v); break;
+      case "text": w = valueText(ctx, key, f.v); break;
+      default: w = readOnly ? valueText(ctx, key, f.v) : textInput(ctx, key, id, path, f.t, f.v);
+    }
+    if (w.tagName === "INPUT" || w.tagName === "SELECT") { w.style.width = h.width || ""; w.style.minWidth = h.width ? "0" : ""; }
+    if (name === null) return w;
+    const row = div(ctx, "row:" + key, "top-field");
+    row.className = "top-field top-field-" + cls(name) + (h.hideLabel ? " top-nolabel" : "") + (h.class ? " " + cls(h.class) : "");
+    const lab = el(ctx, "name:" + key, "span.name", () => { const s = ctx.doc.createElement("span"); s.className = "top-name"; return s; });
+    text(lab, name);
+    placeChildren(row, [h.hideLabel ? null : lab, w]);
+    return row;
+  }
+
+  const sub = (path, name) => (path === "" ? name : path + "/" + name);
+
+  // Fields in the order of the layout: the named ones first, then the rest.
+  function ordered(fields, order) {
+    if (!order) return fields;
+    const rank = (x) => { const i = order.indexOf(x.n); return i < 0 ? order.length : i; };
+    return fields.map((x, i) => [x, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((p) => p[0]);
+  }
+
+  function recordForm(ctx, key, id, path, f, readOnly) {
+    // the record of the whole value also takes the rules for the task id
+    const h = hints(ctx, { id: path === "" ? id : undefined, fieldKey: id + ":" + path, type: f.name });
+    const fs = el(ctx, key, "fieldset", () => {
+      const e = ctx.doc.createElement("fieldset");
+      e.appendChild(ctx.doc.createElement("legend"));
+      const box = ctx.doc.createElement("div"); box.className = "top-fields";
+      e.appendChild(box);
+      return e;
+    });
+    const [legend, box] = [fs.children[0], fs.children[1]];
+    boxClass(fs, "top-rec top-type-" + cls(f.name), h, box);
+    text(legend, f.name);
+    legend.style.display = h.hideLabel ? "none" : "";
+    placeChildren(box, ordered(f.fields, h.order).map((x) => form(ctx, id, sub(path, x.n), x.n, x.f, readOnly)));
+    return fs;
+  }
+
+  function sumForm(ctx, key, id, path, f, readOnly) {
+    const h = hints(ctx, { id: path === "" ? id : undefined, fieldKey: id + ":" + path, type: f.name });
+    const box = el(ctx, key, "div.sum", () => ctx.doc.createElement("div"));
+    boxClass(box, "top-sum top-type-" + cls(f.name), h);
+    let head;
+    if (readOnly) head = valueText(ctx, "con:" + key, f.con);
+    else {
+      head = el(ctx, "con:" + key, "select", () => {
+        const s = ctx.doc.createElement("select");
+        s.addEventListener("change", () => s.__send(s.__field, s.value));
+        return s;
+      });
+      head.__send = ctx.send; head.__field = id + ":" + path;
+      const opts = (f.con === "" ? ["—"] : []).concat(f.alts);
+      const sig = opts.join("\u0001");
+      if (head.__opts !== sig) {
+        head.innerHTML = "";
+        for (const o of opts) { const op = ctx.doc.createElement("option"); op.value = o === "—" ? "" : o; op.textContent = o; op.disabled = o === "—"; head.appendChild(op); }
+        head.__opts = sig;
+      }
+      if (ctx.doc.activeElement !== head) head.value = f.con;
+    }
+    placeChildren(box, [head, ...ordered(f.fields, h.order).map((x) => form(ctx, id, sub(path, x.n), x.n, x.f, readOnly))]);
+    return box;
+  }
+
+  function textInput(ctx, key, id, path, type, value) {
+    const inp = el(ctx, key, "input.text", () => {
+      const i = ctx.doc.createElement("input");
+      i.type = "text";
+      // Enter also fires `change` when the text changed.
+      i.addEventListener("change", () => i.__send(i.__field, i.value));
+      return i;
+    });
+    inp.__send = ctx.send; inp.__field = id + ":" + path;
+    inp.inputMode = type === "int" ? "numeric" : type === "float" ? "decimal" : "text";
+    inp.className = "top-input top-" + type;
+    // A field the user is typing in keeps its text (also invalid text: the
+    // message says what is wrong); others show the value of the model.
+    if (ctx.doc.activeElement !== inp && inp.value !== value) inp.value = value;
+    return inp;
+  }
+
+  function checkbox(ctx, key, id, path, v) {
+    const c = el(ctx, key, "input.checkbox", () => {
+      const i = ctx.doc.createElement("input");
+      i.type = "checkbox";
+      i.addEventListener("change", () => i.__send(i.__field, i.checked ? "True" : "False"));
+      return i;
+    });
+    c.__send = ctx.send; c.__field = id + ":" + path;
+    c.indeterminate = v === null;
+    c.checked = v === true;
+    return c;
+  }
+
+  function valueText(ctx, key, s) {
+    const e = el(ctx, key, "span.value", () => { const x = ctx.doc.createElement("span"); x.className = "top-value"; return x; });
+    return text(e, s);
+  }
+
+  global.SaplUi = { render, parseBlock };
+  if (typeof module !== "undefined" && module.exports) module.exports = { render, parseBlock };
+})(typeof window !== "undefined" ? window : globalThis);

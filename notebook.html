@@ -271,7 +271,8 @@
 
   <script src="js/marked.min.js"></script>
   <script src="js/graphics_renderer.js?v=20260926_modtag"></script>
-  <script src="js/notebook_core.js?v=20261030"></script>
+  <script src="js/notebook_core.js?v=20261128"></script>
+  <script src="js/ui_render.js?v=20261129b"></script>
   <script>
   (function () {
     const NB = window.SaplNotebook;
@@ -969,6 +970,7 @@
         else if (b.kind === "markdown") { const d = document.createElement("div"); d.className = "md-view"; d.innerHTML = marked.parse(b.content); out.appendChild(d); }
         else if (b.kind === "table") out.appendChild(renderTable(b.content));
         else if (b.kind === "form") renderForm(out, c, b);
+        else if (b.kind === "ui") { const d = document.createElement("div"); out.appendChild(d); try { const u = SaplUi.parseBlock(b.content); SaplUi.render(d, u.tree, () => {}, u.layout); } catch (e) { pre("err", "unreadable task UI: " + e.message); } }
         else if (b.kind === "graphics") {
           const cv = document.createElement("canvas");
           out.appendChild(cv);
@@ -1056,6 +1058,15 @@
                 }
                 part.renderer.renderOutput(content);
               });
+            } else if (b.kind === "ui") {
+              // The UI of a task (lib/task.spp): one container that stays, the
+              // renderer reuses its elements by key (focus survives).
+              if (!part) {
+                part = { kind: b.kind, el: document.createElement("div") };
+                view.appendChild(part.el);
+              }
+              try { const u = SaplUi.parseBlock(b.content); SaplUi.render(part.el, u.tree, (field, value) => widgetSend(w, NB.eventLine("input", field, value)), u.layout); }
+              catch (e) { part.el.textContent = "unreadable task UI: " + e.message; }
             } else if (b.kind === "form") {
               const f = NB.parseForm(b.content);
               const sig = f ? formShape(f) : "";
@@ -1086,7 +1097,7 @@
       };
       root.addEventListener("click", (e) => {
         // Een klik in een formulier is invoer, geen Click voor het model.
-        if (e.target.closest && e.target.closest(".nb-form")) return;
+        if (e.target.closest && e.target.closest(".nb-form, .top-ui")) return;
         root.focus();
         const p = w.point(e);
         widgetSend(w, NB.eventLine("click", p.x.toFixed(4), p.y.toFixed(4)));

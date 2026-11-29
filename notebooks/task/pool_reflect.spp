@@ -1,0 +1,46 @@
+//%% [markdown]
+// # A pool, and a value that others can see
+//
+// Two TopHat ideas in the new kernel (design §9.1):
+//
+// - **`K.pool template`** (K5): a list of tasks that the user adds to
+//   (**Add**, a fresh copy of the template) and removes from (**Remove**
+//   next to each). Its value is the list of values of the tasks that have
+//   one; it is never stable, because the list can always grow.
+// - **`K.reflect share task`** (K6): the task runs as usual, and its value is
+//   written to a share whenever it changes. Other tasks, here or in another
+//   tab, watch that share with `K.withShared`.
+//%%
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+import "lib/task_sim.spp" as Sim
+//%% [markdown]
+// ## Submissions
+//
+// Add a few, fill them in, remove one. A new one gets a new id, never the id
+// of one that was removed.
+//%%
+::Submission = { !student : String, !grade : Int }
+
+submissions =: K.pool (K.enter "Submission" (Sh.ofCon Submission))
+//%%
+K.cell submissions
+//%% [markdown]
+// ## A price that follows the quantity
+//
+// The quantity is mirrored in the share `quantity`; the price watches it.
+//%%
+quantity =: K.mirror "quantity"
+
+priceOf w = case w (K.Unstable n -> T.concat ["EUR ", T.showInt (n * 100)]) (K.Stable n -> T.concat ["EUR ", T.showInt (n * 100)]) (_ -> "(no quantity)")
+
+price =: K.withShared quantity (\w -> K.view "Price" (priceOf w))
+//%%
+K.cell (K.both (K.reflect quantity (K.edit "Quantity" 2)) price)
+//%% [markdown]
+// ## The same in two tabs
+//
+// The quantity in tab A, the price in tab B, the share on the server.
+//%%
+Sim.cell [("A", K.reflect quantity (K.edit "Quantity" 2)), ("B", price)]

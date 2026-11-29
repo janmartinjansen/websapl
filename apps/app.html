@@ -25,6 +25,7 @@
 <script src="../js/marked.min.js"></script>
 <script src="../js/notebook_core.js?v=20261128"></script>
 <script src="../js/graphics_renderer.js?v=20260926_modtag"></script>
+<script src="../js/ui_render.js?v=20261129b"></script>
 <script src="../engine/r2w/rt.js"></script>
 <script src="../engine/r2w/r2w_laad.js"></script>
 </head>
@@ -62,6 +63,10 @@ function tekenBlokken(doel, blokken) {
       const t = el("table");
       for (const rij of b.content.split("\n")) { const tr = el("tr"); for (const v of rij.split("\t")) tr.appendChild(el("td", "", v)); t.appendChild(tr); }
       doel.appendChild(t);
+    } else if (b.kind === "ui") {
+      // the UI of a task, read-only here (an interactive cell renders it in beeld)
+      const d = el("div"); doel.appendChild(d);
+      const u = SaplUi.parseBlock(b.content); SaplUi.render(d, u.tree, () => {}, u.layout);
     } else doel.appendChild(el("pre", "", b.content));
   }
 }
@@ -82,6 +87,11 @@ function tekenBlokken(doel, blokken) {
     ...deel.modules.map((m) => compileer(`${naam}/${m.wasm}`)),
   ]);
   const base = await sess.laadModule(baseMod, baseMeta);
+  // prebuilt library modules (engine/r2w/libs/), shared by all apps, in load order
+  for (const lib of app.libs || []) {
+    const [m, meta] = await Promise.all([compileer(`../engine/r2w/libs/${lib}.${smaak}.wasm`), fetch(`../engine/r2w/libs/${lib}.${smaak}.json`).then((r) => r.json())]);
+    await sess.laadModule(m, meta);
+  }
   const handles = [];
   for (let i = 0; i < mods.length; i++) handles.push(await sess.laadModule(mods[i], deel.modules[i].meta));
   const tLaden = performance.now() - t0;
@@ -105,7 +115,21 @@ function tekenBlokken(doel, blokken) {
     // interactief: het model (wortel) gaat met elke gebeurtenis door nbR2wStep van nb_base
     const info = NB.parseInteractive(blokken[0].content);
     const w = el("div", "widget"); w.tabIndex = 0; vak.appendChild(w);
-    const beeld = (bl) => { w.innerHTML = ""; tekenBlokken(w, bl.slice(1)); };
+    // The UI of a task (a @@ui block) goes into a container that stays, so the
+    // renderer can reuse its elements (focus, cursor); the rest is redrawn.
+    const uiVakken = [], rest = el("div");
+    const stuur = (veld, waarde) => stap(NB.eventLine("input", veld, waarde));
+    const beeld = (bl) => {
+      let k = 0;
+      rest.innerHTML = "";
+      for (const b of bl.slice(1)) {
+        if (b.kind !== "ui") { tekenBlokken(rest, [b]); continue; }
+        if (!uiVakken[k]) { uiVakken[k] = el("div"); w.insertBefore(uiVakken[k], rest); }
+        const u = SaplUi.parseBlock(b.content); SaplUi.render(uiVakken[k++], u.tree, stuur, u.layout);
+      }
+      for (; k < uiVakken.length; k++) uiVakken[k].innerHTML = "";
+    };
+    w.appendChild(rest);
     beeld(blokken);
     let stepper = wortel, stop = false;
     const stap = (ev) => {
@@ -120,17 +144,19 @@ function tekenBlokken(doel, blokken) {
       } catch (err) { stop = true; w.appendChild(el("pre", "err", "gestopt: " + err.message)); }
       finally { sess.rootFree(e); }
     };
+    const inTaak = (e) => e.target.closest && e.target.closest(".top-ui");
     w.addEventListener("click", (e) => {
+      if (inTaak(e)) return;   // a form or button of a task: the renderer sends it
       w.focus();
       const cv = w.querySelector("canvas");
       const p = cv && cv._r ? cv._r.getEventPoint(e) : { x: 0, y: 0 };
       stap(NB.eventLine("click", p.x.toFixed(4), p.y.toFixed(4)));
     });
-    w.addEventListener("keydown", (e) => { if (e.key.length === 1 || /^Arrow|Enter|Escape/.test(e.key)) { e.preventDefault(); stap(NB.eventLine("key", e.key)); } });
+    w.addEventListener("keydown", (e) => { if (inTaak(e)) return; if (e.key.length === 1 || /^Arrow|Enter|Escape/.test(e.key)) { e.preventDefault(); stap(NB.eventLine("key", e.key)); } });
     if (info && info.ms > 0) { const tStart = performance.now(); setInterval(() => stap(NB.eventLine("tick", String(Math.round(performance.now() - tStart)))), info.ms); }
   }
   document.getElementById("status").textContent =
-    `${app.titel} — WebAssembly (${smaak}), ${deel.modules.length} modules; laden ${Math.round(tLaden)} ms, cellen ${Math.round(tRun)} ms; geen JMVM, geen compiler`;
+    `${app.titel} — WebAssembly (${smaak}), ${(app.libs || []).length ? (app.libs || []).length + " prebuilt + " : ""}${deel.modules.length} modules; laden ${Math.round(tLaden)} ms, cellen ${Math.round(tRun)} ms; geen JMVM, geen compiler`;
   window.__app = { smaak, laden: tLaden, run: tRun, modules: deel.modules.length };
 })().catch((e) => { document.getElementById("status").textContent = "fout: " + e.message; console.error(e); });
 </script>

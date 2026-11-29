@@ -1,0 +1,60 @@
+//%% [markdown]
+// # The new TOP kernel: editors from types, rendered in the DOM
+//
+// A task is a **value** (`K.Task`, from `lib/task.spp`): the structure is
+// data, and an event gives a new task with the pure function `K.step`. Its
+// value and its UI are observations of the task. The UI is a `Ui` tree
+// (`lib/ui.spp`) that says *what* there is: editors with their fields, views,
+// buttons and whether they are enabled. A small renderer
+// (`websapl/js/ui_render.js`) turns it into HTML, deriving the widgets from
+// the type of the value. Design: `docs/2026-11-28_top_orthogonal_design.md`.
+//
+// An editor starts without a value (`NoValue`). After the first valid input
+// its value is `Unstable`. `K.withOk` puts it in a `Step` with an **Ok**
+// button, enabled once there is a value; Ok makes the value `Stable`.
+//%%
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+
+::Customer = { !name : String, !age : Int, !member : Bool }
+//%%
+K.cell (K.withOk (K.enter "Customer" (Sh.ofCon Customer)))
+//%% [markdown]
+// Try an age like `abc`: the editor says what is wrong and the value stays
+// what it was. The text field keeps your text while it has the focus.
+//
+// ## Steps, in sequence and in parallel
+//
+// The order workflow from Toppyt: two editors side by side (`K.both`), a
+// button that computes a quote, and two buttons on the quote.
+//%%
+::Order = { !customerName : String, !destination : String, !quantity : Int, !totalPrice : Int }
+
+::Address = { !street : String, !city : String }
+
+::Delivery = Pickup | Ship { !to : Address, !express : Bool }
+
+computePrice c n = let base = n * 100 in if (member c) (base - (base / 10)) base
+
+orderWorkflow c n =
+  K.onAction "Compute quote"
+    (K.both (K.edit "Customer details" c) (K.edit "Quantity" n))
+    orderQuote
+
+orderQuote (c, n) =
+  let price = computePrice c n,
+      summary = T.concat [name c, ": ", T.showInt n, " pieces = EUR ", T.showInt price] in
+  K.onActions (K.view "Quote" summary)
+    [("Adjust", \x -> orderWorkflow c n),
+     ("Place order", \x -> K.done (Order (name c) "" n price))]
+//%%
+K.cell (orderWorkflow (Customer "Jan" 41 False) 2)
+//%% [markdown]
+// ## A sum type with a nested record
+//
+// The constructor is a choice; the fields follow the chosen constructor, and
+// a record inside a record is a fieldset inside a fieldset. The task ids and
+// field paths (`0/1:to/street`) tell the kernel where an input belongs.
+//%%
+K.cell (K.withOk (K.edit "Delivery" (Ship (Address "Kerkstraat 1" "Nijmegen") False)))

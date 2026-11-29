@@ -35,3 +35,5 @@ printf '%s\n%s\n%s\n' "$T/nb_base.rtb" "$U/nb_base.mt.wasm" "$U/nb_base.mt.json"
 } > "$U/nb_base.BRON.txt"
 
 echo "nb_base gebouwd in $U (mk: $(wc -c < "$U/nb_base.mk.wasm" | tr -d ' ') B, mt: $(wc -c < "$U/nb_base.mt.wasm" | tr -d ' ') B)"
+# The prebuilt library modules (engine/r2w/libs/) belong to one nb_base.
+echo "nb_base changed: also run node websapl/tools/build_r2w_libs.js (prebuilt TOP libraries)"

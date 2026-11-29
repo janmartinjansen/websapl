@@ -1,0 +1,69 @@
+//%% [markdown]
+// # Shares on a server, two tabs
+//
+// The same tasks as in `shares.spp`, but now in two tabs, A and B, with the
+// shares on a server: the real `server/shares.spp`, simulated in this page
+// (`lib/task_sim.spp`). Tabs and server send each other messages (`lees`,
+// `schrijf`, `update`, `ok`, `conflict`). They go through a queue you can
+// see; below each cell you deliver them yourself or let them go at once.
+//
+// Both tabs are live: type in A or in B.
+//%%
+import "lib/text.spp" as T
+import "lib/task.spp" as K
+import "lib/task_sim.spp" as Sim
+
+stock =: K.shareOf "stock" 10
+
+task =: K.both (K.editShared "Stock" stock) (K.viewShared "Monitor" stock)
+//%% [markdown]
+// ## A conflict
+//
+// After connecting, messages wait until you deliver them. Type 3 in A and 8
+// in B, **before** delivering: both write on version 0. The first write to arrive wins; the other tab
+// gets a conflict with the new value, and its editor says so.
+//%%
+Sim.cellManual [("A", task), ("B", task)]
+//%% [markdown]
+// ## Stock in A, alarm in B
+//
+// Toppyt example 3 over two tabs, delivered at once. Type a stock of 3 in
+// A: the alarm in B offers **Restock (+10)**, which writes the share on the
+// server, and A follows.
+//%%
+alarm n =
+  if (n < 5)
+    (K.onAction "Restock (+10)" (K.view "Alarm" (T.concat ["Low stock (", T.showInt n, ")!"]))
+      (\x -> K.andThen (K.modify stock plusTen) (\m -> K.view "Alarm" m)))
+    (K.view "Alarm" "Stock is fine")
+
+plusTen !n = n + 10
+//%%
+Sim.cell [("A", K.editShared "Warehouse editor" stock), ("B", K.withShared stock alarm)]
+//%% [markdown]
+// ## A task begun in A, finished in B
+//
+// `K.sharedTask name task`: the state of the task itself is a share. After
+// every input or button the tab writes the new tree to the server, with the
+// continuations (functions) inside, by `pack`; the other tab gets it and
+// shows the same step. Change the name in A, compute the quote in A, and
+// place the order in B.
+//%%
+::Customer = { !name : String, !city : String, !discount : Bool }
+
+::Order = { !customerName : String, !destination : String, !quantity : Int, !totalPrice : Int }
+
+computePrice c n = let base = n * 100 in if (discount c) (base - (base / 10)) base
+
+orderWorkflow c n = K.onAction "Compute quote" (K.both (K.edit "Customer details" c) (K.edit "Quantity" n)) orderQuote
+
+orderQuote (c, n) =
+  let price = computePrice c n,
+      summary = T.concat [name c, " (", city c, "): ", T.showInt n, " pieces = EUR ", T.showInt price] in
+  K.onActions (K.view "Quote" summary)
+    [("Adjust", \x -> orderWorkflow c n),
+     ("Place order", \x -> K.done (Order (name c) (city c) n price))]
+
+order =: K.sharedTask "order" (orderWorkflow (Customer "Jan" "Den Helder" False) 2)
+//%%
+Sim.cell [("A", order), ("B", order)]

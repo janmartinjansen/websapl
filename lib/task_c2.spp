@@ -1,0 +1,125 @@
+// lib/task_c2.spp -- C2Sketch on the new TOP kernel (step 4d, 29 November
+// 2026): users and assignment. Ported from the frozen lib/top_c2.spp (trede
+// 5); semantics: lib/c2sketch.spp (module C2sketch, unchanged, so the texts
+// it makes itself, such as "is op" and "bezig", are still Dutch).
+//
+//   import "lib/task_c2.spp" as TC
+//   import "lib/taxi_minimal.spp" as X
+//   Sim.cell [("Tom", TC.actorTask X.model X.tom), ("Carrie", TC.actorTask X.model X.carrie)]
+//
+// The state of the model (C.Stand) is a share that takes events
+// (K.shareWithEvents): over the wire goes a C.Gebeurtenis, not the whole
+// state. Whoever keeps the share (the server, or the local driver) applies
+// C.controle (may this actor do this?) and then C.pas, or refuses with the
+// message of C.controle. That is a check of the model, not security: who the
+// actor is, the tab says itself.
+//
+// Per actor there is an ordinary task: what they see (their place, their
+// task list with the status, the messages in the spaces they read) and a
+// message field, with as buttons what model and state allow now: start or
+// finish a task, say something in a space, go to another place. A button
+// sends the event (K.send) and then shows the screen again.
+module TaskC2
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/c2sketch.spp" as C
+import "lib/task.spp" as K
+
+::list = Nil | Cons !x xs
+
+// == The state as a share =====================================================
+
+stateShare m = K.shareWithEvents "state" (Sh.ofValue (C.begin m)) (C.begin m) (handle m)
+
+handle m ev s = handleWith ev s (C.controle m ev s)
+
+handleWith ev s c = if (T.isEmpty c) (K.Applied (C.pas ev s)) (K.Refused c)
+
+// == The screen of an actor ===================================================
+
+actorTask m a = screen m a ""
+
+// message: "" or why the previous event was refused.
+screen m a message = withMessage message (K.stepWith (K.both (K.viewSharedWith "" (showFor m a) (stateShare m)) (K.edit "Message" "")) (buttons m a))
+
+withMessage message t = if (T.isEmpty message) t (K.both (K.view "⚠️ Refused" message) t)
+
+// The value of the step is a pair (state, message text).
+stateOf pr = case pr ((s, t) -> s)
+
+textOf pr = case pr ((s, t) -> t)
+
+time s = C.klok s + 1
+
+// All buttons there can be for this actor; the guard (on the state and the
+// message) says which are enabled now.
+buttons m a =
+  L.concat [L.concatMap (taskButtons m a) (L.map C.bladId (C.takenlijst m a)),
+            L.map (sayButton m a) (writeSpaces m a),
+            L.map (goButton m a) (L.map C.locNaam (C.locaties m))]
+
+taskButtons m a id =
+  [K.OnAction (T.append "Start " id) (can (mayStart id)) (act m a (startEv a id)),
+   K.OnAction (T.append "Finish " id) (can (mayFinish a id)) (act m a (finishEv a id))]
+
+sayButton m a r = K.OnAction (T.append "Say in " r) (can (maySay m a r)) (act m a (sayEv a r))
+
+goButton m a l = K.OnAction (T.append "Go to " l) (can (mayGo a l)) (act m a (goEv a l))
+
+// A guard on (state, text), as a guard on the value of the step.
+can p w = K.hasValue w /\ p (stateOf (K.valueGet w)) (textOf (K.valueGet w))
+
+// After the button: send the event, then the screen again (with the message
+// when it was refused).
+act m a makeEv pr = K.andThen (K.send (stateShare m) (makeEv (stateOf pr) (textOf pr))) (screen m a)
+
+mayStart id s t = C.isOpen (C.statusVan s id)
+
+mayFinish a id s t = C.isBezigDoor a (C.statusVan s id)
+
+// Say something in a space: there is a message, and the actor is busy with a
+// task that writes in that space (stricter than C.controle, which counts
+// every task on the task list; see the frozen lib/top_c2.spp).
+maySay m a r s t = (T.isEmpty (T.trim t) == False) /\ L.any (busyWriting a r s) (C.takenlijst m a)
+
+busyWriting a r s b = C.isBezigDoor a (C.statusVan s (C.bladId b)) /\ L.any (writesIn r) (C.infoReqs (C.bladTaak b))
+
+writesIn r q = C.schrijft q /\ T.equal (C.ruimte q) r
+
+mayGo a l s t = (L.isEmpty (C.directOp s a) == False) /\ (L.any (T.equal l) (C.directOp s a) == False)
+
+startEv a id s t = C.StartTaak (time s) a id
+
+finishEv a id s t = C.RondAf (time s) a id
+
+sayEv a r s t = C.Info (time s) a r t
+
+goEv a l s t = C.Verplaats (time s) a (firstOf (C.directOp s a)) l
+
+firstOf xs = case xs (Cons x r -> x) (Nil -> "")
+
+// The spaces a task of this actor can write in (or read).
+writeSpaces m a = unique (L.concatMap (spacesOf C.schrijft) (C.takenlijst m a)) Nil
+
+readSpaces m a = unique (L.concatMap (spacesOf C.leest) (C.takenlijst m a)) Nil
+
+spacesOf p b = L.map C.ruimte (L.filter p (C.infoReqs (C.bladTaak b)))
+
+unique xs acc = case xs (Nil -> acc) (Cons x r -> unique r (if (L.any (T.equal x) acc) acc (L.append acc [x])))
+
+// == What an actor sees =======================================================
+
+// Plain text, one line per item (the renderer shows it as is).
+showFor m a s =
+  T.join K.nl
+    (L.concat [[T.concat ["Time ", T.showInt (C.klok s), " · ", C.toonPlek m s a], "Tasks:"],
+               L.map (\l -> T.append "- " (T.trim l)) (C.toonBoom m s a),
+               ["Spaces you read:"],
+               L.map (showSpace s) (readSpaces m a)])
+
+showSpace s r = T.concat ["- ", r, ": ", T.join " | " (L.map showMessage (messagesIn s r))]
+
+showMessage b = T.concat [C.van b, ": ", C.tekst b]
+
+messagesIn s r = L.concatMap (\x -> if (T.equal (C.inRuimte x) r) (C.berichten x) Nil) (C.inhoud s)

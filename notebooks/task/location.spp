@@ -1,0 +1,55 @@
+//%% [markdown]
+// # Where a task runs: on the server
+//
+// `K.sharedTask` keeps the state of a task in a share, but each tab runs
+// `step` itself and writes the whole tree back. When two tabs act at the same
+// time, the second write conflicts and its action is lost.
+//
+// `K.onServer name task` runs the task where its share is kept: the tab
+// sends each input or button as an **event**, the server applies `step`, and
+// the new tree comes back to every tab. Events are applied one after the
+// other, so nothing is lost to a conflict. An event the server cannot apply
+// (invalid input, or a step that has moved on) is refused, with the reason
+// shown in the tab that sent it.
+//
+// Below, messages wait until you deliver them. In each cell, change the name
+// in A and the quantity in B **before** delivering, then deliver everything.
+//%%
+import "lib/text.spp" as T
+import "lib/task.spp" as K
+import "lib/task_sim.spp" as Sim
+
+::Customer = { !name : String, !city : String, !discount : Bool }
+
+::Order = { !customerName : String, !destination : String, !quantity : Int, !totalPrice : Int }
+
+computePrice c n = let base = n * 100 in if (discount c) (base - (base / 10)) base
+
+orderWorkflow c n = K.onAction "Compute quote" (K.both (K.edit "Customer details" c) (K.edit "Quantity" n)) orderQuote
+
+orderQuote (c, n) =
+  let price = computePrice c n,
+      summary = T.concat [name c, " (", city c, "): ", T.showInt n, " pieces = EUR ", T.showInt price] in
+  K.onActions (K.view "Quote" summary)
+    [("Adjust", \x -> orderWorkflow c n),
+     ("Place order", \x -> K.done (Order (name c) (city c) n price))]
+
+jan =: Customer "Jan" "Den Helder" False
+//%% [markdown]
+// ## On the server: both changes survive
+//%%
+Sim.cellManual [("A", K.onServer "order" (orderWorkflow jan 2)), ("B", K.onServer "order" (orderWorkflow jan 2))]
+//%% [markdown]
+// ## A shared task: one change is lost
+//%%
+Sim.cellManual [("A", K.sharedTask "order" (orderWorkflow jan 2)), ("B", K.sharedTask "order" (orderWorkflow jan 2))]
+//%% [markdown]
+// ## Moving a running task to the server
+//
+// `K.movable name task` runs the task here, in the tab, with a button **Move
+// to server** while the slot `name` on the server is free.
+// `K.serverSlot name` shows that slot from another tab. Change the name in A
+// (only A sees it), then move: the task goes to the server with its state,
+// B gets it, and from then on both tabs work on it through the server.
+//%%
+Sim.cell [("A", K.movable "order2" (orderWorkflow jan 2)), ("B", K.serverSlot "order2")]

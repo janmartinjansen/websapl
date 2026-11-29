@@ -63,6 +63,7 @@ async function referentie(nb) {
       const sess = await maakSessie(rt, {});
       const base = await sess.laadModule(await WebAssembly.compile(fs.readFileSync(path.join(U, `nb_base.${smaak}.wasm`))),
         JSON.parse(fs.readFileSync(path.join(U, `nb_base.${smaak}.json`), "utf8")));
+      for (const lib of app.libs || []) await sess.laadModule(await WebAssembly.compile(fs.readFileSync(path.join(U, "libs", `${lib}.${smaak}.wasm`))), JSON.parse(fs.readFileSync(path.join(U, "libs", `${lib}.${smaak}.json`), "utf8")));
       const handles = [];
       for (const m of deel.modules) handles.push(await sess.laadModule(await WebAssembly.compile(fs.readFileSync(path.join(repo, "websapl", "apps", naam, m.wasm))), m.meta));
       let diff = [];

@@ -1,0 +1,1138 @@
+// lib/task.spp -- the TOP kernel, orthogonal redesign, step 1 (28 November 2026).
+// Design: docs/2026-11-28_top_orthogonal_design.md (§3, §4, §8).
+// The frozen kernel lib/top.spp (module Top) is the behavioural oracle.
+//
+// A task is a value of type Task: the structure is data (to inspect, store
+// with pack, move), the parts that compute (the continuation of a step, a
+// guard, a transformation) are ordinary function values inside it.
+// Evaluation is a pure `step` from an event and a task to a new task. The
+// value (`valueOf`), the UI (`ui`, a Ui tree, lib/ui.spp) and a text form
+// (`asText`) are observations of the task.
+//
+//   import "lib/task.spp" as K
+//   ::Customer = { !name : String, !age : Int }
+//   t = K.begin (K.withOk (K.enter "Customer" (Sh.ofCon Customer)))  -- NoValue
+//   t2 = K.step (K.SetField "0/1" "name" "Ada") t                    -- editor: Unstable
+//   t3 = K.step (K.Press "0" "Ok") t2                                -- Stable (Customer "Ada" 0)
+//   K.cell (K.withOk (K.enter "Customer" (Sh.ofCon Customer)))       -- as a notebook cell
+//
+// Editors carry their shape (Sh.Ty): the UI is derived from it, and input
+// text is converted by it. `edit label v` takes the shape from the value
+// (fine for records and sum types; a Bool needs `editAs label Sh.TBool b`).
+//
+// Task ids are paths: the root is "0", the children of a task with id p are
+// p/1, p/2, ... (`begin` and `number` hand them out; builders leave them
+// empty). A task that is replaced (a step continues) gets id p#1, then p#2,
+// ...: an event meant for the old task does not reach the new one. `Map`
+// has no id of its own; it passes its id to the task inside.
+//
+// Shares (step 4, design §3.2): a `Share` is shared data with a name. An
+// editor or view over a share (`editShared`, `viewShared`) keeps the value
+// and the version it knows in its source (`Shared`); a new version arrives
+// as the event `ShareChanged share version value`. What a task wants to
+// write stays in the tree as an effect (`Out [Write ...] task`); whoever
+// runs the task (a driver) takes the effects out (`outgoing`,
+// `withoutOutgoing`) and carries them out, and `needs` says which shares a
+// task wants to see and which version it knows. `step` itself has no
+// effects. The local driver below (`run`, `runStep`) keeps the shares in
+// memory; a server driver sends the same writes as messages.
+//
+// TopHat proposals (design §9.1): K2 (a stable value never changes: a stable
+// part takes no more events and is shown read-only), K3 (Fail and `fails`:
+// a continuation that fails is not available) and K8 (`Map`, transform) are
+// here, and K5 (Pool: a list the user adds to and removes from) and K6
+// (Reflect: the value of a task mirrored in a share); K7 are the laws in
+// tests/task/laws_test.spp. K1 and K4 wait.
+module Task
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/display.spp" as D
+import "lib/ui.spp" as U
+
+::list = Nil | Cons !x xs
+
+// == Values, tasks and events =================================================
+
+// The observable value of a task. (Failure is not a value but a task, Fail:
+// K3, design §9.1. Invalid input in an editor is a message.)
+::Value = NoValue | Unstable x | Stable x
+
+// Shared data: a name, the shape of the value (the editor's widgets, and the
+// type on the wire), the initial value, and Nil, or [f] for a share that
+// takes events (step 5): f event value gives Applied <new value> or Refused
+// <message>. Whoever keeps the share (the local driver, the server) applies
+// f; so it also checks whether the event is allowed.
+::Share = Share !name !shape initial handlers
+
+::Outcome = Applied x | Refused !message
+
+// Where the value of an editor or view lives.
+// Local value: the task owns the value (NoValue or Unstable x).
+// Shared share version x: a share; version -1 means the value is not known
+//   yet. The task keeps the last version it knows.
+::Source = Local value | Shared share !version x
+
+// Edit id label shape source message: an editor. The value (in the source)
+//   is NoValue or Unstable; message is "" or what was wrong with the last
+//   input (or that a write came too late).
+// View id label shape source: shows the value of the source; value Unstable
+//   x (NoValue while a share is not known).
+// Done x: value Stable x, nothing to show.
+// Map f task: the value of task, transformed by f (TopHat transform).
+// Step id task conts: runs task; a continuation that applies replaces the
+//   step. Value NoValue.
+// All id tasks: all tasks at once; value the list of their values (stable
+//   when all are).
+// Any id tasks: all tasks at once; value the first stable value, else the
+//   first value.
+// Watch id share version make task: task = make (the value of the share),
+//   made again (with a new id) for every new version. Value that of task.
+// Modify id share f version new state: writes f (the value of the share) as
+//   soon as that is known (state 0 -> 1), and again after a conflict; value
+//   Stable new once the write is confirmed (state 2), not before: a stable
+//   value never changes (K2), and a write can still lose a conflict.
+// Out effects task: task, plus effects that still have to go out (of this
+//   task, or of a task it replaced); gone after withoutOutgoing.
+// ViewText id label f source: shows f (the value of the source), a text;
+//   value Unstable x, as View.
+// Pool id template tasks count: a list of tasks the user adds to (a new
+//   copy of template, button Add) and removes from (button Remove next to
+//   each); count makes the next id (p/1, p/2, ...: never reused, so an event
+//   for a removed task cannot reach a new one). Value Unstable (the values
+//   of the tasks that have one): never stable, a pool can always grow (K5).
+// Reflect id share version task: runs task and writes its value (a Value,
+//   so also whether it has one) to share whenever it changes; tasks elsewhere
+//   watch the share (withShared). A write that comes too late is written
+//   again on the new version: the mirror follows the task (K6).
+// Remote id share version task message: a task that runs where its share
+//   is kept (on the server: K.onServer). The tab shows the last tree it got
+//   (task) and sends each input or button as an event; the server applies
+//   `step` and the new tree comes back as a new version. Events are applied
+//   one after the other, so no action is lost to a conflict; an event the
+//   server cannot apply is refused, and message says why (in this tab only).
+// Movable id share version free moving task message: task runs here, with a
+//   button "Move to server" while the slot (share) on the server is free
+//   (it holds Fail). Moving writes the task, renumbered under the share's
+//   name, to the slot (moving 1); once that is confirmed, this becomes a
+//   Remote of the same slot. If someone else moved a task there first, the
+//   write conflicts: the task stays here, with a message.
+// Fail: a task that can never be taken (TopHat ↯, K3): no value, nothing to
+//   show. A button or OnValue whose continuation fails is not available, so
+//   which buttons are possible can be read from the tree (`fails`).
+// Send id share event value: sends an event to a share that takes events;
+//   value NoValue until the answer, then Stable "" (processed) or Stable
+//   <message> (refused).
+// SharedTask id share version task: the state of task itself is a share
+//   (with the type "Task"): whoever runs it writes the new tree after every
+//   input or button, and a new version from someone else replaces the
+//   tree. So a task begun in one tab can be finished in another. The ids
+//   inside start at the share's name, the same in every tab.
+//
+// Watch and Modify are constructors, not combinators over Edit/View (design
+// §3.2 hoped for that): remaking a task on every version is K6
+// (reflect/withDependent, not ported), and Modify must retry on a conflict.
+::Task = Edit !id !label !shape source !message
+       | View !id !label !shape source
+       | Done x
+       | Map f task
+       | Step !id task conts
+       | All !id tasks
+       | Any !id tasks
+       | Watch !id share !version make task
+       | Modify !id share f !version new !state
+       | Out effects task
+       | SharedTask !id share !version task
+       | ViewText !id !label f source
+       | Send !id share event value
+       | Fail
+       | Pool !id template tasks !count
+       | Reflect !id share !version task
+       | Remote !id share !version task !message
+       | Movable !id share !version !free !moving task !message
+
+// OnAction label guard next: a button, enabled when guard (the value of the
+//   task) holds. OnValue guard next: continue as soon as guard holds.
+// guard :: Value -> Bool; next :: x -> Task gets the value of the task.
+::Cont = OnAction !label guard next | OnValue guard next
+
+// SetField task field text: a field of an editor changed. The field is a
+//   path: "" is the whole value, "name" a field of a record (or of the
+//   current constructor of a sum type), "address/street" a field inside it.
+// Press task action: a button of a step.
+// ShareChanged share version x: a share has a new value (for every task on
+//   that share that knows an older version).
+// ShareConflict by share version x: the write of task `by` came too late;
+//   this is the current value (for the other tasks a ShareChanged).
+// Processed by message: the event of task `by` was processed ("") or refused
+//   (the message).
+::Event = SetField !task !field !text | Press !task !action
+        | ShareChanged !share !version x | ShareConflict !by !share !version x
+        | Processed !by !message
+
+// Write share version x by: write x, starting from version (the write
+// conflicts when the share has a newer version by now); by is the id of the
+// task that writes.
+// Emit share event by: an event for a share (the whole Share, with its
+// handler).
+::Effect = Write !share !version x !by | Emit share event !by
+
+// == Builders =================================================================
+
+// An editor without a value: the form starts empty.
+enter label shape = Edit "" label shape (Local NoValue) ""
+
+// An editor with a start value.
+editAs label shape v = Edit "" label shape (Local (Unstable v)) ""
+
+edit label v = editAs label (Sh.ofValue v) v
+
+viewAs label shape x = View "" label shape (Local (Unstable x))
+
+view label x = viewAs label (Sh.ofValue x) x
+
+done x = Done x
+
+// A task that fails (K3): use it as a continuation that is not possible,
+// e.g. `\x -> if (x > 0) (next x) K.fail`.
+fail = Fail
+
+// A pool (K5): starts empty, or with these tasks.
+pool template = Pool "" template Nil 0
+
+poolWith template ts = Pool "" template ts 0
+
+addLabel = "Add"
+
+removeLabel = "Remove"
+
+// The id of the Remove button of a task in a pool: below the task's own id.
+removeId c = T.append (taskId c) "/-"
+
+// Reflect (K6): the value of t, mirrored in sh. `mirror name` is a share for
+// that: it holds a Value (NoValue at first).
+reflect sh t = Reflect "" sh (0 - 1) t
+
+mirror name = share name (Sh.TUnknown "Value") NoValue
+
+// A task that runs on the server (location, design §8 step 5): its state is
+// a share that takes events, and the server applies step (serverStep). The
+// ids inside start at the name, as with sharedTask.
+onServer name t = Remote "" (shareWithEvents name taskShape (number name t) serverStep) (0 - 1) (View "" "" Sh.TStr (Local (Unstable "(waiting for the task)"))) ""
+
+// What the server does with an event for the task: refuse it when it is
+// meant for a part that is no longer there or a button that is not
+// available, when the task would write to shares (not yet on the server),
+// or when the input is invalid; else apply step.
+serverStep ev x =
+  if (accepts ev x == False) (Refused (notThere ev))
+  (serverStepped ev (step ev x))
+
+serverStepped ev x2 =
+  if (L.isEmpty (outgoing x2) == False) (Refused "a task on the server cannot use shares yet")
+  (if (T.isEmpty (inputMessage ev x2) == False) (Refused (inputMessage ev x2)) (Applied x2))
+
+// Is there a part of x that takes this event?
+accepts ev x =
+  case ev
+    (SetField j f s -> L.any (T.equal j) (editIds x))
+    (Press j a -> L.any (T.equal a) (buttonsFor j x))
+    (_ -> False)
+
+notThere ev =
+  case ev
+    (SetField j f s -> T.concat ["the task has moved on: ", j, " is no longer there"])
+    (Press j a -> T.concat ["not available now: ", a])
+    (_ -> "not for this task")
+
+// The enabled buttons of the part with id j (a step, a pool, or the Remove
+// button of a task in a pool).
+buttonsFor j t =
+  case t
+    (Step i b cs -> if (T.equal i j) (enabledLabels (valueOf b) cs) (buttonsFor j b))
+    (Pool i tm ts n -> if (T.equal i j) [addLabel] (if (L.any (isRemoveOf j) ts) [removeLabel] (L.concatMap (buttonsFor j) ts)))
+    (_ -> L.concatMap (buttonsFor j) (children t))
+
+// The message of the editor an input was for ("" when it was fine).
+inputMessage ev x = case ev (SetField j f s -> messageAt j x) (_ -> "")
+
+messageAt j t = case t (Edit i l s src m -> if (T.equal i j) m "") (_ -> firstNonEmpty (L.map (messageAt j) (children t)))
+
+// Moving a task (location, detach as migration): a slot on the server that
+// holds a task, or Fail while nothing has moved there. serverSlot shows the
+// slot from another tab; movable runs a task here that can move into it.
+slotShare name = shareWithEvents name taskShape Fail serverStep
+
+serverSlot name = Remote "" (slotShare name) (0 - 1) (View "" "" Sh.TStr (Local (Unstable "(waiting for the task)"))) ""
+
+movable name t = Movable "" (slotShare name) (0 - 1) False 0 t ""
+
+moveLabel = "Move to server"
+
+movedFirst = "Someone else moved a task here first; yours stays here."
+
+// Is the event for a part of the remote task (its ids start at the name)?
+forRemote name ev = case ev (SetField j f s -> underName name j) (Press j a -> underName name j) (_ -> False)
+
+underName name j = T.equal j name \/ T.startsWith (T.append name "/") j \/ T.startsWith (T.append name "#") j
+
+transform f t = Map f t
+
+// In sequence.
+stepWith t conts = Step "" t conts
+
+// Continue with f v after the button `label`, when the task has a value v.
+onAction label t f = Step "" t [OnAction label hasValue f]
+
+// More buttons: [(label, f), ...].
+onActions t pairs = Step "" t (L.map actionPair pairs)
+
+actionPair (label, f) = OnAction label hasValue f
+
+// Continue with f v as soon as the task has a stable value v.
+andThen t f = Step "" t [OnValue isStable f]
+
+// Continue with f v as soon as the task has a value v.
+onValue t f = Step "" t [OnValue hasValue f]
+
+// A button Ok that makes the value of the task stable.
+withOk t = onAction ok t done
+
+ok = "Ok"
+
+// In parallel. allOf: the list of all values; both: the same as a pair;
+// anyOf: the first stable value, else the first value.
+allOf ts = All "" ts
+
+both a b = Map pairOf (All "" [a, b])
+
+anyOf ts = Any "" ts
+
+pairOf xs = case xs (Cons a r -> case r (Cons b r2 -> (a, b)))
+
+// Shares. `share name shape initial`; `shareOf name initial` takes the shape
+// from the value (not for a Bool: that looks like an Int at run time).
+share name shape initial = Share name shape initial Nil
+
+shareOf name initial = share name (Sh.ofValue initial) initial
+
+// A share that takes events: f event value gives Applied x or Refused msg.
+shareWithEvents name shape initial f = Share name shape initial [f]
+
+shareHandlers sh = case sh (Share n s x hs -> hs)
+
+// A view of a share as text: f value gives the text.
+viewSharedWith label f sh = ViewText "" label f (Shared sh (0 - 1) (shareInitial sh))
+
+viewWith label f x = ViewText "" label f (Local (Unstable x))
+
+// Send an event to a share that takes events; value Stable "" when it was
+// processed, Stable <message> when it was refused.
+send sh ev = Out [Emit sh ev ""] (Send "" sh ev NoValue)
+
+shareName sh = case sh (Share n s x hs -> n)
+
+shareShape sh = case sh (Share n s x hs -> s)
+
+shareInitial sh = case sh (Share n s x hs -> x)
+
+// The type of the value as text (for W.packT on the wire).
+shareType sh = Sh.tyName (shareShape sh)
+
+// An editor and a view over a share.
+editShared label sh = Edit "" label (shareShape sh) (Shared sh (0 - 1) (shareInitial sh)) ""
+
+viewShared label sh = View "" label (shareShape sh) (Shared sh (0 - 1) (shareInitial sh))
+
+// make (the value of the share), made again for every new version.
+withShared sh make = Watch "" sh (0 - 1) make (View "" "" Sh.TStr (Local (Unstable waitingText)))
+
+// Write f (the value of the share); value Stable (the new value).
+modify sh f = Modify "" sh f (0 - 1) (shareInitial sh) 0
+
+waitingText = "(waiting for the shared value)"
+
+// A task whose state is shared under a name. Its ids start at that name
+// (`order`, `order/1`, ...), so they are the same in every tab.
+sharedTask name t = SharedTask "" (Share name taskShape (number name t) Nil) (0 - 1) (View "" "" Sh.TStr (Local (Unstable "(waiting for the task)")))
+
+// The shape of a share that holds a task: its type on the wire is "Task"
+// (a tree with functions inside: it goes with pack, not as data).
+taskShape = Sh.TUnknown "Task"
+
+isTaskShare sh = T.equal (shareType sh) "Task"
+
+// The value of a share as text; a task as the lines of its state, or its
+// value when it has nothing left to show.
+shareValueText sh x = if (isTaskShare sh) (T.concat ["task { ", taskLines x, " }"]) (showAny x)
+
+taskLines x = if (fails x) "(empty)" (if (L.isEmpty (textLines x)) (T.append "done, value: " (showValue (valueOf x))) (T.join " | " (textLines x)))
+
+// == Task ids =================================================================
+
+begin t = number "0" t
+
+// Gives the task and its children their ids, and runs continuations that
+// already apply (an OnValue on a task that already has a value).
+number p t =
+  case t
+    (Edit i l s src m -> Edit p l s src m)
+    (View i l s src -> View p l s src)
+    (Done x -> t)
+    (Map f u -> Map f (number p u))
+    (Step i b cs -> continueStep p (number (child p 1) b) cs)
+    (All i ts -> All p (numberFrom p 1 ts))
+    (Any i ts -> Any p (numberFrom p 1 ts))
+    (Watch i sh v f u -> Watch p sh v f (number (child p 1) u))
+    (Modify i sh f v x st -> Modify p sh f v x st)
+    (Out es u -> withOut (L.map (claim p) es) (number p u))
+    (SharedTask i sh v u -> SharedTask p sh v u)
+    (ViewText i l f src -> ViewText p l f src)
+    (Send i sh e w -> Send p sh e w)
+    (Fail -> Fail)
+    (Pool i tm ts n -> numberPool p tm ts)
+    (Reflect i sh v u -> Reflect p sh v (number (child p 1) u))
+    (Remote i sh v u m -> Remote p sh v u m)
+    (Movable i sh v fr mv u m -> Movable p sh v fr mv (number (child p 1) u) m)
+
+numberFrom p !n ts = case ts (Nil -> Nil) (Cons t rest -> Cons (number (child p n) t) (numberFrom p (n + 1) rest))
+
+child p !n = T.concat [p, "/", T.showInt n]
+
+// p -> p#1, p#k -> p#(k+1); only a # after the last / counts.
+next p = nextFrom p (hashAt p (strlen p - 1))
+
+nextFrom p !j =
+  if (j < 0) (T.append p "#1")
+  (T.concat [T.take (j + 1) p, T.showInt (T.readInt (T.drop (j + 1) p) + 1)])
+
+hashAt s !i = if (i < 0) (0 - 1) (if (strat i s == '#') i (if (strat i s == '/') (0 - 1) (hashAt s (i - 1))))
+
+taskId t =
+  case t
+    (Edit i l s src m -> i)
+    (View i l s src -> i)
+    (Done x -> "")
+    (Map f u -> taskId u)
+    (Step i b cs -> i)
+    (All i ts -> i)
+    (Any i ts -> i)
+    (Watch i sh v f u -> i)
+    (Modify i sh f v x st -> i)
+    (Out es u -> taskId u)
+    (SharedTask i sh v u -> i)
+    (ViewText i l f src -> i)
+    (Send i sh e w -> i)
+    (Fail -> "")
+    (Pool i tm ts n -> i)
+    (Reflect i sh v u -> i)
+    (Remote i sh v u m -> i)
+    (Movable i sh v fr mv u m -> i)
+
+// The tasks directly below a task.
+children t =
+  case t
+    (Edit i l s src m -> Nil)
+    (View i l s src -> Nil)
+    (Done x -> Nil)
+    (Map f u -> [u])
+    (Step i b cs -> [b])
+    (All i ts -> ts)
+    (Any i ts -> ts)
+    (Watch i sh v f u -> [u])
+    (Modify i sh f v x st -> Nil)
+    (Out es u -> [u])
+    (SharedTask i sh v u -> [u])
+    (ViewText i l f src -> Nil)
+    (Send i sh e w -> Nil)
+    (Fail -> Nil)
+    (Pool i tm ts n -> ts)
+    (Reflect i sh v u -> [u])
+    (Remote i sh v u m -> [u])
+    (Movable i sh v fr mv u m -> [u])
+
+// The ids of all editors, in order.
+editIds t = case t (Edit i l s src m -> [i]) (_ -> L.concatMap editIds (children t))
+
+// == The value ================================================================
+
+valueOf t =
+  case t
+    (Edit i l s src m -> sourceValue src)
+    (View i l s src -> sourceValue src)
+    (Done x -> Stable x)
+    (Map f u -> mapValue f (valueOf u))
+    (Step i b cs -> NoValue)
+    (All i ts -> combineAll (L.map valueOf ts))
+    (Any i ts -> combineAny (L.map valueOf ts))
+    (Watch i sh v f u -> valueOf u)
+    (Modify i sh f v x st -> if (st == 2) (Stable x) NoValue)
+    (Out es u -> valueOf u)
+    (SharedTask i sh v u -> valueOf u)
+    (ViewText i l f src -> sourceValue src)
+    (Send i sh e w -> w)
+    (Fail -> NoValue)
+    (Pool i tm ts n -> Unstable (L.map valueGet (L.filter hasValue (L.map valueOf ts))))
+    (Reflect i sh v u -> valueOf u)
+    (Remote i sh v u m -> if (v >= 0) (valueOf u) NoValue)
+    (Movable i sh v fr mv u m -> valueOf u)
+
+sourceValue src = case src (Local w -> w) (Shared sh v x -> if (v >= 0) (Unstable x) NoValue)
+
+// Is the value of the source known (a share: has it arrived)?
+known src = case src (Local w -> True) (Shared sh v x -> v >= 0)
+
+mapValue f w =
+  case w
+    (Unstable x -> Unstable (f x))
+    (Stable x -> Stable (f x))
+    (_ -> w)
+
+// The message of the first editor with a message.
+messageOf t =
+  case t
+    (Edit i l s src m -> m)
+    (_ -> firstNonEmpty (L.map messageOf (children t)))
+
+// The task that sends an event is the one numbered here (an effect made by a
+// builder has no id yet).
+claim p e = case e (Emit sh ev by -> if (T.isEmpty by) (Emit sh ev p) e) (_ -> e)
+
+// Effects that still have to go out, attached to a task: merged with those
+// already there (the old ones first).
+withOut es t =
+  case es
+    (Nil -> t)
+    (_ -> case t (Out es2 u -> Out (L.append es es2) u) (_ -> Out es t))
+
+firstNonEmpty ms = case ms (Nil -> "") (Cons m rest -> if (T.isEmpty m) (firstNonEmpty rest) m)
+
+hasValue w = case w (Unstable x -> True) (Stable x -> True) (_ -> False)
+
+isStable w = case w (Stable x -> True) (_ -> False)
+
+
+always w = True
+
+valueGet w = case w (Unstable x -> x) (Stable x -> x) (_ -> error "Task: the task has no value")
+
+combineAll ws =
+  if (L.all hasValue ws) (if (L.all isStable ws) (Stable (L.map valueGet ws)) (Unstable (L.map valueGet ws))) NoValue
+
+combineAny ws =
+  case (L.filter isStable ws)
+    (Cons w rest -> w)
+    (Nil -> case (L.filter hasValue ws) (Cons w rest -> w) (Nil -> NoValue))
+
+// Does the task fail (K3)? TopHat's F: a pair fails when one part fails, a
+// choice when all parts fail, a step when its task fails.
+fails t =
+  case t
+    (Fail -> True)
+    (Map f u -> fails u)
+    (Step i b cs -> fails b)
+    (All i ts -> L.any fails ts)
+    (Any i ts -> L.all fails ts)
+    (Watch i sh v f u -> fails u)
+    (Out es u -> fails u)
+    (SharedTask i sh v u -> fails u)
+    (Reflect i sh v u -> fails u)
+    (Remote i sh v u m -> fails u)
+    (Movable i sh v fr mv u m -> fails u)
+    (_ -> False)
+
+// A continuation is available when its guard holds and what it would become
+// does not fail.
+available g f w = g w /\ (if (hasValue w) (fails (f (valueGet w)) == False) True)
+
+// == Evaluation: step =========================================================
+
+// An event for another task, or one the task does not know, leaves the
+// task as it is.
+// K2: a task with a stable value takes no more events, so a stable value
+// never changes again (tests/task/laws_test.spp checks it).
+step ev t = if (isStable (valueOf t)) t (stepNode ev t)
+
+stepNode ev t =
+  case t
+    (Edit i l s src m -> stepEdit ev i l s src t)
+    (View i l s src -> if (forSource src ev) (View i l s (sourceAfter src ev)) t)
+    (Done x -> t)
+    (Map f u -> Map f (step ev u))
+    (Step i b cs -> stepStep ev i b cs)
+    (All i ts -> All i (L.map (step ev) ts))
+    (Any i ts -> Any i (L.map (step ev) ts))
+    (Watch i sh v f u -> stepWatch ev i sh v f u)
+    (Modify i sh f v x st -> stepModify ev i sh f v x st t)
+    (Out es u -> withOut es (step ev u))
+    (SharedTask i sh v u -> stepShared ev i sh v u)
+    (ViewText i l f src -> if (forSource src ev) (ViewText i l f (sourceAfter src ev)) t)
+    (Send i sh e w -> case ev (Processed by m -> if (T.equal by i) (Send i sh e (Stable m)) t) (_ -> t))
+    (Fail -> t)
+    (Pool i tm ts n -> stepPool ev i tm ts n)
+    (Reflect i sh v u -> stepReflect ev i sh v u)
+    (Remote i sh v u m -> stepRemote ev i sh v u m t)
+    (Movable i sh v fr mv u m -> stepMovable ev i sh v fr mv u m)
+
+// Input for a share whose value is not known yet is ignored. A new version
+// replaces the value and the message; after a conflict for this editor the
+// message says so.
+stepEdit ev i l s src t =
+  case ev
+    (SetField j field text -> if (T.equal j i /\ known src) (inputEdit i l s src field text) t)
+    (_ -> if (forSource src ev) (Edit i l s (sourceAfter src ev) (if (conflictFor i ev) conflictMessage "")) t)
+
+// On a share the editor takes the new value at once (optimistic) and writes
+// it; the version stays until the confirmation (a ShareChanged) arrives.
+inputEdit i l s src field text =
+  case (attempt s field text src)
+    (Ok v -> case src
+      (Local w -> Edit i l s (Local (Unstable v)) "")
+      (Shared sh n x -> Out [Write (shareName sh) n v i] (Edit i l s (Shared sh n v) "")))
+    (Err msg -> Edit i l s src msg)
+
+// The value the form starts from: the current one, or a default by shape.
+current s src = case (sourceValue src) (Unstable x -> x) (Stable x -> x) (_ -> defaultFor s)
+
+// Converting the text fails on invalid input (an Int field with "abc", a
+// shape without a default); we catch that and keep the value.
+::Attempt = Ok v | Err !msg
+
+attempt s field text src = try (succeeded (inputPath s field text (current s src))) failed
+
+succeeded !v = Ok (deep v)
+
+failed msg = Err msg
+
+// Sh.inputAs for a path: "a/b" sets field b of field a.
+inputPath ty path text v = inputSplit ty path text v (T.indexOf "/" path)
+
+inputSplit ty path text v !k =
+  if (k < 0) (inputHere ty path text v)
+  (inputField ty (T.take k path) (T.drop (k + 1) path) text v)
+
+// Another constructor of a sum type ourselves: Sh.switchTo has no default
+// for a record field.
+inputHere ty path text v =
+  if (T.isEmpty path /\ Sh.isSum ty) (switchCon ty (T.trim text) v)
+  (Sh.inputAs ty path text v)
+
+// Fields with the same name and type keep their value, the others get a
+// default.
+switchCon ty con v =
+  if (Sh.hasAlt con (Sh.alts ty) == False) (error (T.concat ["no constructor ", con, " in ", Sh.tyName ty]))
+  (case (Sh.altFieldsFor ty con)
+    (Nil -> lookup con)
+    (fs -> Sh.make (lookup con) (L.map (carryField (Sh.altFieldsFor ty (constrName v)) v) fs)))
+
+carryField oldFs v f = carryFrom oldFs v f 0
+
+carryFrom fs v f !i =
+  case fs
+    (Nil -> defaultFor (Sh.fieldTy f))
+    (Cons g rest -> if (T.equal (Sh.fieldName g) (Sh.fieldName f) /\ T.equal (Sh.tyName (Sh.fieldTy g)) (Sh.tyName (Sh.fieldTy f))) (getField v i) (carryFrom rest v f (i + 1)))
+
+inputField ty name rest text v =
+  let fs = fieldsIn ty v,
+      i = Sh.indexOfField name fs 0 in
+  if (i < 0) (error (T.concat ["no field ", name, " in ", Sh.tyName ty]))
+  (Sh.make (lookup (constrName v)) (Sh.replaceAt i (inputPath (Sh.fieldTy (Sh.nthL i fs)) rest text (getField v i)) (Sh.fieldValues v 0 (Sh.lenL fs))))
+
+fieldsIn ty v =
+  case ty
+    (Sh.TRec n fs -> fs)
+    (Sh.TSum n as -> Sh.altFieldsFor ty (constrName v))
+    (_ -> Nil)
+
+// A default value by shape: 0, "", False, ..., a record of defaults, the
+// first constructor of a sum type (with defaults for its fields).
+defaultFor ty =
+  case ty
+    (Sh.TRec n fs -> Sh.make (lookup n) (L.map defaultField fs))
+    (Sh.TSum n as -> defaultAlt as)
+    (_ -> Sh.defaultOf ty)
+
+defaultField f = defaultFor (Sh.fieldTy f)
+
+defaultAlt as =
+  case as
+    (Cons a rest -> case (Sh.altFieldsOf a) (Nil -> lookup (Sh.altName a)) (fs -> Sh.make (lookup (Sh.altName a)) (L.map defaultField fs)))
+    (Nil -> error "Task: a sum type without constructors")
+
+// An action for this step, or the event goes to the task below.
+stepStep ev i b cs =
+  case ev
+    (Press j a -> if (T.equal j i) (doAction i b cs a) (continueStep i (step ev b) cs))
+    (_ -> continueStep i (step ev b) cs)
+
+doAction i b cs a =
+  case (actionFor a (valueOf b) cs)
+    (Cons f rest -> continuation i b f)
+    (Nil -> Step i b cs)
+
+// After a change of the task: does an OnValue apply now?
+continueStep i b cs =
+  case (onValueFor (valueOf b) cs)
+    (Cons f rest -> continuation i b f)
+    (Nil -> Step i b cs)
+
+// The continuation takes the effects of the old task along.
+continuation i b f = withOut (outgoing b) (number (next i) (f (valueGet (valueOf b))))
+
+// The continuations of the enabled buttons with this label.
+actionFor a w cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> case c
+      (OnAction l g f -> if (T.equal l a) (if (available g f w) [f] (actionFor a w rest)) (actionFor a w rest))
+      (OnValue g f -> actionFor a w rest))
+
+onValueFor w cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> case c
+      (OnValue g f -> if (available g f w) [f] (onValueFor w rest))
+      (OnAction l g f -> onValueFor w rest))
+
+// All buttons of a step, with whether they are enabled.
+actions w cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> case c
+      (OnAction l g f -> Cons (U.UiAction l (available g f w)) (actions w rest))
+      (OnValue g f -> actions w rest))
+
+enabledLabels w cs = L.concatMap enabledLabel (actions w cs)
+
+enabledLabel a = case a (U.UiAction l e -> if e [l] Nil)
+
+// == Shares ===================================================================
+
+// Is this a (newer) value for the share with this name?
+forShare n !v ev =
+  case ev
+    (ShareChanged m v2 x -> T.equal m n /\ (v2 > v))
+    (ShareConflict w m v2 x -> T.equal m n)
+    (_ -> False)
+
+forSource src ev = case src (Local w -> False) (Shared sh v x -> forShare (shareName sh) v ev)
+
+sourceAfter src ev = case src (Shared sh v x -> Shared sh (eventVersion ev) (eventValue ev)) (_ -> src)
+
+eventVersion ev = case ev (ShareChanged n v x -> v) (ShareConflict w n v x -> v) (_ -> 0)
+
+eventValue ev = case ev (ShareChanged n v x -> x) (ShareConflict w n v x -> x) (_ -> error "Task: no value in this event")
+
+// A conflict for the write of task i.
+conflictFor i ev = case ev (ShareConflict w n v x -> T.equal w i) (_ -> False)
+
+conflictMessage = "Someone else was first: this is the new value."
+
+// A new version: the task starts again (with a new id), and gets the event
+// itself too (it may use the same share).
+stepWatch ev i sh v f u =
+  if (forShare (shareName sh) v ev)
+    (Watch i sh (eventVersion ev) f (step ev (withOut (outgoing u) (number (next (taskId u)) (f (eventValue ev))))))
+    (Watch i sh v f (step ev u))
+
+// The first value: write f of it. A conflict: again, on the new value.
+stepModify ev i sh f !v x !st t =
+  if (forShare (shareName sh) v ev /\ ((st == 0) \/ conflictFor i ev))
+    (Out [Write (shareName sh) (eventVersion ev) (f (eventValue ev)) i] (Modify i sh f (eventVersion ev) (f (eventValue ev)) 1))
+    (if ((st == 1) /\ forShare (shareName sh) v ev) (Modify i sh f (eventVersion ev) x 2) t)
+
+// A new version of the task (from someone else, or the confirmation of our
+// own): replace the tree. An input or button that changes the tree: write
+// the new tree (without its own effects, those go separately).
+stepShared ev i sh v u =
+  if (forShare (shareName sh) v ev) (SharedTask i sh (eventVersion ev) (eventValue ev))
+  (if (isUserEvent ev) (afterUserEvent i sh v u (step ev u)) (SharedTask i sh v (step ev u)))
+
+afterUserEvent i sh v u u2 =
+  if (equal u u2) (SharedTask i sh v u2)
+  (Out [Write (shareName sh) v (withoutOutgoing u2) i] (SharedTask i sh v u2))
+
+isUserEvent ev = case ev (SetField j f s -> True) (Press j a -> True) (_ -> False)
+
+// The effects that still have to go out, and the task without them.
+outgoing t =
+  case t
+    (Out es u -> L.append es (outgoing u))
+    (Remote i sh v u m -> Nil)
+    (_ -> L.concatMap outgoing (children t))
+
+withoutOutgoing t =
+  case t
+    (Out es u -> withoutOutgoing u)
+    (Map f u -> Map f (withoutOutgoing u))
+    (Step i b cs -> Step i (withoutOutgoing b) cs)
+    (All i ts -> All i (L.map withoutOutgoing ts))
+    (Any i ts -> Any i (L.map withoutOutgoing ts))
+    (Watch i sh v f u -> Watch i sh v f (withoutOutgoing u))
+    (SharedTask i sh v u -> SharedTask i sh v (withoutOutgoing u))
+    (Pool i tm ts n -> Pool i tm (L.map withoutOutgoing ts) n)
+    (Reflect i sh v u -> Reflect i sh v (withoutOutgoing u))
+    (Remote i sh v u m -> t)
+    (Movable i sh v fr mv u m -> Movable i sh v fr mv (withoutOutgoing u) m)
+    (_ -> t)
+
+// Which shares the task wants to see, with the version it knows (-1:
+// nothing yet). A Modify needs the share until its write is confirmed.
+::Need = Need share !version
+
+// == Pool (K5) and reflect (K6) ===============================================
+
+// The initial tasks get ids p/1, p/2, ...
+numberPool p tm ts = Pool p tm (numberFrom p 1 ts) (L.length ts)
+
+// Add: a new copy of the template, with the next id. Remove: the task whose
+// Remove button it is. Anything else goes to the tasks.
+stepPool ev i tm ts !n =
+  case ev
+    (Press j a -> if (T.equal j i /\ T.equal a addLabel) (Pool i tm (L.append ts [number (child i (n + 1)) tm]) (n + 1))
+                  (if (T.equal a removeLabel /\ L.any (isRemoveOf j) ts) (Pool i tm (L.filter (notRemoveOf j) ts) n)
+                  (Pool i tm (L.map (step ev) ts) n)))
+    (_ -> Pool i tm (L.map (step ev) ts) n)
+
+isRemoveOf j c = T.equal (removeId c) j
+
+notRemoveOf j c = isRemoveOf j c == False
+
+// A task in a pool, with its Remove button (a step of its own, see removeId).
+poolItemUi sub c = U.UiStep (removeId c) (sub c) [U.UiAction removeLabel True]
+
+// The task first; then, when its value differs from what the share holds,
+// a write of the new value. A new version (someone else's, or a conflict for
+// our write) is compared the same way, so our value is written again.
+stepReflect ev i sh !v u =
+  if (forShare (shareName sh) v ev)
+    (reflectAfter i sh (eventVersion ev) (valueText (eventValue ev)) (step ev u))
+    (reflectAfter i sh v (valueText (valueOf u)) (step ev u))
+
+reflectAfter i sh !v before u2 =
+  if ((v >= 0) /\ (T.equal before (valueText (valueOf u2)) == False))
+    (Out [Write (shareName sh) v (valueOf u2) i] (Reflect i sh v u2))
+    (Reflect i sh v u2)
+
+// A Value as text, to see whether it changed (pack would also see the
+// difference between a part that is computed and one that is not yet).
+valueText w = case w (NoValue -> "NoValue") (_ -> showValue w)
+
+// A refusal (or another message) above a part of the UI.
+withRefusal i m u = if (T.isEmpty m) u (U.UiGroup i "all" [U.UiView (T.append i "/!") "⚠️ Refused" (U.FText m), u])
+
+canMove !v fr !mv = (v >= 0) /\ fr /\ (mv == 0)
+
+// Here: the task takes the events, and the slot's versions are followed
+// (is it free?). Move: write the task, renumbered under the name, with what
+// it still had to send. While moving, the task takes no input (what is
+// written must stay what it is). Confirmed (a version with our task): a
+// Remote of the slot. A conflict: someone else was first; the task stays
+// here, with a message.
+stepMovable ev i sh !v fr !mv u m =
+  if (forShare (shareName sh) v ev)
+    (if ((mv == 1) /\ (conflictFor i ev == False) /\ isOurs u (eventValue ev))
+      (Remote i sh (eventVersion ev) (eventValue ev) "")
+      (if ((mv == 1) /\ (conflictFor i ev == False))
+        (Movable i sh (eventVersion ev) False 1 u m)
+        (Movable i sh (eventVersion ev) (fails (eventValue ev)) 0 u (if (conflictFor i ev) movedFirst m))))
+  (case ev
+    (Press j a -> if (T.equal j i /\ T.equal a moveLabel /\ canMove v fr mv) (moveNow i sh v u) (stepHere ev i sh v fr mv u m))
+    (_ -> stepHere ev i sh v fr mv u m))
+
+// While moving, a new version is the confirmation only when it holds the
+// task we wrote; someone else's task (they were first) means our write will
+// conflict: keep waiting for that.
+isOurs u x = T.equal (taskLines u) (taskLines x)
+
+stepHere ev i sh !v fr !mv u m = if (mv == 1) (Movable i sh v fr mv u m) (Movable i sh v fr mv (step ev u) m)
+
+moveNow i sh !v u = let moved = number (shareName sh) (withoutOutgoing u) in
+  Out (L.append (outgoing u) [Write (shareName sh) v moved i]) (Movable i sh v False 1 moved "")
+
+// A new version replaces the tree (and an old refusal); an input or button
+// for the task goes to the server as an event; its answer (Processed) says
+// whether it was refused.
+stepRemote ev i sh !v u m t =
+  if (forShare (shareName sh) v ev) (Remote i sh (eventVersion ev) (eventValue ev) "")
+  (case ev
+    (Processed by msg -> if (T.equal by i) (Remote i sh v u msg) t)
+    (_ -> if ((v >= 0) /\ forRemote (shareName sh) ev) (Out [Emit sh ev i] (Remote i sh v u "")) t))
+
+// A stable task takes no more events (K2), so it needs no share either.
+needs t = if (isStable (valueOf t)) Nil (needsNode t)
+
+needsNode t =
+  case t
+    (Edit i l s src m -> sourceNeeds src)
+    (View i l s src -> sourceNeeds src)
+    (Watch i sh v f u -> Cons (Need sh v) (needs u))
+    (Modify i sh f v x st -> if (st < 2) [Need sh v] Nil)
+    (SharedTask i sh v u -> Cons (Need sh v) (needs u))
+    (Reflect i sh v u -> Cons (Need sh v) (needs u))
+    (Remote i sh v u m -> [Need sh v])
+    (Movable i sh v fr mv u m -> Cons (Need sh v) (needs u))
+    (ViewText i l f src -> sourceNeeds src)
+    (_ -> L.concatMap needs (children t))
+
+sourceNeeds src = case src (Shared sh v x -> [Need sh v]) (_ -> Nil)
+
+// == The local driver: shares in memory =======================================
+
+// Stored name version value.
+::Stored = Stored !name !version x
+
+// A task with its shares.
+::Running = Running task store
+
+run t = settle 50 (begin t) Nil
+
+runStep ev r = case r (Running t o -> settle 50 (step ev t) o)
+
+runningTask r = case r (Running t o -> t)
+
+runningStore r = case r (Running t o -> o)
+
+// Repeat until there is nothing left to write and every task knows the
+// latest version: create shares, carry out writes (one that is too old
+// becomes a ShareConflict), pass on new versions. A continuation may write
+// again, so a few rounds; fuel against a task that keeps writing forever.
+settle !fuel t o =
+  let o1 = create (needs t) o,
+      r = writeAll (outgoing t) o1 Nil,
+      o2 = writtenStore r,
+      t1 = withoutOutgoing t,
+      t2 = sendAnswers (writtenAnswers r) o2 t1,
+      t3 = sendNew o2 t2 in
+  if ((fuel <= 0) \/ (L.isEmpty (outgoing t3) /\ L.isEmpty (behind (needs t3) o2))) (Running t3 o2) (settle (fuel - 1) t3 o2)
+
+create ns o = case ns (Nil -> o) (Cons n rest -> case n (Need sh v -> create rest (if (L.isEmpty (storedAs (shareName sh) o)) (L.append o [Stored (shareName sh) 0 (shareInitial sh)]) o)))
+
+storedAs name o = L.filter (storedNamed name) o
+
+storedNamed name s = case s (Stored n v x -> T.equal n name)
+
+// The store after the writes, and what the writers get back: Conflict
+// (their write came too late) or Answered (their event was processed, "",
+// or refused, the message).
+::Written = Written !store answers
+
+::Answer = Conflict !share !by | Answered !by !message
+
+writtenStore r = case r (Written o cs -> o)
+
+writtenAnswers r = case r (Written o cs -> cs)
+
+writeAll ws o cs =
+  case ws
+    (Nil -> Written o cs)
+    (Cons w rest -> case w
+      (Write n v x by -> case (storedAs n o)
+        (Cons s r -> case s (Stored n2 v2 x2 ->
+          if (v == v2) (writeAll rest (L.map (replaceStored n (v2 + 1) x) o) cs) (writeAll rest o (L.append cs [Conflict n by]))))
+        (Nil -> writeAll rest o (L.append cs [Conflict n by])))
+      (Emit sh e by -> emitLocal rest sh e by (create [Need sh 0] o) cs))
+
+// An event: apply the share's handler to the stored value.
+emitLocal rest sh e by o cs =
+  case (storedAs (shareName sh) o)
+    (Cons s r -> case s (Stored n v x -> case (shareHandlers sh)
+      (Cons f r2 -> case (f e x)
+        (Applied x2 -> writeAll rest (L.map (replaceStored n (v + 1) x2) o) (L.append cs [Answered by ""]))
+        (Refused m -> writeAll rest o (L.append cs [Answered by m])))
+      (Nil -> writeAll rest o (L.append cs [Answered by (T.append "the share takes no events: " n)]))))
+    (Nil -> writeAll rest o cs)
+
+replaceStored name !v x s = case s (Stored n v2 x2 -> if (T.equal n name) (Stored n v x) s)
+
+sendAnswers cs o t = case cs (Nil -> t) (Cons c rest -> case c
+  (Conflict n by -> sendAnswers rest o (sendStored by (storedAs n o) t))
+  (Answered by m -> sendAnswers rest o (step (Processed by m) t)))
+
+// Every share of which a task knows an older version: a ShareChanged.
+sendNew o t = sendStored "" (behind (needs t) o) t
+
+// by "": a ShareChanged; else a ShareConflict for the write of by.
+sendStored by ss t =
+  case ss
+    (Nil -> t)
+    (Cons s rest -> case s (Stored n v x -> sendStored by rest (step (if (T.isEmpty by) (ShareChanged n v x) (ShareConflict by n v x)) t)))
+
+behind ns o = L.filter (isBehind ns) o
+
+isBehind ns s = case s (Stored n v x -> L.any (knowsOlder n v) ns)
+
+knowsOlder name !v nd = case nd (Need sh v2 -> T.equal (shareName sh) name /\ (v2 < v))
+
+storeText o = T.join ", " (L.map storedText o)
+
+storedText s = case s (Stored n v x -> T.concat [n, " v", T.showInt v, " = ", showAny x])
+
+// == The UI observation =======================================================
+
+// K2: a stable part is shown read-only (editors as views, buttons
+// disabled): it takes no more input.
+ui t = if (isStable (valueOf t)) (readOnly (uiWith readOnlyUi t)) (uiWith ui t)
+
+readOnlyUi t = readOnly (uiWith readOnlyUi t)
+
+readOnly u =
+  case u
+    (U.UiEdit i l f m -> U.UiView i l f)
+    (U.UiStep i b as -> U.UiStep i b (L.map disabled as))
+    (_ -> u)
+
+disabled a = case a (U.UiAction l e -> U.UiAction l False)
+
+// The UI of one node; sub is the function for the parts below it.
+uiWith sub t =
+  case t
+    (Edit i l s src m -> if (known src) (U.UiEdit i l (editForm s (sourceValue src)) m) (waitingUi i l))
+    (View i l s src -> if (known src) (U.UiView i l (U.form s True (valueGet (sourceValue src)))) (waitingUi i l))
+    (Done x -> U.UiEmpty)
+    (Map f u -> sub u)
+    (Step i b cs -> U.UiStep i (sub b) (actions (valueOf b) cs))
+    (All i ts -> U.UiGroup i "all" (L.map sub ts))
+    (Any i ts -> U.UiGroup i "any" (L.map sub ts))
+    (Watch i sh v f u -> sub u)
+    (Modify i sh f v x st -> U.UiEmpty)
+    (Out es u -> sub u)
+    (SharedTask i sh v u -> sub u)
+    (ViewText i l f src -> if (known src) (U.UiView i l (U.FText (f (valueGet (sourceValue src))))) (waitingUi i l))
+    (Send i sh e w -> if (hasValue w) U.UiEmpty (U.UiView i "" (U.FText "(sending …)")))
+    (Fail -> U.UiEmpty)
+    (Pool i tm ts n -> U.UiStep i (U.UiGroup i "pool" (L.map (poolItemUi sub) ts)) [U.UiAction addLabel True])
+    (Reflect i sh v u -> sub u)
+    (Remote i sh v u m -> withRefusal i m (if (fails u) (U.UiView (T.append i "/slot") "" (U.FText "(nothing has moved here yet)")) (sub u)))
+    (Movable i sh v fr mv u m -> withRefusal i m (U.UiStep i (sub u) [U.UiAction moveLabel (canMove v fr mv)]))
+
+editForm s w = if (hasValue w) (U.form s True (valueGet w)) (U.form s False 0)
+
+// A share whose value has not arrived yet: a read-only text.
+waitingUi i l = U.UiView i l (U.FText waitingText)
+
+uiJson t = U.json (ui t)
+
+// == Text forms ===============================================================
+
+// A value as text: records and sum types by their shape (Sh.showAs), pairs
+// and lists as in Sapl, a Value (in a mirror share, K6) as showValue.
+showAny x = if (typeId x > 4) (showAdt x (constrName x)) (Sh.showAs (Sh.ofValue x) x)
+
+showAdt x c =
+  if (T.startsWith "__Tuple" c) (T.concat ["(", T.join ", " (showFields x 0 (T.readInt (T.drop 7 c))), ")"])
+  (if (T.startsWith "Task__" c) (showValue (Sh.dyn x))
+  (if (T.equal c "Nil") "[]"
+  (if (T.equal c "Cons") (T.concat ["[", T.join ", " (L.map showAny (Sh.dyn x)), "]"])
+  (Sh.showAs (Sh.ofValue x) x))))
+
+showFields x !i !n = if (i >= n) Nil (Cons (showAny (getField x i)) (showFields x (i + 1) n))
+
+showValue w =
+  case w
+    (NoValue -> "NoValue")
+    (Unstable x -> T.concat ["Unstable (", showAny x, ")"])
+    (Stable x -> T.concat ["Stable (", showAny x, ")"])
+
+// The task as text, one line per editor, view and row of enabled buttons,
+// with ids.
+asText t = T.join nl (textLines t)
+
+textLines t =
+  case t
+    (Edit i l s src m -> [T.concat ["[", i, " Edit ", l, "] ", sourceText s src True, messageText m]])
+    (View i l s src -> [T.concat ["[", i, " ", l, "] ", sourceText s src False]])
+    (ViewText i l f src -> [T.concat ["[", i, " ", l, "] ", viewTextOf f src]])
+    (Send i sh e w -> if (hasValue w) Nil [T.concat ["[", i, " Send] on the way"]])
+    (Step i b cs -> L.append (textLines b) (buttonsLine i (enabledLabels (valueOf b) cs)))
+    (Pool i tm ts n -> L.append (L.concatMap poolItemLines ts) (buttonsLine i [addLabel]))
+    (Remote i sh v u m -> L.append (refusedLine i m) (if (fails u) [T.concat ["[", i, "/slot] (nothing has moved here yet)"]] (textLines u)))
+    (Movable i sh v fr mv u m -> L.concat [refusedLine i m, textLines u, buttonsLine i (if (canMove v fr mv) [moveLabel] Nil), if (mv == 1) [T.concat ["[", i, "] moving to the server"]] Nil])
+    (_ -> L.concatMap textLines (children t))
+
+// A share shows its name and version: "3  (stock v1)", or "?  (stock,
+// waiting)" before its value is known.
+sourceText s src editing =
+  case src
+    (Local w -> if editing (editText s w) (Sh.showAs s (valueGet w)))
+    (Shared sh v x -> if (v >= 0) (T.concat [Sh.showAs s x, "  (", shareName sh, " v", T.showInt v, ")"]) (T.concat ["?  (", shareName sh, ", waiting)"]))
+
+editText s w = if (hasValue w) (Sh.showAs s (valueGet w)) "(empty)"
+
+refusedLine i m = if (T.isEmpty m) Nil [T.concat ["[", i, "/! Refused] ", m]]
+
+poolItemLines c = L.append (textLines c) (buttonsLine (removeId c) [removeLabel])
+
+// The text of a ViewText on one line (its lines joined by " / ", empty lines
+// left out), with the share and version as for a view.
+viewTextOf f src =
+  case src
+    (Local w -> oneLine (f (valueGet w)))
+    (Shared sh v x -> if (v >= 0) (T.concat [oneLine (f x), "  (", shareName sh, " v", T.showInt v, ")"]) (T.concat ["?  (", shareName sh, ", waiting)"]))
+
+oneLine s = T.join " / " (L.filter nonEmpty (T.split (chr 10) s))
+
+nonEmpty l = T.isEmpty l == False
+
+messageText m = if (T.isEmpty m) "" (T.concat ["  ! ", m])
+
+buttonsLine i as = case as (Nil -> Nil) (_ -> [T.concat ["[", i, " Actions] ", T.join " " (L.map bracketed as)]])
+
+bracketed s = T.concat ["[", s, "]"]
+
+// == As an interactive notebook cell ==========================================
+
+// The renderer (websapl/js/ui_render.js) sends `Input "<id>:<path>" text`
+// for a field and `Input "!<id>" label` for a button.
+cell t = cellWith U.noLayout t
+
+// With a layout (lib/ui.spp, design §6): only the renderer reads it, so the
+// same task can be shown differently in another cell or app.
+// The state of the cell is the running task with its shares (the local
+// driver), so shares work in a cell too.
+cellWith layout t = D.interactive (run t) cellStep (cellViewRunning layout)
+
+cellStep ev r = case ev (D.Input field s -> runOn (cellInput field s) r) (_ -> r)
+
+runOn f r = case r (Running t o -> settle 50 (f t) o)
+
+cellViewRunning layout r = cellViewWith layout (runningTask r)
+
+cellInput field s t =
+  if (T.startsWith "!" field) (step (Press (T.drop 1 field) s) t)
+  (cellField field s t (T.indexOf ":" field))
+
+cellField field s t !k = if (k < 0) t (step (SetField (T.take k field) (T.drop (k + 1) field) s) t)
+
+cellView t = cellViewWith U.noLayout t
+
+cellViewWith layout t = D.column [D.uiTree (U.withLayout layout (ui t)), D.markdown (T.concat ["*Value:* `", showValue (valueOf t), "`"])]
+
+// == Structural equality ======================================================
+
+// equal a b: the same value, for values without functions inside. `==` on an
+// ADT compares pointers, and `pack` alone is not enough (it keeps unevaluated
+// parts as applications), so evaluate everything first.
+equal a b = T.equal (pack (deep a)) (pack (deep b))
+
+// deep v: evaluates v completely (every field of every constructor) and
+// returns v. Does not return on a cyclic value.
+deep !v = if (typeId v > 4) (deepFields v 0 (arity v)) v
+
+deepFields v !i !n = if (i >= n) v (deepOne (deep (getField v i)) v i n)
+
+deepOne !x v !i !n = deepFields v (i + 1) n
+
+// The number of fields of the constructor of v, from the VM's metadata
+// ("Name\tCon\tarity\t...", vm/meta.h).
+arity v = arityIn (constrName v) (T.split '\t' (lookup (T.append "@meta:type:" (T.showInt (typeId v)))))
+
+arityIn c info = case info (Cons tn rest -> arityOf c rest) (Nil -> 0)
+
+arityOf c xs =
+  case xs
+    (Cons n r -> case r (Cons a r2 -> if (T.equal n c) (T.readInt a) (arityOf c r2)) (Nil -> 0))
+    (Nil -> 0)
+
+// A newline, without an escape in the source (see U.str).
+nl = T.fromChar (chr 10)

@@ -43,14 +43,17 @@ if (!smaakArg) {
   const app = {
     naam, bron: path.relative(repo, nbPad),
     titel: (tekst.match(/^\/\/ # (.*)$/m) || [null, naam])[1],
-    runtime: { "rt.wasm": sha("rt.wasm"), "nb_base.mk.wasm": sha("nb_base.mk.wasm"), "nb_base.mt.wasm": sha("nb_base.mt.wasm") },
+    runtime: { "rt.wasm": sha("rt.wasm"), "nb_base.mk.wasm": sha("nb_base.mk.wasm"), "nb_base.mt.wasm": sha("nb_base.mt.wasm"),
+               ...(delen.mk.libs.length ? { "libs/index.json": sha("libs/index.json") } : {}) },
+    // prebuilt library modules (websapl/engine/r2w/libs/, build_r2w_libs.js), in load order
+    libs: delen.mk.libs,
     // de pagina: markdowncellen als tekst, codecellen als uitvoer (zonder code)
     items: cells.map((c, i) => (c.kind === "markdown" ? { md: c.source } : delen.mk.cells.find((x) => x.cell === i) ? { cell: i } : null)).filter(Boolean),
     mk: delen.mk, mt: delen.mt,
   };
   fs.writeFileSync(path.join(uit, "app.json"), JSON.stringify(app, null, 1));
   const kb = (s) => Math.round(s.modules.reduce((a, m) => a + fs.statSync(path.join(uit, m.wasm)).size, 0) / 1024);
-  console.log(`${naam}: ${app.mk.modules.length} modules, mk ${kb(app.mk)} KB, mt ${kb(app.mt)} KB, ${app.mk.cells.length} cellen -> ${path.relative(repo, uit)}/`);
+  console.log(`${naam}: ${app.libs.length ? "prebuilt " + app.libs.join(", ") + " + " : ""}${app.mk.modules.length} modules, mk ${kb(app.mk)} KB, mt ${kb(app.mt)} KB, ${app.mk.cells.length} cellen -> ${path.relative(repo, uit)}/`);
   process.exit(0);
 }
 
@@ -86,6 +89,10 @@ if (!smaakArg) {
     const mi = lijst.findIndex((m) => m.meta.exports && m.meta.exports[fn] !== undefined);
     if (mi >= 0) celLijst.push({ cell: e.cell, n: e.n, mod: mi, fn });
   }
-  fs.writeFileSync(uitJson, JSON.stringify({ modules: lijst, cells: celLijst }));
+  // the prebuilt libraries the worker loaded (not in the dump, the app loads them from engine/r2w/libs/)
+  const sessState = vm.runInThisContext("nbR2wSession");
+  const libs = [...sessState.libs.values()].filter((l) => l.prebuilt && l.modHandle).map((l) => l.canon);
+  if ([...sessState.libs.values()].some((l) => !l.prebuilt) && libs.length) { console.error("build_r2w_app: a mix of prebuilt and compiled libraries; build them again (build_r2w_libs.js)"); process.exit(1); }
+  fs.writeFileSync(uitJson, JSON.stringify({ modules: lijst, cells: celLijst, libs }));
   process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

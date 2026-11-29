@@ -1,0 +1,50 @@
+//%% [markdown]
+// # Shared data
+//
+// A **share** (`K.shareOf name initial`) is data with a name that several
+// tasks see and change. An editor or a view over a share is the same `Edit`
+// or `View` as before, only its value lives in the share (design
+// `docs/2026-11-28_top_orthogonal_design.md` §3.2):
+//
+// - `K.editShared label share` and `K.viewShared label share`;
+// - `K.withShared share make`: the task `make x`, made again whenever the
+//   share gets a new version;
+// - `K.modify share f`: writes `f x` once, and is then done.
+//
+// Every value of a share has a version. A task that writes says which
+// version it started from; the write is an effect that stays in the task
+// until a driver carries it out. In a cell the driver keeps the shares in
+// memory. On a server a write can come too late, and the task then gets a
+// conflict with the new value (step 4b).
+//%%
+import "lib/text.spp" as T
+import "lib/task.spp" as K
+//%% [markdown]
+// ## Stock with an alarm (Toppyt example 3)
+//
+// The warehouse editor and the monitor show the same share. The alarm task
+// watches it: below 5 it offers **Restock (+10)**, which writes the share,
+// so the editor and the monitor follow. Try a stock of 3.
+//%%
+stock =: K.shareOf "stock" 10
+
+alarm n =
+  if (n < 5)
+    (K.onAction "Restock (+10)" (K.view "Alarm" (T.concat ["Low stock (", T.showInt n, ")!"]))
+      (\x -> K.andThen (K.modify stock plusTen) (\m -> K.view "Alarm" m)))
+    (K.view "Alarm" "Stock is fine")
+
+plusTen !n = n + 10
+
+guard =: K.both (K.both (K.editShared "Warehouse editor" stock) (K.viewShared "Live monitor" stock)) (K.withShared stock alarm)
+//%%
+K.cell guard
+//%% [markdown]
+// ## Two editors on one share
+//
+// Each editor writes on input; the other one shows the new value at once.
+// An invalid input (`abc`) gives a message and writes nothing. The shares
+// of a cell are its own: this cell starts again at 10, whatever the cell
+// above did with `stock`.
+//%%
+K.cell (K.both (K.editShared "A" stock) (K.editShared "B" stock))

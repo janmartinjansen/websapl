@@ -1,0 +1,405 @@
+// lib/task_sim.spp -- tasks of the new kernel (lib/task.spp) in several tabs
+// with a server, in one page (step 4b, 29 November 2026). Design:
+// docs/2026-11-28_top_orthogonal_design.md. Ported from the frozen
+// lib/top_sim.spp (trede 3), without restart (trede 6) and code by hash
+// (trede 7).
+//
+// Two (or more) tabs each run a task. Their shares live on a server: the
+// real server/shares.spp, the same pure `S.step` that runs behind the host
+// (server/gastheer/host.js). Tabs and server talk with the lines of
+// lib/verbinding.spp (`lees`, `schrijf`, `update`, `ok`, `conflict`), the
+// value as W.packT. The messages do not go over a network but through a
+// queue you see and deliver yourself (or automatically): so you can make a
+// conflict by letting two tabs write before anything is delivered.
+//
+//   import "lib/task_sim.spp" as Sim
+//   Sim.cell [("A", task), ("B", task)]         -- delivered automatically
+//   Sim.cellManual [("A", task), ("B", task)]   -- you deliver the messages
+//
+// Unlike the frozen simulation every tab is live at the same time: the ids
+// in a tab's UI get the tab's name in front ("A|0/1"), so an input says
+// which tab and which editor it is for.
+//
+// Per tab (the client driver):
+//   - a write of the task (K.outgoing) becomes `schrijf`; per share at most
+//     one is on its way, a next one waits (only the last) and goes after
+//     the `ok`, on the new version;
+//   - `update`/`ok` become a K.ShareChanged, `conflict` a K.ShareConflict
+//     for the task that wrote;
+//   - the tab remembers the last value per share, for tasks that appear
+//     later (a button that starts a `modify`).
+module TaskSim
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/display.spp" as D
+import "lib/waarden.spp" as W
+import "lib/verbinding.spp" as V
+import "server/shares.spp" as S
+import "lib/ui.spp" as U
+import "lib/task.spp" as K
+
+::list = Nil | Cons !x xs
+
+// A tab: name, session number (at the server), the task, the shares it is
+// subscribed to, what it knows of them (K.Stored), the writes on their way
+// (one per share) and those waiting behind them.
+::Tab = Tab !name !session task subscribed known inFlight waiting
+
+// A message in the queue: to the server (from session s) or to session s.
+::Message = ToServer !session !line | ToTab !session !line
+
+// server: the list of S.Share; shares: the K.Share of every share; log:
+// every delivered line, newest first.
+::World = World server shares tabs queue log !auto
+
+::Stepped = Stepped server out
+
+stepServer line srv = case (S.step line srv) (S.Stap sh2 out -> Stepped sh2 out)
+
+// == Building =================================================================
+
+// pairs: [(name, task), ...]. Every tab connects (`open`) and subscribes
+// to its shares; the messages are then in the queue.
+world pairs =
+  let tabs = makeTabs 1 pairs,
+      shs = allShares tabs,
+      w0 = World (L.map serverShare shs) shs Nil Nil Nil False in
+  connectAll tabs w0
+
+makeTabs !i ps = case ps (Nil -> Nil) (Cons p rest -> Cons (makeTab i p) (makeTabs (i + 1) rest))
+
+makeTab !i p = case p ((n, t) -> Tab n i (K.begin t) Nil Nil Nil Nil)
+
+serverShare sh =
+  if (T.contains " " (K.shareName sh)) (error (T.concat ["TaskSim: a share name cannot have a space (the protocol separates fields by spaces): ", K.shareName sh]))
+  (case (K.shareHandlers sh)
+    (Nil -> S.share (K.shareName sh) valid (packValue sh (K.shareInitial sh)))
+    (Cons f r -> S.shareMetGebeurtenissen (K.shareName sh) valid (handlerText (K.shareType sh) f) (packValue sh (K.shareInitial sh))))
+
+// The handler of a share, on text (as the server calls it): the same f as
+// the local driver applies.
+handlerText ty f evText valueText =
+  case (f (W.unpackT eventType evText) (W.unpackT ty valueText))
+    (K.Applied x2 -> S.Verwerkt (W.packT ty (if (T.equal ty "Task") x2 (V.heel x2))))
+    (K.Refused m -> S.Geweigerd m)
+
+// The type of an event on the wire (only a label: both sides are this program).
+eventType = "Event"
+
+// The server checks nothing here (every value is fine).
+valid text = ""
+
+// What goes over the wire is data (V.heel), with its type; except the state
+// of a task (K.sharedTask): that has functions inside (the continuations)
+// and goes with pack (functions by name).
+packValue sh x = W.packT (K.shareType sh) (if (K.isTaskShare sh) x (V.heel x))
+
+allShares tabs = unique (L.concatMap tabShares tabs) Nil
+
+tabShares tab = case tab (Tab n s t bs k o w -> L.map needShare (K.needs t))
+
+needShare nd = case nd (K.Need sh v -> sh)
+
+unique bs acc = case bs (Nil -> acc) (Cons b rest -> unique rest (if (hasShare (K.shareName b) acc) acc (L.append acc [b])))
+
+hasShare name bs = L.any (shareNamed name) bs
+
+shareNamed name b = T.equal (K.shareName b) name
+
+shareWith name bs = case (L.filter (shareNamed name) bs) (Cons b rest -> b) (Nil -> error (T.append "TaskSim: unknown share " name))
+
+connectAll tabs w = case tabs (Nil -> w) (Cons tab rest -> connectAll rest (connect tab w))
+
+// `open` goes directly (as the host does on a new connection); the reply
+// (hallo) and the `lees` messages go into the queue.
+connect tab w =
+  case w (World srv shs tabs q log au ->
+    case (stepServer (T.concat ["open ", T.showInt (sessionOf tab)]) srv)
+      (Stepped srv2 out -> afterTab tab (World srv2 shs (L.append tabs [tab]) (L.append q (L.concatMap serverOut out)) (logServer out log) au)))
+
+// == The client driver =========================================================
+
+sessionOf tab = case tab (Tab n s t bs k o w -> s)
+
+tabName tab = case tab (Tab n s t bs k o w -> n)
+
+taskOf tab = case tab (Tab n s t bs k o w -> t)
+
+// After every change of a tab's task: pass on the values it knows already
+// (to tasks that still miss them), send new subscriptions and the writes,
+// and put the tab back into the world.
+afterTab tab w =
+  case tab (Tab n s t bs k o wa ->
+    let t1 = K.sendNew k t,
+        new = L.filter (notIn bs) (unique (L.map needShare (K.needs t1)) Nil),
+        reads = L.map (readMessage s) new,
+        r = send s (K.outgoing t1) o wa w Nil,
+        tab2 = Tab n s (K.withoutOutgoing t1) (L.append bs new) k (sentInFlight r) (sentWaiting r) in
+    setTab tab2 (enqueue (L.append reads (sentMessages r)) w))
+
+notIn bs b = hasShare (K.shareName b) bs == False
+
+readMessage !s b = ToServer s (V.lees (K.shareName b))
+
+sharesOf w = case w (World srv shs tabs q log au -> shs)
+
+::Sent = Sent inFlight waiting messages
+
+sentInFlight r = case r (Sent o w m -> o)
+
+sentWaiting r = case r (Sent o w m -> w)
+
+sentMessages r = case r (Sent o w m -> m)
+
+// Per share at most one write or event on its way. Behind it, of a value
+// only the last waits, of events all.
+send !s ws o wa w out =
+  case ws
+    (Nil -> Sent o wa out)
+    (Cons x rest ->
+      if (L.any (writesTo (target x)) o)
+        (send s rest o (waitBehind x wa) w out)
+        (send s rest (L.append o [x]) wa w (L.append out [writeMessage s w x])))
+
+waitBehind x wa = case x
+  (K.Write n v val by -> L.append (L.filter (notValueFor n) wa) [x])
+  (K.Emit sh e by -> L.append wa [x])
+
+notValueFor name x = case x (K.Write n v val by -> T.equal n name == False) (_ -> True)
+
+target x = case x (K.Write n v val by -> n) (K.Emit sh e by -> K.shareName sh)
+
+writesTo name x = T.equal (target x) name
+
+notWritingTo name x = writesTo name x == False
+
+writeMessage !s w x = case x
+  (K.Write n v val by -> ToServer s (V.schrijf n v (packValue (shareWith n (sharesOf w)) val)))
+  (K.Emit sh e by -> ToServer s (V.regel ["schrijf", K.shareName sh, "0", S.soortGebeurtenis, V.esc (W.packT eventType (V.heel e))]))
+
+// A line from the server for this tab.
+receive line tab w =
+  case (V.antwoord line)
+    (V.Update b v text -> afterTab (withValue b v (unpackFor b text w) tab) w)
+    (V.Ok b v -> afterTab (confirmed b v tab) w)
+    (V.Conflict b v text -> afterTab (conflicted b v (unpackFor b text w) tab) w)
+    (V.Fout m -> afterTab (refused m tab) w)
+    (_ -> w)
+
+unpackFor b text w = W.unpackT (K.shareType (shareWith b (sharesOf w))) text
+
+// A new value from someone else: remember it and give it to the task.
+withValue b !v x tab =
+  case tab (Tab n s t bs k o wa -> Tab n s (K.step (K.ShareChanged b v x) t) bs (remember b v x k) o wa)
+
+// Our write succeeded: the value we wrote now has version v. An event was
+// processed (the new value comes as an update). If something waits for this
+// share, it goes now (a value on version v).
+confirmed b !v tab =
+  case tab (Tab n s t bs k o wa ->
+    case (L.filter (writesTo b) o)
+      (Cons x r -> case x
+        (K.Write b2 v0 val by ->
+          nextWrite b v (K.step (K.ShareChanged b v val) t) (remember b v val k) bs (L.filter (notWritingTo b) o) wa n s)
+        (K.Emit sh e by ->
+          nextWrite b v (K.step (K.Processed by "") t) k bs (L.filter (notWritingTo b) o) wa n s))
+      (Nil -> tab))
+
+// `fout geweigerd: <message>`: the server refused our event (the first one on
+// its way). The task that sent it gets the message; then the next one that
+// waits for that share.
+refused m tab =
+  case tab (Tab n s t bs k o wa ->
+    case (L.filter isEmit o)
+      (Cons x r -> case x (K.Emit sh e by ->
+        nextWrite (K.shareName sh) 0 (K.step (K.Processed by (withoutPrefix "geweigerd: " (V.unesc m))) t) k bs (L.filter (notWritingTo (K.shareName sh)) o) wa n s))
+      (Nil -> tab))
+
+isEmit x = case x (K.Emit sh e by -> True) (_ -> False)
+
+withoutPrefix p m = if (T.startsWith p m) (T.drop (strlen p) m) m
+
+// The first waiting write for share b back into the task (as K.Out, so
+// afterTab sends it), on the new version v.
+nextWrite b !v t k bs o wa n !s =
+  case (L.filter (writesTo b) wa)
+    (Cons x r -> Tab n s (K.withOut [atVersion v x] t) bs k o (withoutFirst x wa))
+    (Nil -> Tab n s t bs k o wa)
+
+atVersion !v x = case x (K.Write n v0 val by -> K.Write n v val by) (_ -> x)
+
+withoutFirst x wa = case wa (Nil -> Nil) (Cons y r -> if (T.equal (target y) (target x)) r (Cons y (withoutFirst x r)))
+
+// Too late: the current value, as a ShareConflict for the task that wrote;
+// what still waited for this share is dropped.
+conflicted b !v x tab =
+  case tab (Tab n s t bs k o wa ->
+    case (L.filter (writesTo b) o)
+      (Cons y r -> case y
+        (K.Write b2 v0 val by ->
+          Tab n s (K.step (K.ShareConflict by b v x) t) bs (remember b v x k) (L.filter (notWritingTo b) o) (L.filter (notWritingTo b) wa))
+        (_ -> withValue b v x tab))
+      (Nil -> withValue b v x tab))
+
+remember b !v x k = L.append (L.filter (notStored b) k) [K.Stored b v x]
+
+notStored b s = case s (K.Stored n v x -> T.equal n b == False)
+
+// == The world: tabs, server and the queue ====================================
+
+setTab tab w = case w (World srv shs tabs q log au -> World srv shs (L.map (replaceTab tab) tabs) q log au)
+
+replaceTab tab t = if (sessionOf t == sessionOf tab) tab t
+
+tabWith !s w = case w (World srv shs tabs q log au -> L.filter (hasSession s) tabs)
+
+hasSession !s t = sessionOf t == s
+
+tabNamed name w = L.filter (namedTab name) (tabsOf w)
+
+namedTab name t = T.equal (tabName t) name
+
+enqueue ms w = case w (World srv shs tabs q log au -> World srv shs tabs (L.append q ms) log au)
+
+queueOf w = case w (World srv shs tabs q log au -> q)
+
+tabsOf w = case w (World srv shs tabs q log au -> tabs)
+
+serverOf w = case w (World srv shs tabs q log au -> srv)
+
+logOf w = case w (World srv shs tabs q log au -> log)
+
+autoOf w = case w (World srv shs tabs q log au -> au)
+
+setAuto b w = case w (World srv shs tabs q log au -> World srv shs tabs q log b)
+
+// Deliver the oldest message in the queue.
+deliverOne w =
+  case w (World srv shs tabs q log au ->
+    case q
+      (Nil -> w)
+      (Cons m rest -> deliver m (World srv shs tabs rest (Cons (showMessage w m) log) au)))
+
+deliver m w =
+  case m
+    (ToServer s line -> toServer s line w)
+    (ToTab s line -> case (tabWith s w) (Cons tab r -> receive line tab w) (Nil -> w))
+
+toServer !s line w =
+  case w (World srv shs tabs q log au ->
+    case (stepServer (T.concat ["msg ", T.showInt s, " ", line]) srv)
+      (Stepped srv2 out -> World srv2 shs tabs (L.append q (L.concatMap serverOut out)) (logServer out log) au))
+
+// `to 1,2 <message>` becomes a message per tab; `bewaar` only in the log.
+serverOut l = if (T.startsWith "to " l) (L.map (toSession (V.naVeld 2 l)) (L.map V.leesGetal (T.split ',' (V.nde 1 (V.velden 2 l))))) Nil
+
+toSession line !s = ToTab s line
+
+logServer out log = case out (Nil -> log) (Cons l rest -> logServer rest (if (T.startsWith "to " l) log (Cons (short (T.append "server: " l)) log)))
+
+// Deliver everything (also what is added on the way), with a limit.
+deliverAll w = deliverUpTo 200 w
+
+deliverUpTo !n w = if ((n <= 0) \/ L.isEmpty (queueOf w)) w (deliverUpTo (n - 1) (deliverOne w))
+
+// An event for the task in the tab with this name; then deliver everything
+// when that is on.
+stepTab name ev w =
+  case (tabNamed name w)
+    (Cons tab r -> case tab (Tab n s t bs k o wa ->
+      let w2 = afterTab (Tab n s (K.step ev t) bs k o wa) w in
+      if (autoOf w2) (deliverAll w2) w2))
+    (Nil -> w)
+
+// Automatic delivery on.
+withAuto w = deliverAll (setAuto True w)
+
+// Manual delivery: connecting and subscribing happen by themselves, after
+// that every message waits until you deliver it.
+manual w = setAuto False (deliverAll w)
+
+// == As a notebook cell =======================================================
+
+cell pairs = D.interactive (withAuto (world pairs)) cellStep view
+
+cellManual pairs = D.interactive (manual (world pairs)) cellStep view
+
+deliverOneLabel = "Deliver one message"
+
+deliverAllLabel = "Deliver all messages"
+
+autoOnLabel = "Deliver automatically"
+
+autoOffLabel = "Deliver by hand"
+
+// The id of the network buttons (a step without a body).
+netId = "net"
+
+// From the renderer: `Input "A|0/1:path" text` for a field of tab A,
+// `Input "!A|0" label` for a button, `Input "!net" label` for the network.
+cellStep ev w =
+  case ev
+    (D.Input field s -> if (T.startsWith "!" field) (cellPress (T.drop 1 field) s w) (cellField field s w))
+    (_ -> w)
+
+cellPress key label w =
+  if (T.equal key netId) (network label w)
+  (withTab key w (\name id -> stepTab name (K.Press id label) w))
+
+cellField key text w =
+  let k = T.indexOf ":" key in
+  if (k < 0) w (withTab (T.take k key) w (\name id -> stepTab name (K.SetField id (T.drop (k + 1) key) text) w))
+
+// "A|0/1": the tab A and the task id 0/1.
+withTab key w f = let k = T.indexOf "|" key in if (k < 0) w (f (T.take k key) (T.drop (k + 1) key))
+
+network label w =
+  if (T.equal label deliverOneLabel) (deliverOne w)
+  (if (T.equal label deliverAllLabel) (deliverAll w)
+  (if (T.equal label autoOnLabel) (withAuto w)
+  (if (T.equal label autoOffLabel) (setAuto False w) w)))
+
+// == The view =================================================================
+
+view w =
+  D.column (L.append (L.concatMap tabView (tabsOf w))
+    [D.markdown (T.concat ["### Server", K.nl, codeBlock (serverText w)]),
+     D.markdown (T.concat ["### Network", K.nl, networkText w]),
+     D.uiTree (U.json (U.UiStep netId U.UiEmpty (networkActions w)))])
+
+tabView tab =
+  [D.markdown (T.concat ["### Tab ", tabName tab]),
+   D.uiTree (U.json (U.prefixIds (T.append (tabName tab) "|") (K.ui (taskOf tab)))),
+   D.markdown (T.concat ["*Value:* `", K.showValue (K.valueOf (taskOf tab)), "`"])]
+
+networkActions w =
+  if (autoOf w) [U.UiAction autoOffLabel True]
+  [U.UiAction deliverOneLabel (L.isEmpty (queueOf w) == False), U.UiAction deliverAllLabel (L.isEmpty (queueOf w) == False), U.UiAction autoOnLabel True]
+
+codeBlock s = T.concat ["```", K.nl, s, K.nl, "```"]
+
+// The shares on the server: version, value and subscribers.
+serverText w = T.join K.nl (L.map (shareText (sharesOf w)) (serverOf w))
+
+shareText shs sh = case sh (S.Share n c v t ab vw ->
+  T.concat [n, " v", T.showInt v, " = ", shareValue (shareWith n shs) (W.unpackT (K.shareType (shareWith n shs)) (V.unesc t)), "   (subscribers: ", T.join ", " (L.map T.showInt ab), ")"])
+
+// A task in full (the lines of its state), other values shortened.
+shareValue sh x = if (K.isTaskShare sh) (K.shareValueText sh x) (short (K.showAny x))
+
+networkText w =
+  T.concat ["**On the way** (", T.showInt (L.length (queueOf w)), "):", K.nl, codeBlock (linesOrNothing (L.map (showMessage w) (queueOf w))),
+            K.nl, "**Last delivered:**", K.nl, codeBlock (linesOrNothing (L.reverse (L.take 8 (logOf w)))),
+            K.nl, if (autoOf w) "*Messages are delivered at once.*" "*Messages wait until you deliver them.*"]
+
+linesOrNothing xs = if (L.isEmpty xs) "(nothing)" (T.join K.nl xs)
+
+showMessage w m =
+  case m
+    (ToServer s line -> short (T.concat [nameOfSession s w, " → server: ", line]))
+    (ToTab s line -> short (T.concat ["server → ", nameOfSession s w, ": ", line]))
+
+// A long line shortened.
+short s = if (strlen s > 110) (T.append (T.take 100 s) " …") s
+
+nameOfSession !s w = case (tabWith s w) (Cons tab r -> tabName tab) (Nil -> T.showInt s)
