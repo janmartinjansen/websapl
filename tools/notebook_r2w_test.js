@@ -222,5 +222,24 @@ async function runNb(cells, engine = "r2w", only = null, mode = "any") {
   check("wasm-trap: meldt trapped=true en volgende run herstelt schoon (= 42)",
     trapR.r.trapped === true && !afterTrapR.r.trapped && afterTrapR.parsed.cells[1].blocks[0].content === "42");
 
+  // pack van een thunk van een functie uit een andere module (een andere cel, of een
+  // bibliotheek): in de module-modus een thunk van een stub __extt_...; pack schrijft de
+  // functie zelf, zoals de JMVM (29 november 2026; daarvoor "functie zonder naam").
+  const packCells = [
+    { kind: "code", source: 'import "lib/list.spp" as L', output: null },
+    { kind: "code", source: "::Box = Box f\n\nlf n = n + 1", output: null },
+    { kind: "code", source: "pack (Box (lf 3))", output: null },
+    { kind: "code", source: "pack (Box (L.map lf [1]))", output: null },
+    { kind: "code", source: "case (unpack (pack (Box (L.map lf [1, 2])))) (Box x -> L.sum x)", output: null },
+  ];
+  for (const engine of ["jmvm", "r2w"]) await call({ type: "NB_RESET", engine }, "NB_RESET_DONE");
+  const pj = await runNb(packCells, "jmvm"), pw = await runNb(packCells, "r2w");
+  const pval = (res, k) => { const c = res.parsed.cells[res.gen.exprCells[k].n]; return c ? (c.error || (c.blocks && c.blocks[0] && c.blocks[0].content)) : "?"; };
+  check("pack: thunk van een functie uit een andere cel, zoals de JMVM",
+    pval(pw, 0) === "K Box Box 1 T lf S 1 i3" && pval(pw, 0) === pval(pj, 0), `${pval(pw, 0)} / ${pval(pj, 0)}`);
+  check("pack: thunk van L.map (een bibliotheek) heeft een naam",
+    /^K Box Box 1 T list__map /.test(pval(pw, 1)), pval(pw, 1));
+  check("pack + unpack over modules heen: 5", pval(pw, 2) === "5" && pval(pj, 2) === "5", `${pval(pw, 2)} / ${pval(pj, 2)}`);
+
   process.exit(fail);
 })();
