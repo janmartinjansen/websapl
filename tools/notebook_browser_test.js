@@ -322,6 +322,13 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       check("Haskell: fouten per cel", /typefout in f \(regel 2\)/.test(st[2]) && /onbekende naam f/.test(st[3]) && st[5] === "5" &&
         /verwacht \), niet ; \(aan het eind van de cel\)/.test(st[6]) && /onbekende naam h/.test(st[7]) && st[8] === "3", st.join("\n"));
     }
+    // A failed pattern match (30 November 2026): an error at that cell, the
+    // session goes on (before, the VM stopped with exit(0)).
+    fs.writeFileSync(TEST_NB, "//%%\n::K = A | B\n//%%\ng x = case x (A -> 1)\n//%%\ng B\n//%%\n1 + 2\n" +
+      (WB ? "" : "//%% [hs]\n// f :: Maybe Int -> Int\n// f (Just x) = x\n//%% [hs]\n// f Nothing\n//%% [hs]\n// f (Just 4)\n"));
+    st = await open("notebooks/_browser_test.spp");
+    check("een mislukte patroonmatch: melding bij de cel, de rest loopt door", /nomatch/.test(st[4]) && st[5] === "3" &&
+      (WB || (/nomatch/.test(st[7]) && st[8] === "4")), st.join("\n"));
     writeNb("1 + 2");   // zonder interactieve cel (de toets van het model liet er een staan)
     st = await open("notebooks/_browser_test.spp");
     check("een ander notebook: alle interactieve cellen gestopt", (await ev(`window.__nbWidgets.size`)) === 0, "");

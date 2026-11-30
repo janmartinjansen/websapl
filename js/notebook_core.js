@@ -561,8 +561,11 @@
       e.text = e.text.replace(/\(regel \d+(:\d+)?\)/, "(aan het eind van de cel)");
     }
     const text = e.text.replace(/\(regel (\d+)\)/g, (all, n) => {
-      const k = prog.lineInCell[+n];
-      return k && prog.lineCell[+n] === e.cell ? `(regel ${k})` : all;
+      if (prog.lineCell[+n] !== e.cell) return all;
+      // a line the page added (`nbCelK =`): the first line of the cell
+      let k = prog.lineInCell[+n];
+      for (let j = +n + 1; !k && prog.lineCell[j] === e.cell; j++) k = prog.lineInCell[j];
+      return k ? `(regel ${k})` : all;
     });
     return { cell: e.cell, text };
   }
