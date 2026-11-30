@@ -262,6 +262,20 @@ sequenceA_ (m : ms) = m *> sequenceA_ ms
 -- IO
 putStr :: String -> IO ()
 putStrLn :: String -> IO ()
+
+-- Input (Haskell 98, 30 November 2026): from stdin natively, from the stdin
+-- cell in a notebook (hprelude.spp, "Input").
+getLine :: IO String
+getChar :: IO Char
+getContents :: IO String
+isEOF :: IO Bool
+interact :: (String -> String) -> IO ()
+
+readIO :: Read a => String -> IO a
+readIO s = return (read s)
+
+readLn :: Read a => IO a
+readLn = getLine >>= readIO
 print :: Show a => a -> IO ()
 putChar :: Char -> IO ()
 

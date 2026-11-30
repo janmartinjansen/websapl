@@ -306,12 +306,21 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   There is no arbitrary-precision `Integer`.
 - **Foldable and Traversable** are not classes: `sum`, `length`, `mapM`,
   `traverse`, ... work on lists. Use `M.elems m` for a map.
-- **Fixity declarations** (`infixl 6 <+>`) are not supported; your own
-  operators are `infixl 9`. The standard operators have their usual
-  fixities.
-- **Show**: your own `Show` instance is used as is, without `showsPrec`, so
-  inside a constructor it gets no parentheses (`Just Point 1 2` instead of
-  `Just (Point 1 2)`); derived instances and maps and sets do get them.
+- **Fixity declarations** (`infixl 6 <+>`, also for a backquoted function
+  and in a `where`/`let`) work since 30 November 2026; an operator without
+  one is `infixl 9`.
+- **Show**: an own instance may define `show` or `showsPrec` (with
+  `shows`, `showString`, `showChar`, `showParen`); only with `showsPrec`
+  does it get parentheses inside a constructor (`Just (Point 1 2)`), as in
+  GHC.
+- **Constructors written as operators** (`data Op = Int :+: Int`) are not
+  supported yet.
+- **newtype** works (since 30 November 2026), as a data type with one field
+  whose patterns are lazy: the same meaning as in Haskell, but with a box at
+  run time. **n+k patterns** work in the arguments of a function, and
+  **Bounded** (with `deriving Bounded`) for `Int`, `Char`, `Bool`, `()`,
+  tuples and your own types; `maxBound :: Int` is the platform's largest
+  JMVM integer.
 - **Records**: no `{..}` (RecordWildCards) and no field puns.
 - **read** only for `Int` and `Double`.
 - **Classes**: single-parameter classes only; no kind inference (an
@@ -321,6 +330,7 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
 - **Modules**: one module per program (in the notebook: all Haskell cells
   together). Imports of the standard modules are accepted; your own modules
   cannot be imported yet.
-- **Notebook**: Haskell cells and Sapl cells do not share definitions yet,
-  and all Haskell cells are run again when one changes. Forms and
-  interactive cells are only for Sapl cells.
+- **Notebook** (WebSapl, since 30 November 2026): Haskell cells run in the
+  notebook's incremental session with the Sapl cells; a changed cell is
+  translated again with the whole program, but only what changed is
+  compiled again. Forms and interactive cells are only for Sapl cells.

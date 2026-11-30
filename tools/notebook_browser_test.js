@@ -322,6 +322,13 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       check("Haskell: fouten per cel", /typefout in f \(regel 2\)/.test(st[2]) && /onbekende naam f/.test(st[3]) && st[5] === "5" &&
         /verwacht \), niet ; \(aan het eind van de cel\)/.test(st[6]) && /onbekende naam h/.test(st[7]) && st[8] === "3", st.join("\n"));
     }
+    // A stdin cell (30 November 2026): the Haskell IO cells below it read it
+    // (each from the start); above it there is no input (end of file).
+    if (!WB) {
+      fs.writeFileSync(TEST_NB, "//%% [hs]\n// getLine >>= putStrLn\n//%% [stdin]\n// Ann\n// 3\n//%% [hs]\n// do n <- getLine\n//    k <- readLn\n//    putStrLn (concat (replicate k n))\n//%% [hs]\n// getContents >>= print . length\n");
+      st = await open("notebooks/_browser_test.spp");
+      check("Haskell: invoer uit een stdin-cel", /end of file/.test(st[2]) && st[4] === "AnnAnnAnn" && st[5] === "6", st.join("\n"));
+    }
     // A failed pattern match (30 November 2026): an error at that cell, the
     // session goes on (before, the VM stopped with exit(0)).
     fs.writeFileSync(TEST_NB, "//%%\n::K = A | B\n//%%\ng x = case x (A -> 1)\n//%%\ng B\n//%%\n1 + 2\n" +

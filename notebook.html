@@ -535,6 +535,8 @@
       // A Haskell expression cell (WebSapl, through :nb): only itself; a
       // definition cell: all Haskell cells (types can change everywhere).
       if (c.kind === "hs" && !SERVER && NB.hsCellKind(c.source) !== "def") return runCells(new Set([i]));
+      // stdin (30 November 2026): the Haskell cells below it that run something
+      if (c.kind === "stdin") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "actie" ? j : -1)).filter((j) => j >= 0)));
       if (c.kind === "hs") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0)));
       return runCells(NB.dependents(cells, i));
     }
@@ -866,7 +868,8 @@
     // verouderd tot de volgende run (grijs weergegeven).
     function markStale(i) {
       const c = cells[i];
-      const set = c.kind === "hs" && !SERVER ? (NB.hsCellKind(c.source) === "def" ? cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0) : [i])
+      const set = c.kind === "stdin" ? cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "actie" ? j : -1)).filter((j) => j >= 0)
+        : c.kind === "hs" && !SERVER ? (NB.hsCellKind(c.source) === "def" ? cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0) : [i])
         : c.kind === "lc" || c.kind === "hs" ? cells.map((x, j) => (x.kind === c.kind && j >= i ? j : -1)).filter((j) => j >= 0)
         : c.kind === "markdown" ? [] : [...NB.dependents(cells, i)];
       for (const j of set) {
@@ -970,9 +973,9 @@
       }
       mk("↑", "Omhoog", () => move(i, -1));
       mk("↓", "Omlaag", () => move(i, 1));
-      const next = { code: "markdown", markdown: "lc", lc: "type", type: "hs", hs: "code" };
-      const label = { code: "code", markdown: "tekst", lc: "λ", type: "type", hs: "Haskell" };
-      mk("soort: " + label[cells[i].kind], "Soort wisselen: code → tekst → λ → type → Haskell", () => {
+      const next = { code: "markdown", markdown: "lc", lc: "type", type: "hs", hs: "stdin", stdin: "code" };
+      const label = { code: "code", markdown: "tekst", lc: "λ", type: "type", hs: "Haskell", stdin: "invoer" };
+      mk("soort: " + label[cells[i].kind], "Soort wisselen: code → tekst → λ → type → Haskell → invoer", () => {
         cells[i].kind = next[cells[i].kind];
         if (cells[i].kind === "markdown") delete cells[i].folded;
         cells[i].output = null; cells[i].editing = cells[i].kind === "markdown"; save(); renderAll();
@@ -981,7 +984,7 @@
       return tools;
     }
 
-    const KIND_TITLES = { code: "Sapl+-code", markdown: "tekst (Markdown)", lc: "lambda-calculus (lc_repl)", type: "typen van expressies", hs: "Haskell (MicroHs, naar de JMVM)" };
+    const KIND_TITLES = { code: "Sapl+-code", markdown: "tekst (Markdown)", lc: "lambda-calculus (lc_repl)", type: "typen van expressies", hs: "Haskell (MicroHs, naar de JMVM)", stdin: "invoer (stdin) voor de Haskell-cellen eronder" };
 
     function applyCellEngine(row, c) {
       if (!c) return;

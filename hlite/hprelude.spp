@@ -36,10 +36,10 @@ hp_then m k w = case (m w) (HIORes a -> k w)
 op_gge m k w = hp_bind m k w
 op_gg m k w = hp_then m k w
 
-h_putStr s w = hp_writeChars s <#> HIORes HUnit
-h_putStrLn s w = hp_writeChars s <#> writeChar 1 10 <#> HIORes HUnit
+h_putStr s w = hp_writeChars s <#> hp_lastOut (hp_lastOf s) <#> HIORes HUnit
+h_putStrLn s w = hp_writeChars s <#> writeChar 1 10 <#> hp_lastOut 10 <#> HIORes HUnit
 h_print x w = h_putStrLn (h_show x) w
-h_putChar c w = writeChar 1 c <#> HIORes HUnit
+h_putChar c w = writeChar 1 c <#> hp_lastOut c <#> HIORes HUnit
 
 hp_writeChars Nil = 0
 hp_writeChars (Cons c cs) = writeChar 1 c <#> hp_writeChars cs
@@ -55,6 +55,52 @@ h_when c m w = if c (m w) (HIORes HUnit)
 h_unless c m w = if c (HIORes HUnit) (m w)
 
 hp_runMain m = case (m 0) (HIORes a -> 0)
+
+// == Input (Haskell 98, 30 November 2026) ==========================================
+// stdin is one text with a position, in a mutable array: slot 0 the text (0
+// until it is needed), slot 1 the position. Natively (hlite.sh) the text is
+// all of the process's stdin, read on first use (readLine cannot tell an
+// empty line from the end). In a notebook the page runs an IO cell as
+// `hp_runWithInput "<the stdin cell>" (...)`: the REPL's own stdin is not
+// the program's. Every IO cell reads the stdin cell from the start.
+// Slot 2: the last character written (0: none yet), so that an IO cell ends
+// its output with a newline (the notebook's markers start a line).
+hp_inBuf =: newMArray 3 0
+
+hp_runWithInput txt m = let !a = writeMArray hp_inBuf 0 txt, !b = writeMArray hp_inBuf 1 0, !c = writeMArray hp_inBuf 2 0 in
+  let !r = hp_runMain m in hp_endLine (readMArray hp_inBuf 2)
+
+hp_endLine c = if (c == 0 \/ c == 10) 0 (writeChar 1 10 <#> 0)
+
+hp_lastOut c = writeMArray hp_inBuf 2 c <#> 0
+
+hp_lastOf Nil = 0
+hp_lastOf (Cons c Nil) = c
+hp_lastOf (Cons c cs) = hp_lastOf cs
+
+hp_inText = let t = readMArray hp_inBuf 0 in if (typeId t == 3) t (hp_inLoad (readFile "/dev/stdin"))
+
+hp_inLoad s = let !a = writeMArray hp_inBuf 0 s in s
+
+hp_inPos = readMArray hp_inBuf 1
+
+hp_inSet !p = writeMArray hp_inBuf 1 p
+
+hp_lineEnd t !i = if (i >= strlen t) i (if (strat i t == '\n') i (hp_lineEnd t (i + 1)))
+
+h_getLine w = let t = hp_inText, !p = hp_inPos in
+  if (p >= strlen t) (error "Prelude.getLine: end of file")
+  (let !e = hp_lineEnd t p in let !x = hp_inSet (if (e < strlen t) (e + 1) e) in HIORes (hp_unpack (strslice t p e)))
+
+h_getChar w = let t = hp_inText, !p = hp_inPos in
+  if (p >= strlen t) (error "Prelude.getChar: end of file")
+  (let !x = hp_inSet (p + 1) in HIORes (strat p t))
+
+h_getContents w = let t = hp_inText, !p = hp_inPos in let !x = hp_inSet (strlen t) in HIORes (hp_unpack (strslice t p (strlen t)))
+
+h_isEOF w = let t = hp_inText, !p = hp_inPos in HIORes (p >= strlen t)
+
+h_interact f w = case (h_getContents w) (HIORes s -> h_putStr (f s) w)
 
 // == Functies =====================================================================
 

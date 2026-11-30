@@ -99,10 +99,10 @@
   }
 
   // Celsoorten die in het bestand als commentaar staan.
-  const COMMENTED = ["markdown", "lc", "type", "hs"];
+  const COMMENTED = ["markdown", "lc", "type", "hs", "stdin"];
 
   function markerKind(rest) {
-    const m = rest.match(/\[(?:[^[\]]*\b)?(markdown|lc|type|hs)\b[^[\]]*\]/);
+    const m = rest.match(/\[(?:[^[\]]*\b)?(markdown|lc|type|hs|stdin)\b[^[\]]*\]/);
     return m ? m[1] : "code";
   }
 
@@ -438,8 +438,11 @@
   // Een expressie wordt een definitie nbCel<i> = ...; main drukt per
   // expressiecel een markering af en dan de waarde (print), of voert de actie
   // uit (een IO-expressie: begint met do, putStrLn, print, mapM_, ...).
-  const HS_ACTIE = /^(do\b|putStr|putStrLn|print|mapM_|forM_|sequence_|when|unless|interact|getLine)\b/;
-  const HS_DEF = /^(data|type|newtype|class|instance|import|infixl?|infixr|deriving)\b|^[a-z_][A-Za-z0-9_']*(\s+[^=]*?)?\s*(=(?![=>])|\|)|^\(?[^\s=]*\)?\s*::|^[a-z_][A-Za-z0-9_']*\s*,.*::/;
+  const HS_ACTIE = /^(do\b|putStr|putStrLn|print|mapM_|forM_|sequence_|when|unless|interact|getLine|getChar|getContents|readLn|isEOF)\b/;
+  // An `=` right after an operator character belongs to an operator (`>>=`,
+  // `<=`, `/=`), not to a definition (30 November 2026: `getLine >>= putStrLn`
+  // was taken for a definition).
+  const HS_DEF = /^(data|type|newtype|class|instance|import|infixl?|infixr|deriving)\b|^[a-z_][A-Za-z0-9_']*(\s+[^=]*?)?\s*((?<![!#$%&*+./<=>?@\\^|~:-])=(?![=>])|\|)|^\(?[^\s=]*\)?\s*::|^[a-z_][A-Za-z0-9_']*\s*,.*::/;
 
   function hsCellKind(source) {
     const lines = source.split("\n").filter((l) => l.trim() !== "" && !l.trim().startsWith("--"));
@@ -568,6 +571,24 @@
       return k ? `(regel ${k})` : all;
     });
     return { cell: e.cell, text };
+  }
+
+  /**
+   * Input for a Haskell IO cell (30 November 2026): the text of the nearest
+   * stdin cell (`//%% [stdin]`) above it, or "". Every IO cell runs as
+   * `hp_runWithInput "<text>" (...)`, also without a stdin cell: otherwise
+   * getLine would read the session's own input.
+   */
+  function hsStdinFor(cells, i) {
+    for (let j = i - 1; j >= 0; j--) {
+      if (cells[j].kind === "stdin") { const s = cells[j].source; return s === "" || s.endsWith("\n") ? s : s + "\n"; }
+    }
+    return "";
+  }
+
+  function hsWithInput(text, input) {
+    const lit = '"' + input.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "") + '"';
+    return text.replace(/^hp_runMain \(/, `hp_runWithInput ${lit} (`);
   }
 
   /** The cell mode output of hs2spp: { cells: { index: {kind, text} }, gen }. */
@@ -705,7 +726,8 @@
       if (c.kind === "hs" && hsTr && hsTr.cells[i]) {
         const h = hsTr.cells[i];
         if (h.kind === "def") { if (h.text) out.push(`@@def ${i}`, h.text); }
-        else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.text); }
+        else if (only && !only.has(i)) return;
+        else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.kind === "io" ? hsWithInput(h.text, hsStdinFor(cells, i)) : h.text); }
         return;
       }
       // Een type-cel: elke regel een expressie, getypeerd tegen de sessie.
@@ -1014,7 +1036,7 @@
     parseNotebook, serializeNotebook, cellSummary, classifyCell, parseOutput, definedNames, cafHintNames,
     referencedNames, providedNames, dependents, lcInput, parseLcOutput,
     hsCellKind, hsProgram, parseHsOutput, hsBlocks, hsCompileError,
-    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, HS_PRELUDE_CELL, HS_GEN_CELL,
+    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, hsStdinFor, hsWithInput, HS_PRELUDE_CELL, HS_GEN_CELL,
     parseForm, formBinding, findDefinition, saplLiteral, splitArgs, rewriteDefinition,
     parseInteractive, eventLine, switchLiteral, definitionArgs, canSwitch,
   };
