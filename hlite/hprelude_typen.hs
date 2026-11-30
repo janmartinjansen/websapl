@@ -9,10 +9,10 @@
 -- in Sapl (hprelude.spp).
 module Prelude where
 
-data Bool = False | True deriving (Eq, Ord, Show, Enum)
+data Bool = False | True deriving (Eq, Ord, Show, Enum, Bounded)
 data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
 data Either a b = Left a | Right b deriving (Eq, Ord, Show)
-data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Enum)
+data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Enum, Bounded)
 
 (:) :: a -> [a] -> [a]
 
@@ -35,8 +35,24 @@ class Eq a => Ord a where
   max x y = if x <= y then y else x
   min x y = if x <= y then x else y
 
+-- showsPrec (Haskell 98, 30 November 2026): an instance defines show or
+-- showsPrec. typgebruik.spp shows every type through its show function
+-- per type (hs_K d x r), which is showsPrec; for an own instance that
+-- function calls the instance's showsPrec, or its show.
 class Show a where
+  showsPrec :: Int -> a -> String -> String
   show :: a -> String
+  showsPrec _ x s = show x ++ s
+  show x = showsPrec 0 x ""
+
+type ShowS = String -> String
+
+shows :: Show a => a -> ShowS
+shows x = showsPrec 0 x
+
+showString :: String -> ShowS
+showChar :: Char -> ShowS
+showParen :: Bool -> ShowS -> ShowS
 
 class Num a where
   (+), (-), (*) :: a -> a -> a
@@ -67,6 +83,11 @@ realToFrac :: (Real a, Fractional b) => a -> b
 -- read (Int en Double; typgebruik.spp kiest hp_readInt of hp_readD)
 class Read a where
   read :: String -> a
+
+-- Bounded (Haskell 98, 30 November 2026): typgebruik.spp chooses the
+-- constant per type (Int, Char, (), tuples, derived types).
+class Bounded a where
+  minBound, maxBound :: a
 
 class Enum a where
   succ, pred :: a -> a

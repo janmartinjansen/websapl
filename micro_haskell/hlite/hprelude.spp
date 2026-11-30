@@ -342,6 +342,22 @@ hp_maxBy c a b = if (c a b <= 0) b a
 hp_minBy c a b = if (c a b <= 0) a b
 
 // fi: van waarde naar plaats, ti: terug, mx: de laatste plaats.
+// Bounded on Int and Char (30 November 2026). The VM's Int is narrower on
+// wasm32 than natively, and literals above 32 bits are not allowed in
+// programs that WebSapl loads: maxBound is found by doubling until it
+// overflows.
+hp_maxInt = hp_maxFrom 1
+hp_maxFrom !x = let y = x * 2 + 1 in if (y > x) (hp_maxFrom y) x
+hp_minInt = 0 - hp_maxInt - 1
+hp_minChar = chr 0
+hp_maxChar = chr 1114111
+
+// The ShowS helpers of Haskell 98 (shows is copied per type from
+// hprelude_typen.hs).
+h_showString s r = op_pp s r
+h_showChar c r = Cons c r
+h_showParen b p r = if b (Cons '(' (p (Cons ')' r))) (p r)
+
 hp_succBy fi ti x = ti (fi x + 1)
 hp_predBy fi ti x = ti (fi x - 1)
 hp_enumFromIdx fi ti mx x = hp_map ti (hp_enumFromTo (fi x) mx)
