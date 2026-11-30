@@ -2989,6 +2989,14 @@ window.WEBSAPL_TREE = [
         "isBinary": false
       },
       {
+        "name": "hprelude_typen.pack",
+        "path": "hlite/hprelude_typen.pack",
+        "type": "file",
+        "ext": ".pack",
+        "size": 484901,
+        "isBinary": false
+      },
+      {
         "name": "hprelude.spp",
         "path": "hlite/hprelude.spp",
         "type": "file",
@@ -3001,7 +3009,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1035376,
+        "size": 1061360,
         "isBinary": true
       }
     ],
@@ -3347,6 +3355,30 @@ window.WEBSAPL_TREE = [
         "ext": ".spp",
         "size": 2859,
         "isBinary": false
+      }
+    ],
+    "_expanded": false
+  },
+  {
+    "name": "micro_haskell",
+    "path": "micro_haskell",
+    "type": "directory",
+    "children": [
+      {
+        "name": "hlite",
+        "path": "micro_haskell/hlite",
+        "type": "directory",
+        "children": [
+          {
+            "name": "hprelude.spp",
+            "path": "micro_haskell/hlite/hprelude.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 24521,
+            "isBinary": false
+          }
+        ],
+        "_expanded": false
       }
     ],
     "_expanded": false
@@ -4590,7 +4622,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jmvm",
             "type": "file",
             "ext": ".jmvm",
-            "size": 8255556,
+            "size": 8289876,
             "isBinary": false
           },
           {
@@ -4598,7 +4630,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jvb",
             "type": "file",
             "ext": ".jvb",
-            "size": 3068104,
+            "size": 3079120,
             "isBinary": true
           }
         ],
@@ -5332,7 +5364,7 @@ window.WEBSAPL_TREE = [
     "path": "notebook.html",
     "type": "file",
     "ext": ".html",
-    "size": 101507,
+    "size": 105884,
     "isBinary": false
   },
   {

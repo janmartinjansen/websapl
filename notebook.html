@@ -532,6 +532,9 @@
       if (!c) return;
       if (c.kind === "markdown") { c.editing = false; renderAll(); return; }
       if (c.kind === "lc") return runCells(new Set(cells.map((x, j) => (x.kind === "lc" ? j : -1)).filter((j) => j >= 0)));
+      // A Haskell expression cell (WebSapl, through :nb): only itself; a
+      // definition cell: all Haskell cells (types can change everywhere).
+      if (c.kind === "hs" && !SERVER && NB.hsCellKind(c.source) !== "def") return runCells(new Set([i]));
       if (c.kind === "hs") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0)));
       return runCells(NB.dependents(cells, i));
     }
@@ -555,6 +558,13 @@
           else c.output = null;
         } else if (c.kind === "type") { typeT.add(i); c.output = { pending: true }; }
         else if (c.kind === "lc") { lcT = true; c.output = { pending: true }; }
+        else if (c.kind === "hs" && !SERVER) {
+          // WebSapl: Haskell cells go through the :nb session with the Sapl
+          // cells (runProgram); a definition cell has no output of its own.
+          if (NB.hsCellKind(c.source) === "def") c.output = null;
+          else if (NB.hsCellKind(c.source) !== "leeg") { exprT.add(i); c.output = { pending: true }; }
+          hsT = true;
+        }
         else if (c.kind === "hs") { hsT = true; c.output = { pending: true }; }
         if (c.kind !== "markdown") c.stale = false;
       }
@@ -564,10 +574,10 @@
       let n = 0;
       try {
         lastNbMs = null;
-        if (exprT.size || defT.length || typeT.size) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT, myGen); }
-        if (myGen === notebookGen && lcT) { n += 1; await runLc(myGen); }
         lastHsRoute = "";
-        if (myGen === notebookGen && hsT) { n += 1; await runHs(myGen); }
+        if (exprT.size || defT.length || typeT.size || (hsT && !SERVER)) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT, myGen); }
+        if (myGen === notebookGen && lcT) { n += 1; await runLc(myGen); }
+        if (myGen === notebookGen && hsT && SERVER) { n += 1; await runHs(myGen); }
         if (myGen === notebookGen) {
           const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "waarde" : "waarden"} teruggezet` : "")
             + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
@@ -599,14 +609,69 @@
     // De notebookmodus van de REPL in Sapl: het hele notebook als `:nb`-
     // invoer; de engine compileert zelf alleen wat veranderde, typeert de
     // expressiecellen (Bool als True/False) en zet elke cel in een eigen try.
+    // Haskell cells in WebSapl (30 November 2026): translated per cell by the
+    // worker (HS_CELLS, the cell mode of hs2spp) and run in the :nb session
+    // with the Sapl cells. Every run needs the translation (the definitions
+    // are part of every :nb input), so it is kept while the Haskell source
+    // is the same. Returns null (no Haskell cells or an error, shown at the
+    // cells) or the translation for NB.generateNbInput.
+    //
+    // Errors per cell (step 5): a type or parse error in cell k is shown at
+    // k, and the module is translated again without k; a cell that used k
+    // then fails with "onbekende naam" at its own cell, and so on. The
+    // translation then has `errors` { cell: message } for those cells.
+    let lastHsSource = null, lastHsTr = null;
+    async function hsTranslate(myGen) {
+      if (SERVER || !cells.some((c) => c.kind === "hs")) return null;
+      const source = NB.hsCellProgram(cells).source;
+      if (source === lastHsSource && lastHsTr) { lastHsRoute = "hlite"; return lastHsTr; }
+      const errors = {};
+      let ms = 0;
+      for (;;) {
+        const prog = NB.hsCellProgram(cells.map((c, i) => (errors[i] !== undefined ? { kind: "skip", source: "" } : c)));
+        const alle = prog.cells.map((h) => h.cell);
+        if (!alle.length) { lastHsSource = source; lastHsTr = { cells: {}, gen: "", errors }; break; }
+        const r = await call({ type: "HS_CELLS", source: prog.source }, TIMEOUT_MS);
+        if (myGen !== notebookGen) return null;
+        if (!r.success) { alle.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return null; }
+        ms += r.ms || 0;
+        if (r.compileError) {
+          const e = NB.hsCellError(r.compileError, prog);
+          if (e.cell === null || errors[e.cell] !== undefined) {
+            // not at a cell: stop the Haskell cells, as before
+            alle.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+            for (const [i, t] of Object.entries(errors)) if (cells[+i]) cells[+i].output = { error: t };
+            if (e.cell === null) showBanner("Haskell: " + e.text);
+            return null;
+          }
+          errors[e.cell] = e.text;
+          continue;
+        }
+        lastHsSource = source;
+        lastHsTr = Object.assign(NB.parseHsCells(r.output), { errors });
+        break;
+      }
+      window.__hsTranslateMs = ms;   // for the browser test
+      lastHsRoute = "hlite";
+      return lastHsTr;
+    }
+
     async function runProgram(exprT, defT, typeT, myGen) {
       const vdir = valuesDir();
-      const gen = NB.generateNbInput(cells, new Set([...exprT, ...typeT]), settings.order, vdir);
+      const hsTr = await hsTranslate(myGen);
+      if (myGen !== notebookGen) return;
+      // without a translation (an error) the Haskell cells stay out of this
+      // run; a cell with an error (hsTr.errors) shows it and stays out
+      if (!hsTr) for (const i of exprT) if (cells[i] && cells[i].kind === "hs") exprT.delete(i);
+      if (hsTr) for (const [i, t] of Object.entries(hsTr.errors || {})) { exprT.delete(+i); if (cells[+i]) cells[+i].output = { error: t }; }
+      const gen = NB.generateNbInput(cells, new Set([...exprT, ...typeT]), settings.order, vdir, hsTr);
       gen._nbGen = myGen;
       progressText = "";
       currentGen = gen;
       lastRestored = 0;
-      const msg = { type: "NB_RUN", input: gen.input, engine: currentEngine };
+      // The Prelude module and the generated block of the Haskell cells are
+      // for the JMVM (the wasm route has its own module handling).
+      const msg = { type: "NB_RUN", input: gen.input, engine: hsTr && (currentEngine === "r2w" || currentEngine === "auto") ? "jmvm" : currentEngine };
       if (!SERVER && vdir && !valuesInWorker.has(vdir)) {
         msg.values = await valuesLoad(vdir);
         if (myGen !== notebookGen) return;
@@ -667,9 +732,11 @@
         if (j === trapAt) cells[e.cell].output = { error: "De engine stopte in deze cel (bv. 1 / 0 in de browser). De volgende run bouwt het notebook opnieuw op." };
         else if (trapAt >= 0 && j > trapAt) cells[e.cell].output = { notRun: true, afterStop: true };
         else if (!res) cells[e.cell].output = { notRun: true };
+        else if (e.hs) cells[e.cell].output = Object.assign(NB.hsCellOutput(res.blocks, e.hs), res.error ? { error: res.error } : {});
         else if (res.error) cells[e.cell].output = { error: res.error };
         else cells[e.cell].output = { blocks: res.blocks };
       });
+      for (const k of [NB.HS_PRELUDE_CELL, NB.HS_GEN_CELL]) if (p.defErrors[k]) showBanner("Haskell (" + (k === NB.HS_GEN_CELL ? "gegenereerd" : "Prelude") + "): " + p.defErrors[k]);
       const banner = [p.error, p.loose].filter(Boolean).join("\n");
       if (banner) showBanner(banner);
       if (r.ms) lastNbMs = r.ms;
@@ -799,7 +866,8 @@
     // verouderd tot de volgende run (grijs weergegeven).
     function markStale(i) {
       const c = cells[i];
-      const set = c.kind === "lc" || c.kind === "hs" ? cells.map((x, j) => (x.kind === c.kind && j >= i ? j : -1)).filter((j) => j >= 0)
+      const set = c.kind === "hs" && !SERVER ? (NB.hsCellKind(c.source) === "def" ? cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0) : [i])
+        : c.kind === "lc" || c.kind === "hs" ? cells.map((x, j) => (x.kind === c.kind && j >= i ? j : -1)).filter((j) => j >= 0)
         : c.kind === "markdown" ? [] : [...NB.dependents(cells, i)];
       for (const j of set) {
         if (cells[j].output && !cells[j].stale) {

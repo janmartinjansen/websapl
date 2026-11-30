@@ -150,7 +150,12 @@ const ENTRIES = [
   // voor de Haskell-cellen van de notebook in de browser (HS_RUN in worker.js)
   { src: "micro_haskell/hlite/hs2spp.jvb", dst: "hlite/hs2spp.jvb" },   // het binaire laadformaat (laadformaat/)
   { src: "micro_haskell/hlite/hprelude_typen.hs", dst: "hlite/hprelude_typen.hs" },
+  // the parsed typed Prelude, packed (hs2spp's cache, prelude_pack.sh)
+  { src: "micro_haskell/hlite/hprelude_typen.pack", dst: "hlite/hprelude_typen.pack" },
   { src: "micro_haskell/hlite/hprelude.spp", dst: "hlite/hprelude.spp" },
+  // the same Prelude where a notebook imports it as a module (Haskell cells
+  // through :nb, docs/2026-11-10_haskell_notebook_via_nb_plan.md)
+  { src: "micro_haskell/hlite/hprelude.spp", dst: "micro_haskell/hlite/hprelude.spp" },
   { src: "lib/dict.cfp", dst: "lib/dict.cfp" },
   { src: "lib/display.spp", dst: "lib/display.spp" },
   { src: "lib/list.spp", dst: "lib/list.spp" },

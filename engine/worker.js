@@ -1822,13 +1822,11 @@ async function runJmvmCapture(jmvmContent, extraFiles = {}, stdinText = "", onPr
 
 // == Haskell-cellen in de browser (6 november 2026) =========================
 // Haskell lite (micro_haskell/hlite/, docs/2026-11-04_haskell_lite_frontend_
-// plan.md): de front-end in Sapl+ (hlite/hs2spp.jvb) vertaalt de module van
-// alle Haskell-cellen (NB.hsProgram) naar Sapl+; daar komt de Prelude
-// (hlite/hprelude.spp) voor, zonder wat het programma zelf definieert (zoals
-// hlite.sh); dan de gewone Sapl+-keten (preprocessSpp, compileSapl) en
-// draaien. Antwoord zoals /api/notebook/hs van de Workbench: compileError,
-// of output en stderr (route "hlite"). Er is hier geen MicroHs om op terug te
-// vallen: wat Haskell lite niet kent, geeft een melding.
+// plan.md): the front end in Sapl+ (hlite/hs2spp.jvb). Until 30 November 2026
+// the worker translated and ran all Haskell cells as one program here
+// (HS_RUN); now it only translates them per cell (hsCells below) and the
+// notebook runs them in its :nb session. There is no MicroHs here to fall
+// back on: what Haskell lite does not know gives a message.
 let hliteFiles = null;
 async function hliteLoad() {
   if (hliteFiles) return hliteFiles;
@@ -1837,7 +1835,9 @@ async function hliteLoad() {
     if (!res.ok) throw new Error("hlite/" + name + " niet gevonden");
     return binary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
   };
-  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_typen.hs", false), prelude: await get("hprelude.spp", false) };
+  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_typen.hs", false) };
+  // the parsed Prelude (hs2spp's cache; without it hs2spp parses the Prelude)
+  try { hliteFiles.pack = await get("hprelude_typen.pack", true); } catch (_) { hliteFiles.pack = null; }
   return hliteFiles;
 }
 
@@ -1853,41 +1853,25 @@ function hliteVmOutput(raw) {
   return { ok: false, body: (stop >= 0 ? body.slice(0, stop) : body).replace(/stop$/, "").trim() };
 }
 
-// De Prelude zonder de functies die het programma zelf definieert (de
-// regel "// hlite-namen: h_a h_b ..."; zoals de awk in hlite.sh).
-function hlitePrelude(prelude, vertaling) {
-  const m = vertaling.match(/\/\/ hlite-namen:(.*)/);
-  const weg = new Set(m ? m[1].trim().split(/\s+/).filter(Boolean) : []);
-  let skip = false;
-  const uit = [];
-  for (const line of prelude.split("\n")) {
-    if (/^[a-z]/.test(line)) skip = weg.has(line.split(/\s+/)[0]);
-    if (!skip) uit.push(line);
-  }
-  return uit.join("\n");
-}
-
-async function hsRun(source) {
+// Haskell cells through the :nb session (30 November 2026, step 4 of
+// docs/2026-11-10_haskell_notebook_via_nb_plan.md): only the translation.
+// The module of all Haskell cells (NB.hsCellProgram, with `-- @@cel K kind`
+// lines) goes through the cell mode of hs2spp; the page puts the result per
+// cell into the :nb input of the notebook (NB.parseHsCells,
+// NB.generateNbInput). Answer: { output } or { compileError } (with
+// `Nb.hs:<line>:1:` when the message names a line, as the old HS_RUN did).
+async function hsCells(source) {
   const f = await hliteLoad();
   const t0 = performance.now();
-  // 1. vertalen (een typefout of parsefout: met Nb.hs:regel, zoals de server)
-  const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen }, "/Nb.hs\n"));
+  const files = { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen };
+  if (f.pack) files["/micro_haskell/hlite/hprelude_typen.pack"] = f.pack;
+  const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, files, "/Nb.hs\n"));
   if (!v.ok) {
     const r = v.body.match(/regel (\d+)/);
     const pos = /^(typefout|verwacht|onbekende)/.test(v.body) && r && Number(r[1]) < 1000000 ? `Nb.hs:${r[1]}:1: ` : "";
-    return { success: true, compileError: pos + v.body, route: "hlite" };
+    return { success: true, compileError: pos + v.body };
   }
-  const spp = hlitePrelude(f.prelude, v.body) + "\n" + v.body;
-  // 2. Sapl+ -> Sapl -> bytecode
-  const pre = await preprocessSpp(spp, "/tmp/Nb.spp");
-  if (!pre.success) return { success: true, compileError: "interne fout (Sapl+): " + pre.stdout.slice(-600), route: "hlite" };
-  const comp = await compileSapl(pre.files[0].content, "/tmp/Nb.cfp", ["jmvm"], true);
-  if (!comp.success || !comp.files.length) return { success: true, compileError: "interne fout (Sapl): " + (comp.stderr || comp.stdout).slice(-600), route: "hlite" };
-  const t1 = performance.now();
-  // 3. draaien
-  const r = hliteVmOutput(await runJmvmCapture(comp.files[0].content));
-  return { success: true, output: r.ok ? r.body : "", stderr: r.ok ? "" : r.body, route: "hlite",
-    ms: { vertalen: Math.round(t1 - t0), draaien: Math.round(performance.now() - t1) } };
+  return { success: true, output: v.body, ms: Math.round(performance.now() - t0) };
 }
 
 // == retag2wasm: Sapl naar WebAssembly in de browser (24 november 2026) =====
@@ -3404,10 +3388,10 @@ self.onmessage = async function (e) {
       }
       break;
 
-    case "HS_RUN":
-      // Haskell-cellen van de notebook (hsRun hierboven).
+    case "HS_CELLS":
+      // Haskell cells of the notebook: the translation per cell (hsCells above).
       try {
-        postMessage(Object.assign({ type: "HS_RESULT", id: msg.id }, await hsRun(msg.source)));
+        postMessage(Object.assign({ type: "HS_RESULT", id: msg.id }, await hsCells(msg.source)));
       } catch (err) {
         postMessage({ type: "HS_RESULT", id: msg.id, success: false, error: err.message });
       }

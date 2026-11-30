@@ -493,6 +493,113 @@
     return { source: out.join("\n") + "\n", lineCell, cells: hs };
   }
 
+  // == Haskell cells through the :nb session (30 November 2026) ==============
+  // docs/2026-11-10_haskell_notebook_via_nb_plan.md, steps 2 and 4. The
+  // Haskell cells are still one module, but with a line `-- @@cel K kind`
+  // in front of each cell: hs2spp translates the whole module and prints the
+  // result per cell (`@@hscel K def|expr|io`, `@@hsgen` for the copies per
+  // type). The page puts those into the :nb input of the Sapl cells (one
+  // session, incremental per cell), with the Prelude as a prebuilt module.
+  const HS_PRELUDE_CELL = 900000, HS_GEN_CELL = 900001;
+  const HS_PRELUDE_IMPORT = 'import "micro_haskell/hlite/hprelude.spp" as HP (..)';
+
+  /** { source, lineCell, cells: [{cell, kind}] } like hsProgram, with cell markers. */
+  function hsCellProgram(cells) {
+    // lineInCell: per line of the module its line in the cell (0: a line the
+    // page added), for messages (hsCellError)
+    const out = [], lineCell = [null], lineInCell = [0];
+    let inCell = 0;
+    const push = (text, cell, own) => { out.push(text); lineCell.push(cell); lineInCell.push(own ? ++inCell : 0); };
+    const start = () => { inCell = 0; };
+    push("module Nb where", null);
+    const hs = [];
+    cells.forEach((c, i) => { if (c.kind === "hs") hs.push({ cell: i, kind: hsCellKind(c.source), source: c.source }); });
+    for (const h of hs) for (const l of h.source.split("\n")) if (/^import\s/.test(l)) push(l, h.cell);
+    // A `do` cell can be IO, or Maybe, a list, Either: nbRun runs an IO
+    // action and prints the rest (as in hsProgram); outside the cells.
+    const isDo = (h) => h.kind === "actie" && /^do\b/.test(h.source.trim());
+    if (hs.some(isDo)) {
+      for (const l of ["class NbRun a where", "  nbRun :: a -> IO ()", "instance NbRun (IO a) where", "  nbRun m = m >> return ()",
+        "instance Show a => NbRun (Maybe a) where", "  nbRun x = print x", "instance Show a => NbRun [a] where", "  nbRun x = print x",
+        "instance (Show a, Show b) => NbRun (Either a b) where", "  nbRun x = print x"]) push(l, null);
+    }
+    for (const h of hs) {
+      start();
+      if (h.kind === "def") {
+        push(`-- @@cel ${h.cell} def`, h.cell);
+        // an import line stays counted (it moved to the top)
+        for (const l of h.source.split("\n")) { if (!/^import\s/.test(l)) push(l, h.cell, true); else inCell++; }
+      } else if (h.kind === "expr") {
+        push(`-- @@cel ${h.cell} expr`, h.cell);
+        push(`nbCel${h.cell} =`, h.cell);
+        for (const l of h.source.split("\n")) push("  " + l, h.cell, true);
+      } else if (h.kind === "actie") {
+        push(`-- @@cel ${h.cell} io`, h.cell);
+        if (isDo(h)) {
+          push(`nbCel${h.cell} = nbRun nbBody${h.cell}`, h.cell);
+          push("  where", h.cell);
+          push(`    nbBody${h.cell} =`, h.cell);
+          for (const l of h.source.split("\n")) push("      " + l, h.cell, true);
+        } else {
+          push(`nbCel${h.cell} =`, h.cell);
+          for (const l of h.source.split("\n")) push("  " + l, h.cell, true);
+        }
+      }
+    }
+    return { source: out.join("\n") + "\n", lineCell, lineInCell, cells: hs };
+  }
+
+  /** hsCompileError, with `(regel N)` as the line within the cell. */
+  function hsCellError(msg, prog) {
+    const e = hsCompileError(msg, prog);
+    // An unfinished last line of a cell is reported where the layout closes
+    // it (`verwacht ), niet ; (regel N:1)`): on the next cell's marker or
+    // after the module. Then it is the cell of the last line before.
+    const m = (msg || "").match(/Nb\.hs:(\d+):/);
+    if (m && /niet [;}]/.test(msg) && !prog.lineInCell[+m[1]]) {
+      for (let k = +m[1] - 1; k > 0; k--) if (prog.lineInCell[k]) { e.cell = prog.lineCell[k]; break; }
+      e.text = e.text.replace(/\(regel \d+(:\d+)?\)/, "(aan het eind van de cel)");
+    }
+    const text = e.text.replace(/\(regel (\d+)\)/g, (all, n) => {
+      const k = prog.lineInCell[+n];
+      return k && prog.lineCell[+n] === e.cell ? `(regel ${k})` : all;
+    });
+    return { cell: e.cell, text };
+  }
+
+  /** The cell mode output of hs2spp: { cells: { index: {kind, text} }, gen }. */
+  function parseHsCells(text) {
+    const cells = {}, gen = [];
+    let cur = null;
+    for (const line of (text || "").split("\n")) {
+      const m = line.match(/^@@hscel (\d+) (def|expr|io)$/);
+      if (m) { cur = { kind: m[2], lines: [] }; cells[+m[1]] = cur; continue; }
+      if (line === "@@hsgen") { cur = null; continue; }
+      (cur ? cur.lines : gen).push(line);
+    }
+    for (const k of Object.keys(cells)) cells[k] = { kind: cells[k].kind, text: cells[k].lines.join("\n").trim() };
+    return { cells, gen: gen.join("\n").trim() };
+  }
+
+  /**
+   * The output of a Haskell expression or IO cell from the :nb blocks: the
+   * text the cell printed (an IO cell; its value, the 0 of hp_runMain, is
+   * left out) or the text of `show e` (the value). A Display value prints the
+   * @@ protocol, which parseOutput already split at `@@table` etc.: put it
+   * back together and split it with hsBlocks (which knows `@@/`).
+   */
+  function hsCellOutput(blocks, kind) {
+    const parts = [];
+    for (const b of blocks || []) {
+      if (b.kind === "value") { if (kind !== "io") parts.push(b.content); }
+      else if (b.kind === "print") parts.push(b.content);
+      else parts.push("@@" + b.kind + "\n" + b.content);
+    }
+    const text = parts.join("\n").replace(/\s+$/, "");
+    const hb = hsBlocks(text);
+    return hb ? { hs: text, hsBlocks: hb } : { hs: text };
+  }
+
   /** De uitvoer per cel: { celindex: tekst }; de laatste cel met een markering krijgt een runtimefout. */
   function parseHsOutput(output, stderr, prog) {
     const by = {};
@@ -576,8 +683,9 @@
   // `valuesDir`: waarden bewaren in die map (fase F,
   // docs/2026-10-23_waarden_bewaren_plan.md): de REPL schrijft er elke
   // uitgerekende `=:`-CAF in, de motor zet er `@@restore`-regels bij.
-  function generateNbInput(cells, only, mode, valuesDir) {
-    const out = [`@@mode ${mode === "top" ? "top" : "any"}`];
+  function generateNbInput(cells, only, mode, valuesDir, hsTr) {
+    // Haskell cells need mode any: the generated block and the cells refer to each other.
+    const out = [`@@mode ${mode === "top" && !hsTr ? "top" : "any"}`];
     if (valuesDir) out.push(`@@values ${valuesDir}`);
     // Het definitiepaneel: de REPL stuurt alleen de regels van opnieuw
     // gecompileerde cellen (`@@defsame <cel>` voor de rest). Heeft een
@@ -585,7 +693,18 @@
     if (cells.some((c) => c.kind === "code" && classifyCell(c.source).kind === "def" && !(c.output && c.output.defs))) out.push("@@defsall");
     const exprCells = [];
     const errors = {};
+    let n = 0;
+    if (hsTr) {
+      out.push(`@@def ${HS_PRELUDE_CELL}`, HS_PRELUDE_IMPORT);
+      if (hsTr.gen) out.push(`@@def ${HS_GEN_CELL}`, hsTr.gen);
+    }
     cells.forEach((c, i) => {
+      if (c.kind === "hs" && hsTr && hsTr.cells[i]) {
+        const h = hsTr.cells[i];
+        if (h.kind === "def") { if (h.text) out.push(`@@def ${i}`, h.text); }
+        else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.text); }
+        return;
+      }
       // Een type-cel: elke regel een expressie, getypeerd tegen de sessie.
       if (c.kind === "type" && (!only || only.has(i))) out.push(`@@type ${i}`, c.source);
       if (c.kind !== "code") return;
@@ -593,7 +712,7 @@
       if (cls.error) { errors[i] = cls.error; return; }
       if (cls.kind === "def") out.push(`@@def ${i}`, c.source);
       else if (cls.kind === "expr" && (!only || only.has(i))) {
-        const n = exprCells.length + 1;
+        n += 1;
         exprCells.push({ cell: i, n });
         out.push(`@@expr ${i} ${n}`, c.source);
       }
@@ -892,6 +1011,7 @@
     parseNotebook, serializeNotebook, cellSummary, classifyCell, parseOutput, definedNames, cafHintNames,
     referencedNames, providedNames, dependents, lcInput, parseLcOutput,
     hsCellKind, hsProgram, parseHsOutput, hsBlocks, hsCompileError,
+    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, HS_PRELUDE_CELL, HS_GEN_CELL,
     parseForm, formBinding, findDefinition, saplLiteral, splitArgs, rewriteDefinition,
     parseInteractive, eventLine, switchLiteral, definitionArgs, canSwitch,
   };

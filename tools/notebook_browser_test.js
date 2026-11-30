@@ -296,9 +296,32 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     check("haskell_lite.spp: table, bar, plot en picture als tabel en plaatjes", hsDisp[0] === 1 && hsDisp[1] === 4 && /woord.*aantal/.test(hsDisp[2]), JSON.stringify(hsDisp));
     check("haskell_lite.spp: Data.Map en Data.Set", st.includes("fromList [('a',1),('e',5),('i',1),('o',1),('u',1)]") && st.includes("[0,1,2,3,4,5,6]"), st.join("\n"));
     check("haskell_lite.spp: do in Maybe, lijsten en een eigen monade", st.includes("Just 30") && st.includes("[(1,'a'),(1,'b'),(2,'a'),(2,'b'),(3,'a'),(3,'b')]") && st.includes("(6,[1])") && st.includes("Just [60,30,20]"), st.join("\n"));
+    // Incremental (30 November 2026, Haskell cells through :nb): run all
+    // again, then change one expression cell and run only that one.
+    if (!WB) {
+      const ms = (s) => { const m = /klaar \((\d+) ms/.exec(s); return m ? +m[1] : -1; };
+      const t1 = ms(st[0]);
+      st = await act(`document.getElementById("btn-run").click();`);
+      const t2 = ms(st[0]);
+      st = await act(`const ta = [...document.querySelectorAll(".cell textarea")].find((x) => x.value === "[Rood ..]"); ta.value = "[Groen ..]"; ta.dispatchEvent(new Event("input"));
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true }));`);
+      const t3 = ms(st[0]);
+      const tv = await ev("window.__hsTranslateMs");
+      console.log(`      Haskell: eerste run ${t1} ms, alles opnieuw ${t2} ms, één cel gewijzigd ${t3} ms (waarvan vertalen ${tv} ms)`);
+      check("haskell_lite.spp: één gewijzigde Haskell-cel", /1 cel[,)]/.test(st[0]) && st.includes("[Groen,Blauw]") && t3 >= 0 && t3 < t1, st.join("\n"));
+    }
     fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n");
     st = await open("notebooks/_browser_test.spp");
-    check("Haskell: een typefout bij haar cel", /typefout in f \(regel 3\)/.test(st[2]) && /niet uitgevoerd/.test(st[3]), st.join("\n"));
+    if (WB) check("Haskell: een typefout bij haar cel", /typefout in f \(regel 3\)/.test(st[2]) && /niet uitgevoerd/.test(st[3]), st.join("\n"));
+    else {
+      // Errors per cell (30 November 2026, step 5): the error at its cell
+      // (the line within the cell), a cell that uses it fails on its own,
+      // the other cells run; also a parse error at the end of a cell.
+      fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n//%% [hs]\n// g x = x + 1\n//%% [hs]\n// g 4\n//%% [hs]\n// h x = (x\n//%% [hs]\n// h 2\n//%%\n1 + 2\n");
+      st = await open("notebooks/_browser_test.spp");
+      check("Haskell: fouten per cel", /typefout in f \(regel 2\)/.test(st[2]) && /onbekende naam f/.test(st[3]) && st[5] === "5" &&
+        /verwacht \), niet ; \(aan het eind van de cel\)/.test(st[6]) && /onbekende naam h/.test(st[7]) && st[8] === "3", st.join("\n"));
+    }
     writeNb("1 + 2");   // zonder interactieve cel (de toets van het model liet er een staan)
     st = await open("notebooks/_browser_test.spp");
     check("een ander notebook: alle interactieve cellen gestopt", (await ev(`window.__nbWidgets.size`)) === 0, "");
