@@ -38,470 +38,6 @@ window.WEBSAPL_TREE = [
     "type": "directory",
     "children": [
       {
-        "name": "task_layout",
-        "path": "apps/task_layout",
-        "type": "directory",
-        "children": [
-          {
-            "name": "mk",
-            "path": "apps/task_layout/mk",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/task_layout/mk/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 32393,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/task_layout/mk/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 33031,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/task_layout/mk/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 44753,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/task_layout/mk/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15070,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/task_layout/mk/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15426,
-                "isBinary": true
-              },
-              {
-                "name": "m5.wasm",
-                "path": "apps/task_layout/mk/m5.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15424,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "mt",
-            "path": "apps/task_layout/mt",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/task_layout/mt/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 33419,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/task_layout/mt/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 33936,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/task_layout/mt/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 46013,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/task_layout/mt/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15601,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/task_layout/mt/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15959,
-                "isBinary": true
-              },
-              {
-                "name": "m5.wasm",
-                "path": "apps/task_layout/mt/m5.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 15957,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "app.json",
-            "path": "apps/task_layout/app.json",
-            "type": "file",
-            "ext": ".json",
-            "size": 17681,
-            "isBinary": false
-          }
-        ],
-        "_expanded": false
-      },
-      {
-        "name": "task_step1",
-        "path": "apps/task_step1",
-        "type": "directory",
-        "children": [
-          {
-            "name": "mk",
-            "path": "apps/task_step1/mk",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/task_step1/mk/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 26366,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/task_step1/mk/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 62131,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/task_step1/mk/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 19155,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/task_step1/mk/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 18703,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/task_step1/mk/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 20707,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "mt",
-            "path": "apps/task_step1/mt",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/task_step1/mt/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 27235,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/task_step1/mt/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 64003,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/task_step1/mt/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 19799,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/task_step1/mt/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 19340,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/task_step1/mt/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 21392,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "app.json",
-            "path": "apps/task_step1/app.json",
-            "type": "file",
-            "ext": ".json",
-            "size": 17495,
-            "isBinary": false
-          }
-        ],
-        "_expanded": false
-      },
-      {
-        "name": "wasm_simulatie",
-        "path": "apps/wasm_simulatie",
-        "type": "directory",
-        "children": [
-          {
-            "name": "mk",
-            "path": "apps/wasm_simulatie/mk",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/wasm_simulatie/mk/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 149740,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/wasm_simulatie/mk/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7205,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "mt",
-            "path": "apps/wasm_simulatie/mt",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/wasm_simulatie/mt/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 154489,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/wasm_simulatie/mt/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7426,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "app.json",
-            "path": "apps/wasm_simulatie/app.json",
-            "type": "file",
-            "ext": ".json",
-            "size": 9714,
-            "isBinary": false
-          }
-        ],
-        "_expanded": false
-      },
-      {
-        "name": "wasm_snelheid",
-        "path": "apps/wasm_snelheid",
-        "type": "directory",
-        "children": [
-          {
-            "name": "mk",
-            "path": "apps/wasm_snelheid/mk",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/wasm_snelheid/mk/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 33944,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/wasm_snelheid/mk/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7117,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/wasm_snelheid/mk/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6366,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/wasm_snelheid/mk/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 73133,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/wasm_snelheid/mk/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 14172,
-                "isBinary": true
-              },
-              {
-                "name": "m5.wasm",
-                "path": "apps/wasm_snelheid/mk/m5.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6620,
-                "isBinary": true
-              },
-              {
-                "name": "m6.wasm",
-                "path": "apps/wasm_snelheid/mk/m6.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6761,
-                "isBinary": true
-              },
-              {
-                "name": "m7.wasm",
-                "path": "apps/wasm_snelheid/mk/m7.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7202,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "mt",
-            "path": "apps/wasm_snelheid/mt",
-            "type": "directory",
-            "children": [
-              {
-                "name": "m0.wasm",
-                "path": "apps/wasm_snelheid/mt/m0.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 35188,
-                "isBinary": true
-              },
-              {
-                "name": "m1.wasm",
-                "path": "apps/wasm_snelheid/mt/m1.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7366,
-                "isBinary": true
-              },
-              {
-                "name": "m2.wasm",
-                "path": "apps/wasm_snelheid/mt/m2.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6555,
-                "isBinary": true
-              },
-              {
-                "name": "m3.wasm",
-                "path": "apps/wasm_snelheid/mt/m3.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 75356,
-                "isBinary": true
-              },
-              {
-                "name": "m4.wasm",
-                "path": "apps/wasm_snelheid/mt/m4.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 14580,
-                "isBinary": true
-              },
-              {
-                "name": "m5.wasm",
-                "path": "apps/wasm_snelheid/mt/m5.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6838,
-                "isBinary": true
-              },
-              {
-                "name": "m6.wasm",
-                "path": "apps/wasm_snelheid/mt/m6.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 6982,
-                "isBinary": true
-              },
-              {
-                "name": "m7.wasm",
-                "path": "apps/wasm_snelheid/mt/m7.wasm",
-                "type": "file",
-                "ext": ".wasm",
-                "size": 7431,
-                "isBinary": true
-              }
-            ],
-            "_expanded": false
-          },
-          {
-            "name": "app.json",
-            "path": "apps/wasm_snelheid/app.json",
-            "type": "file",
-            "ext": ".json",
-            "size": 13000,
-            "isBinary": false
-          }
-        ],
-        "_expanded": false
-      },
-      {
         "name": "app.html",
         "path": "apps/app.html",
         "type": "file",
@@ -3457,7 +2993,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hprelude.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 24533,
+        "size": 24521,
         "isBinary": false
       },
       {
@@ -3465,7 +3001,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1038168,
+        "size": 1035376,
         "isBinary": true
       }
     ],
@@ -3918,7 +3454,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/index.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 2297,
+            "size": 2369,
             "isBinary": false
           },
           {
@@ -4491,7 +4027,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/index.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 719,
+                "size": 822,
                 "isBinary": false
               },
               {
@@ -4927,6 +4463,54 @@ window.WEBSAPL_TREE = [
                 "isBinary": false
               },
               {
+                "name": "mmicrohaskellhlitehpreludespp.adts.cfp",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.adts.cfp",
+                "type": "file",
+                "ext": ".cfp",
+                "size": 972,
+                "isBinary": false
+              },
+              {
+                "name": "mmicrohaskellhlitehpreludespp.defs.txt",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.defs.txt",
+                "type": "file",
+                "ext": ".txt",
+                "size": 8848,
+                "isBinary": false
+              },
+              {
+                "name": "mmicrohaskellhlitehpreludespp.jvb",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.jvb",
+                "type": "file",
+                "ext": ".jvb",
+                "size": 121797,
+                "isBinary": true
+              },
+              {
+                "name": "mmicrohaskellhlitehpreludespp.names.txt",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.names.txt",
+                "type": "file",
+                "ext": ".txt",
+                "size": 2802,
+                "isBinary": false
+              },
+              {
+                "name": "mmicrohaskellhlitehpreludespp.pp.cfp",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.pp.cfp",
+                "type": "file",
+                "ext": ".cfp",
+                "size": 119979,
+                "isBinary": false
+              },
+              {
+                "name": "mmicrohaskellhlitehpreludespp.schemes.txt",
+                "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.schemes.txt",
+                "type": "file",
+                "ext": ".txt",
+                "size": 14090,
+                "isBinary": false
+              },
+              {
                 "name": "nbglue.adts.cfp",
                 "path": "repl_sapl/build/modules/nbglue.adts.cfp",
                 "type": "file",
@@ -5006,7 +4590,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jmvm",
             "type": "file",
             "ext": ".jmvm",
-            "size": 8254509,
+            "size": 8255556,
             "isBinary": false
           },
           {
@@ -5014,7 +4598,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jvb",
             "type": "file",
             "ext": ".jvb",
-            "size": 3067768,
+            "size": 3068104,
             "isBinary": true
           }
         ],
@@ -5748,7 +5332,7 @@ window.WEBSAPL_TREE = [
     "path": "notebook.html",
     "type": "file",
     "ext": ".html",
-    "size": 100369,
+    "size": 101507,
     "isBinary": false
   },
   {

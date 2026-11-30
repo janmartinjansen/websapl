@@ -241,8 +241,8 @@ hp_fill (Cons c cs) !i t = hp_fill cs (i + 1) (update (chr c) i t)
 // == show (dynamisch, tot H2 de typen kent) =======================================
 
 // De tekst van een waarde, zoals Haskells show: getallen, tekens, strings
-// (een lijst van tekens), lijsten, tupels en constructors. hp_arity (van de
-// vertaling) geeft het aantal velden van een constructor van het programma.
+// (een lijst van tekens), lijsten, tupels en constructors. Het aantal velden van een
+// constructor komt via reflectie (hp_conArity: lookup + funcArity).
 h_show x = hp_showsP 0 x Nil
 
 hp_showsP d x r
@@ -263,7 +263,7 @@ hp_showCon d x n r
   | n == "__Tuple3" = Cons '(' (hp_showFields x 0 3 (Cons ')' r))
   | n == "__Tuple4" = Cons '(' (hp_showFields x 0 4 (Cons ')' r))
   | n == "__Tuple5" = Cons '(' (hp_showFields x 0 5 (Cons ')' r))
-  | otherwise = hp_showUser d x n (hp_arity n) r
+  | otherwise = hp_showUser d x n (hp_conArity n) r
 
 hp_showRest Nil r = r
 hp_showRest (Cons y ys) r = Cons ',' (hp_showsP 0 y (hp_showRest ys r))
@@ -287,9 +287,7 @@ hp_showCh q c r
   | c >= 32 /\ c < 127 = Cons c r
   | otherwise = Cons '\\' (hp_digits (ord c) r)
 
-hp_arityP n
-  | n == "H_Just" \/ n == "H_Left" \/ n == "H_Right" = 1
-  | otherwise = 0
+hp_conArity n = let c = lookup n in if (typeId c == 4) (funcArity c) 0
 
 // Namen die een programma ook zelf kan gebruiken (de vertaling gebruikt de
 // hp_-versie, die een programma niet kan overschrijven).
