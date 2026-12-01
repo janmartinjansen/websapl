@@ -9,10 +9,10 @@
 -- in Sapl (hprelude.spp).
 module Prelude where
 
-data Bool = False | True deriving (Eq, Ord, Show, Enum, Bounded)
-data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
-data Either a b = Left a | Right b deriving (Eq, Ord, Show)
-data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Enum, Bounded)
+data Bool = False | True deriving (Eq, Ord, Show, Read, Enum, Bounded)
+data Maybe a = Nothing | Just a deriving (Eq, Ord, Show, Read)
+data Either a b = Left a | Right b deriving (Eq, Ord, Show, Read)
+data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
 (:) :: a -> [a] -> [a]
 
@@ -73,16 +73,36 @@ class Num a => Fractional a where
 class Fractional a => Floating a where
   pi :: a
   exp, log, sqrt, sin, cos, tan, asin, acos, atan :: a -> a
+  sinh, cosh, tanh, asinh, acosh, atanh :: a -> a
   (**), logBase :: a -> a -> a
 
 class (Real a, Fractional a) => RealFrac a where
   truncate, round, ceiling, floor :: Integral b => a -> b
+  properFraction :: Integral b => a -> (b, a)
+
+-- RealFloat (Haskell 98, 30 November 2026): only Double (the JMVM's 32-bit
+-- float); Integer is Int here.
+class (RealFrac a, Floating a) => RealFloat a where
+  floatRadix, floatDigits :: a -> Int
+  floatRange :: a -> (Int, Int)
+  decodeFloat :: a -> (Int, Int)
+  encodeFloat :: Int -> Int -> a
+  exponent :: a -> Int
+  significand :: a -> a
+  scaleFloat :: Int -> a -> a
+  isNaN, isInfinite, isDenormalized, isNegativeZero, isIEEE :: a -> Bool
+  atan2 :: a -> a -> a
 
 realToFrac :: (Real a, Fractional b) => a -> b
 
--- read (Int en Double; typgebruik.spp kiest hp_readInt of hp_readD)
+-- Read (Haskell 98, 30 November 2026): readsPrec per type is chosen by
+-- typgebruik.spp: the readers below for built-in types, a generated hr_K for
+-- a derived instance (with readsConK, readField, readDone), or an own
+-- instance. read on Int and Double uses hp_readInt/hp_readD directly.
+type ReadS a = String -> [(a, String)]
+
 class Read a where
-  read :: String -> a
+  readsPrec :: Int -> ReadS a
 
 -- Bounded (Haskell 98, 30 November 2026): typgebruik.spp chooses the
 -- constant per type (Int, Char, (), tuples, derived types).
@@ -1083,3 +1103,175 @@ set_deleteMax s = MSet_ (map_deleteMax (set_unS s))
 
 set_isSubsetOf :: Ord a => Set_ a -> Set_ a -> Bool
 set_isSubsetOf a b = all (\x -> set_member x b) (set_toList a)
+
+-- == Haskell 98 Prelude names added on 30 November 2026 ==
+
+infixr 8 ^^
+(^^) :: (Fractional a, Integral b) => a -> b -> a
+x ^^ n = if n >= 0 then x ^ n else recip (x ^ negate n)
+
+asTypeOf :: a -> a -> a
+asTypeOf x _ = x
+
+scanr1 :: (a -> a -> a) -> [a] -> [a]
+scanr1 f [] = []
+scanr1 f (x : xs) = if null xs then [x] else case scanr1 f xs of
+  (q : qs) -> f x q : q : qs
+
+showList :: Show a => [a] -> ShowS
+showList xs = shows xs
+
+type FilePath = String
+
+readFile :: FilePath -> IO String
+writeFile :: FilePath -> String -> IO ()
+appendFile :: FilePath -> String -> IO ()
+
+newtype IOError = IOError String
+
+instance Show IOError where
+  show (IOError s) = "user error (" ++ s ++ ")"
+
+userError :: String -> IOError
+userError s = IOError s
+
+ioError :: IOError -> IO a
+ioError (IOError s) = error ("user error (" ++ s ++ ")")
+
+-- == Read (Haskell 98 report 6.3.3 and 8; 30 November 2026) ==
+
+reads :: Read a => ReadS a
+reads s = readsPrec 0 s
+
+read :: Read a => String -> a
+read s = readPick [x | (x, t) <- reads s, all isSpace t]
+
+readPick :: [a] -> a
+readPick [] = error "Prelude.read: no parse"
+readPick (x : xs) = if null xs then x else error "Prelude.read: ambiguous parse"
+
+readParen :: Bool -> ReadS a -> ReadS a
+readParen b g r = if b then readParenM g r else readParenO g r
+
+readParenO :: ReadS a -> ReadS a
+readParenO g r = g r ++ readParenM g r
+
+readParenM :: ReadS a -> ReadS a
+readParenM g r = [(x, u) | (p, s) <- lex r, p == "(", (x, t) <- readParenO g s, (q, u) <- lex t, q == ")"]
+
+lex :: ReadS String
+lex "" = [("", "")]
+lex (c : s)
+  | isSpace c = lex (dropWhile isSpace s)
+  | c == '\'' = lexQuoted c [c] s
+  | c == '"' = lexQuoted c [c] s
+  | elem c ",;()[]{}`" = [([c], s)]
+  | lexSym c = lexSpan lexSym c s
+  | isAlpha c || c == '_' = lexSpan lexIdChar c s
+  | isDigit c = lexNumber c s
+  | otherwise = []
+
+lexSym :: Char -> Bool
+lexSym c = elem c "!#$%&*+./<=>?@\\^|-~:"
+
+lexIdChar :: Char -> Bool
+lexIdChar c = isAlphaNum c || c == '_' || c == '\''
+
+lexSpan :: (Char -> Bool) -> Char -> String -> [(String, String)]
+lexSpan p c s = let (w, t) = span p s in [(c : w, t)]
+
+-- A quoted char or string: the token with its quotes (escapes kept).
+lexQuoted :: Char -> String -> String -> [(String, String)]
+lexQuoted q acc [] = []
+lexQuoted q acc (c : s)
+  | c == '\\' = lexQuotedEsc q (c : acc) s
+  | c == q = [(reverse (c : acc), s)]
+  | otherwise = lexQuoted q (c : acc) s
+
+lexQuotedEsc :: Char -> String -> String -> [(String, String)]
+lexQuotedEsc q acc [] = []
+lexQuotedEsc q acc (c : s) = lexQuoted q (c : acc) s
+
+lexNumber :: Char -> String -> [(String, String)]
+lexNumber c s = let (ds, t) = span isDigit s in lexFrac (c : ds) t
+
+lexFrac :: String -> String -> [(String, String)]
+lexFrac ds ('.' : c : s) = if isDigit c then (let (fs, t) = span isDigit (c : s) in lexExp (ds ++ "." ++ fs) t) else [(ds, '.' : c : s)]
+lexFrac ds s = lexExp ds s
+
+lexExp :: String -> String -> [(String, String)]
+lexExp ds (e : s) = if elem e "eE" then lexExpSign ds e s else [(ds, e : s)]
+lexExp ds [] = [(ds, [])]
+
+lexExpSign :: String -> Char -> String -> [(String, String)]
+lexExpSign ds e ('-' : c : t) = if isDigit c then (let (es, u) = span isDigit (c : t) in [(ds ++ [e, '-'] ++ es, u)]) else [(ds, e : '-' : c : t)]
+lexExpSign ds e (c : t) = if isDigit c then (let (es, u) = span isDigit (c : t) in [(ds ++ [e] ++ es, u)]) else [(ds, e : c : t)]
+lexExpSign ds e [] = [(ds, [e])]
+
+-- The readers of the built-in types.
+readsInt :: Int -> ReadS Int
+readsInt d r = readParen False readsIntR r
+
+readsIntR :: ReadS Int
+readsIntR r = readsNat r ++ [(negate n, t) | (m, s) <- lex r, m == "-", (n, t) <- readsNat s]
+
+readsNat :: ReadS Int
+readsNat r = [(foldl (\n c -> n * 10 + (fromEnum c - 48)) 0 str, s) | (str, s) <- lex r, not (null str), all isDigit str]
+
+readsDouble :: Int -> ReadS Double
+readsDouble d r = readParen False readsDblR r
+
+readsDblR :: ReadS Double
+readsDblR r = readsUDbl r ++ [(negate x, t) | (m, s) <- lex r, m == "-", (x, t) <- readsUDbl s]
+
+readsUDbl :: ReadS Double
+readsUDbl r = [(readDoubleRaw str, s) | (str, s) <- lex r, not (null str), isDigit (head str)]
+
+readDoubleRaw :: String -> Double
+
+readsChar :: Int -> ReadS Char
+readsChar d r = readParen False (\s -> [(c, t) | (tok, t) <- lex s, length tok >= 3, head tok == '\'', c <- take 1 (unescape (init (tail tok)))]) r
+
+readsString :: Int -> ReadS String
+readsString d r = readParen False (\s -> [(unescape (init (tail tok)), t) | (tok, t) <- lex s, length tok >= 2, head tok == '"']) r
+
+unescape :: String -> String
+unescape [] = []
+unescape (c : s) = if c == '\\' then unescape1 s else c : unescape s
+
+unescape1 :: String -> String
+unescape1 [] = []
+unescape1 (c : s)
+  | c == 'n' = '\n' : unescape s
+  | c == 't' = '\t' : unescape s
+  | otherwise = c : unescape s
+
+readsUnit :: Int -> ReadS ()
+readsUnit d r = readParen False (\s -> [((), u) | (p, t) <- lex s, p == "(", (q, u) <- lex t, q == ")"]) r
+
+readsList :: (Int -> ReadS a) -> Int -> ReadS [a]
+readsList rd d r = readParen False (\s -> [pr | (b, t) <- lex s, b == "[", pr <- readsL1 rd t]) r
+
+readsL1 :: (Int -> ReadS a) -> ReadS [a]
+readsL1 rd s = [([], t) | (b, t) <- lex s, b == "]"] ++ [(x : xs, u) | (x, t) <- rd 0 s, (xs, u) <- readsL2 rd t]
+
+readsL2 :: (Int -> ReadS a) -> ReadS [a]
+readsL2 rd s = [([], t) | (b, t) <- lex s, b == "]"] ++ [(x : xs, v) | (c, t) <- lex s, c == ",", (x, u) <- rd 0 t, (xs, v) <- readsL2 rd u]
+
+readsT2 :: (Int -> ReadS a) -> (Int -> ReadS b) -> Int -> ReadS (a, b)
+readsT2 ra rb d r = readParen False (\s -> [((x, y), w) | (p, t) <- lex s, p == "(", (x, u) <- ra 0 t, (c, v) <- lex u, c == ",", (y, v2) <- rb 0 v, (q, w) <- lex v2, q == ")"]) r
+
+readsT3 :: (Int -> ReadS a) -> (Int -> ReadS b) -> (Int -> ReadS c) -> Int -> ReadS (a, b, c)
+readsT3 ra rb rc d r = readParen False (\s -> [((x, y, z), w) | (p, t) <- lex s, p == "(", (x, u) <- ra 0 t, (c1, v) <- lex u, c1 == ",", (y, v2) <- rb 0 v, (c2, v3) <- lex v2, c2 == ",", (z, v4) <- rc 0 v3, (q, w) <- lex v4, q == ")"]) r
+
+-- For a derived instance: a constructor (in parentheses when p), its
+-- fields read with readsPrec 11, then the value.
+readsConK :: Bool -> String -> ReadS b -> ReadS b
+readsConK p name k r = readParen p (\s -> [y | (tok, t) <- lex s, tok == name, y <- k t]) r
+
+readField :: (Int -> ReadS a) -> (a -> ReadS b) -> ReadS b
+readField rd k s = [y | (a, t) <- rd 11 s, y <- k a t]
+
+readDone :: b -> ReadS b
+readDone v s = [(v, s)]
+

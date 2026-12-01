@@ -313,8 +313,12 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   `shows`, `showString`, `showChar`, `showParen`); only with `showsPrec`
   does it get parentheses inside a constructor (`Just (Point 1 2)`), as in
   GHC.
-- **Constructors written as operators** (`data Op = Int :+: Int`) are not
-  supported yet.
+- **Input** (since 30 November 2026): `getLine`, `getChar`,
+  `getContents`, `interact`, `readLn`, `isEOF`. Natively from stdin (a file
+  or a pipe, not a terminal); in a notebook from a cell of kind "invoer"
+  (`//%% [stdin]`) above the cell.
+- **Constructors written as operators** (`data Op = Int :+: Int`) work
+  (since 1 December 2026), and derived `Show` writes them infix.
 - **newtype** works (since 30 November 2026), as a data type with one field
   whose patterns are lazy: the same meaning as in Haskell, but with a box at
   run time. **n+k patterns** work in the arguments of a function, and
@@ -322,7 +326,9 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   tuples and your own types; `maxBound :: Int` is the platform's largest
   JMVM integer.
 - **Records**: no `{..}` (RecordWildCards) and no field puns.
-- **read** only for `Int` and `Double`.
+- **Read** (since 1 December 2026): `read`, `reads`, `readsPrec`, `lex`,
+  `readParen`, `deriving Read`; not yet for records and operator
+  constructors (they read in prefix form).
 - **Classes**: single-parameter classes only; no kind inference (an
   instance like `instance Functor Int` is rejected with a clear message);
   a failing pattern in a `do` of your own monad without `MonadFail` is a

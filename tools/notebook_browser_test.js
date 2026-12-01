@@ -322,6 +322,23 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       check("Haskell: fouten per cel", /typefout in f \(regel 2\)/.test(st[2]) && /onbekende naam f/.test(st[3]) && st[5] === "5" &&
         /verwacht \), niet ; \(aan het eind van de cel\)/.test(st[6]) && /onbekende naam h/.test(st[7]) && st[8] === "3", st.join("\n"));
     }
+    // The course notebook (1 December 2026): the starters fail, the
+    // examples run; with the exercises solved every check says good.
+    if (!WB) {
+      st = await open("notebooks/haskell_course.spp");
+      check("haskell_course.spp: de oefeningen en voorbeelden", !st[1] && st.includes("square: not yet (9 of 11 cases fail)") &&
+        st.includes("vowels: not yet (2 of 4 cases fail)") && st.includes("area: not yet (3 of 3 cases fail)") &&
+        st.includes("myReverse: not yet (2 of 3 cases fail)") && st.includes("sum 42, largest 25") &&
+        st.includes("[2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59]"), st.join("\n"));
+      const course = fs.readFileSync(path.join(repo, "notebooks/haskell_course.spp"), "utf8")
+        .replace("// square x = x", "// square x = x * x")
+        .replace("// vowels s = 0", "// vowels s = length [c | c <- s, elem c \"aeiou\"]")
+        .replace("// area (Circle r) = 0", "// area (Circle r) = pi * r * r").replace("// area (Rect w h) = 0", "// area (Rect w h) = w * h")
+        .replace("// myReverse xs = xs", "// myReverse xs = foldl (flip (:)) [] xs");
+      fs.writeFileSync(TEST_NB, course);
+      st = await open("notebooks/_browser_test.spp");
+      check("haskell_course.spp opgelost: alles goed", ["square", "vowels", "area", "myReverse"].every((n) => st.includes(n + ": good")), st.join("\n"));
+    }
     // A stdin cell (30 November 2026): the Haskell IO cells below it read it
     // (each from the start); above it there is no input (end of file).
     if (!WB) {

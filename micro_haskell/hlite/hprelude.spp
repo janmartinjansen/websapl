@@ -21,6 +21,7 @@
 ::HT_GShape = H_GText c p s | H_GPolyLine c ps | H_GPolygon c ps | H_GRect c p q | H_GEllipse c p q | H_GDisc c p q
 ::HT_Map_ = H_MTip_ | H_MBin_ !n !k v !l !r
 ::HT_Set_ = H_MSet_ !m
+::HT_IOError = H_IOError x
 
 // show van een Map of Set als argument van een constructor: tussen haakjes.
 hp_showPar d s r = if (d > 10) (Cons '(' (op_pp s (Cons ')' r))) (op_pp s r)
@@ -470,6 +471,48 @@ h_acos !x = acos x
 h_atan !x = atan x
 op_ss !a !b = exp (b * log a)
 h_logBase !b !x = log x / log b
+h_sinh !x = (exp x - exp (0.0 - x)) / 2.0
+h_cosh !x = (exp x + exp (0.0 - x)) / 2.0
+h_tanh !x = h_sinh x / h_cosh x
+h_asinh !x = log (x + sqrt (x * x + 1.0))
+h_acosh !x = log (x + sqrt (x * x - 1.0))
+h_atanh !x = 0.5 * log ((1.0 + x) / (1.0 - x))
+h_properFraction !x = let !n = hp_truncD x in (n, x - hp_itof n)
+
+// RealFloat for the 32-bit float (30 November 2026).
+h_floatRadix x = 2
+h_floatDigits x = 24
+h_floatRange x = (0 - 125, 128)
+h_isIEEE x = True
+// Sapl's == and < on floats are not reliable for infinities and NaN:
+// hp_fcls (0 finite, 1 inf, 2 -inf, 3 NaN) and <=/>= on finite values.
+h_isNaN !x = hp_isNaN x
+h_isInfinite !x = let c = hp_fcls x in eqnum c 1 \/ eqnum c 2
+hp_isZeroD !x = hp_isFin x /\ x <= 0.0 /\ x >= 0.0
+h_isNegativeZero !x = hp_isZeroD x /\ eqnum (hp_fcls (1.0 / x)) 2
+h_isDenormalized !x = if (hp_isZeroD x \/ h_not (hp_isFin x)) False (hp_absD x < h_scaleFloat (0 - 126) 1.0)
+hp_absD !x = if (x < 0.0) (0.0 - x) x
+h_decodeFloat !x = if (hp_isZeroD x) (0, 0) (hp_decodeUp x 0)
+hp_decodeUp !m !e = if (hp_absD m < 8388608.0) (hp_decodeUp (m * 2.0) (e - 1)) (hp_decodeDown m e)
+hp_decodeDown !m !e = if (hp_absD m >= 16777216.0) (hp_decodeDown (m / 2.0) (e + 1)) (hp_truncD m, e)
+h_encodeFloat !m !e = h_scaleFloat e (hp_itof m)
+h_scaleFloat !k !x = if (k > 0) (h_scaleFloat (k - 1) (x * 2.0)) (if (k < 0) (h_scaleFloat (k + 1) (x / 2.0)) x)
+h_exponent !x = if (hp_isZeroD x) 0 (let (m, e) = h_decodeFloat x in e + 24)
+h_significand !x = let (m, e) = h_decodeFloat x in h_encodeFloat m (0 - 24)
+h_atan2 !y !x
+  | x > 0.0 = atan (y / x)
+  | hp_isZeroD x /\ y > 0.0 = 1.5707964
+  | x < 0.0 /\ y >= 0.0 = 3.1415927 + atan (y / x)
+  | x <= 0.0 /\ y < 0.0 = 0.0 - h_atan2 (0.0 - y) x
+  | x < 0.0 /\ hp_isZeroD y = 3.1415927
+  | otherwise = y
+
+// Files (Haskell 98 IO): the VM's readFile/writeFile, natively and in the
+// browser's file system.
+h_readFile p w = HIORes (hp_unpack (readFile (hp_pack p)))
+h_writeFile p s w = writeFile (hp_pack p) (hp_pack s) <#> HIORes HUnit
+h_appendFile p s w = let old = readFile (hp_pack p) in writeFile (hp_pack p) (strappend old (hp_pack s)) <#> HIORes HUnit
+
 h_truncate x = hp_truncD x
 h_round x = hp_roundD x
 h_floor x = hp_floorD x
@@ -575,7 +618,15 @@ hp_showT7 f1 f2 f3 f4 f5 f6 f7 d (a1, a2, a3, a4, a5, a6, a7) r = Cons '(' (f1 0
 // == read (Int en Double) ==========================================================
 
 // read op Int: spaties, een eventuele -, cijfers, spaties.
-hp_readInt s = hp_readIntS (hp_dropSp s)
+h_readDoubleRaw s = hp_readD s
+hp_readInt s = hp_readIntS (hp_dropSp (hp_unparen s))
+
+// read accepts parentheses around a number (" ( 7 ) "), as Haskell 98.
+hp_unparen s = hp_unparen1 (hp_dropSp s)
+hp_unparen1 (Cons '(' cs) = hp_unparenEnd (hp_dropSp (h_reverse cs))
+hp_unparen1 cs = cs
+hp_unparenEnd (Cons ')' rs) = hp_unparen (h_reverse rs)
+hp_unparenEnd rs = Cons '(' (h_reverse rs)
 hp_readIntS (Cons '-' cs) = 0 - hp_readNat cs
 hp_readIntS cs = hp_readNat cs
 hp_readNat cs = hp_readDig cs 0 0
@@ -586,7 +637,7 @@ hp_dropSp Nil = Nil
 hp_dropSp (Cons c cs) = if (h_isSpace c) (hp_dropSp cs) (Cons c cs)
 
 // read op Double: [-]cijfers[.cijfers][e[-]cijfers].
-hp_readD s = hp_readDS (hp_dropSp s)
+hp_readD s = hp_readDS (hp_dropSp (hp_unparen s))
 hp_readDS (Cons '-' cs) = hp_negD (hp_readDPos cs)
 hp_readDS cs = hp_readDPos cs
 hp_readDPos cs = let (m, k, r1) = hp_rdDigs cs 0 0 in

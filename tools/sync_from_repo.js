@@ -204,6 +204,7 @@ const ENTRIES = [
   { src: "notebooks/task/itasks_multiuser.spp", dst: "notebooks/task/itasks_multiuser.spp" },
   { src: "notebooks/task/index.spp", dst: "notebooks/task/index.spp" },
   { src: "notebooks/haskell_lite.spp", dst: "notebooks/haskell_lite.spp" },
+  { src: "notebooks/haskell_course.spp", dst: "notebooks/haskell_course.spp" },
   { src: "notebooks/wasm_snelheid.spp", dst: "notebooks/wasm_snelheid.spp" },
   { src: "notebooks/wasm_simulatie.spp", dst: "notebooks/wasm_simulatie.spp" },
   { src: "notebooks/wasm_speed_en.spp", dst: "notebooks/wasm_speed_en.spp" },
