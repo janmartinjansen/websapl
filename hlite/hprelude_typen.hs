@@ -57,18 +57,24 @@ showParen :: Bool -> ShowS -> ShowS
 class Num a where
   (+), (-), (*) :: a -> a -> a
   negate, abs, signum :: a -> a
-  fromInteger :: Int -> a
+  fromInteger :: Integer -> a
+  x - y = x + negate y
+  negate x = fromInteger 0 - x
 
-class (Num a, Ord a) => Real a
+class (Num a, Ord a) => Real a where
+  toRational :: a -> Rational
 
 class (Real a, Enum a) => Integral a where
   quot, rem, div, mod :: a -> a -> a
   divMod, quotRem :: a -> a -> (a, a)
-  toInteger :: a -> Int
+  toInteger :: a -> Integer
 
 class Num a => Fractional a where
   (/) :: a -> a -> a
   recip :: a -> a
+  fromRational :: Rational -> a
+  recip x = 1 / x
+  x / y = x * recip y
 
 class Fractional a => Floating a where
   pi :: a
@@ -81,7 +87,7 @@ class (Real a, Fractional a) => RealFrac a where
   properFraction :: Integral b => a -> (b, a)
 
 -- RealFloat (Haskell 98, 30 November 2026): only Double (the JMVM's 32-bit
--- float); Integer is Int here.
+-- float).
 class (RealFrac a, Floating a) => RealFloat a where
   floatRadix, floatDigits :: a -> Int
   floatRange :: a -> (Int, Int)
@@ -94,6 +100,88 @@ class (RealFrac a, Floating a) => RealFloat a where
   atan2 :: a -> a -> a
 
 realToFrac :: (Real a, Fractional b) => a -> b
+
+-- fromIntegral and realToFrac between types other than Int, Integer and
+-- Double (typgebruik.spp chooses these; between those three the primitives).
+fromIntegralG :: (Integral a, Num b) => a -> b
+fromIntegralG x = fromInteger (toInteger x)
+
+realToFracG :: (Real a, Fractional b) => a -> b
+realToFracG x = fromRational (toRational x)
+
+-- Ratio and Rational (Haskell 98 section C, report ch. 12, 1 December 2026).
+-- A Ratio is always reduced, with a positive denominator. MkRatio is the
+-- constructor (the report's :%); hprelude.spp makes literals (hp_ratLit)
+-- and converts Double (hp_toRatD, hp_ratToD).
+data Ratio a = MkRatio a a
+type Rational = Ratio Integer
+
+infixl 7 %
+(%) :: Integral a => a -> a -> Ratio a
+x % y = reduce (x * signum y) (abs y)
+
+reduce :: Integral a => a -> a -> Ratio a
+reduce x y
+  | y == 0 = error "Ratio has zero denominator"
+  | otherwise = MkRatio (x `quot` d) (y `quot` d)
+  where d = gcd x y
+
+numerator, denominator :: Integral a => Ratio a -> a
+numerator (MkRatio x _) = x
+denominator (MkRatio _ y) = y
+
+instance Integral a => Eq (Ratio a) where
+  MkRatio x y == MkRatio x' y' = x == x' && y == y'
+
+instance Integral a => Ord (Ratio a) where
+  compare (MkRatio x y) (MkRatio x' y') = compare (x * y') (x' * y)
+
+instance Integral a => Num (Ratio a) where
+  MkRatio x y + MkRatio x' y' = reduce (x * y' + x' * y) (y * y')
+  MkRatio x y - MkRatio x' y' = reduce (x * y' - x' * y) (y * y')
+  MkRatio x y * MkRatio x' y' = reduce (x * x') (y * y')
+  negate (MkRatio x y) = MkRatio (negate x) y
+  abs (MkRatio x y) = MkRatio (abs x) y
+  signum (MkRatio x _) = MkRatio (signum x) 1
+  fromInteger x = MkRatio (fromInteger x) 1
+
+instance Integral a => Fractional (Ratio a) where
+  MkRatio x y / MkRatio x' y' = (x * y') % (y * x')
+  recip (MkRatio x y)
+    | x == 0 = error "Ratio has zero denominator"
+    | x < 0 = MkRatio (negate y) (negate x)
+    | otherwise = MkRatio y x
+  fromRational r = fromInteger (numerator r) % fromInteger (denominator r)
+
+instance Integral a => Real (Ratio a) where
+  toRational (MkRatio x y) = MkRatio (toInteger x) (toInteger y)
+
+instance Integral a => RealFrac (Ratio a) where
+  properFraction (MkRatio x y) = (fromIntegral q, MkRatio r y) where (q, r) = quotRem x y
+  truncate (MkRatio x y) = fromIntegral (x `quot` y)
+  floor (MkRatio x y) = fromIntegral (x `div` y)
+  ceiling (MkRatio x y) = fromIntegral (negate (negate x `div` y))
+  round r = let (n, f) = properFraction r
+                m = if f < 0 then n - 1 else n + 1
+            in case compare (abs f) (MkRatio 1 2) of
+                 LT -> n
+                 GT -> m
+                 EQ -> if even n then n else m
+
+instance Integral a => Enum (Ratio a) where
+  succ x = x + 1
+  pred x = x - 1
+  toEnum n = MkRatio (fromIntegral n) 1
+  fromEnum r = fromInteger (truncate r)
+  enumFrom x = x : enumFrom (x + 1)
+  enumFromThen x y = x : enumFromThen y (y + y - x)
+  enumFromTo x lim = takeWhile (<= lim + MkRatio 1 2) (enumFrom x)
+  enumFromThenTo x y lim
+    | y >= x = takeWhile (<= lim + (y - x) / 2) (enumFromThen x y)
+    | otherwise = takeWhile (>= lim + (y - x) / 2) (enumFromThen x y)
+
+instance (Show a, Integral a) => Show (Ratio a) where
+  showsPrec p (MkRatio x y) = showParen (p > 7) (showsPrec 8 x . showString " % " . showsPrec 8 y)
 
 -- Read (Haskell 98, 30 November 2026): readsPrec per type is chosen by
 -- typgebruik.spp: the readers below for built-in types, a generated hr_K for
@@ -323,6 +411,22 @@ either :: (a -> c) -> (b -> c) -> Either a b -> c
 (&&), (||) :: Bool -> Bool -> Bool
 (^) :: (Num a, Integral b) => a -> b -> a
 subtract :: Num a => a -> a -> a
+
+-- sum, product, (^) and subtract on a type with an own Num instance
+-- (typgebruik.spp chooses these; on Int, Integer and Double the primitives).
+sumNum, productNum :: Num a => [a] -> a
+sumNum xs = foldl (+) 0 xs
+productNum xs = foldl (*) 1 xs
+
+powNum :: (Num a, Integral b) => a -> b -> a
+powNum x n
+  | n < 0 = error "Negative exponent"
+  | n == 0 = 1
+  | even n = powNum (x * x) (n `div` 2)
+  | otherwise = x * powNum x (n - 1)
+
+subtractNum :: Num a => a -> a -> a
+subtractNum a b = b - a
 fromIntegral :: (Integral a, Num b) => a -> b
 even, odd :: Integral a => a -> Bool
 ord :: Char -> Int
@@ -1263,6 +1367,18 @@ readsIntR r = readsNat r ++ [(negate n, t) | (m, s) <- lex r, m == "-", (n, t) <
 
 readsNat :: ReadS Int
 readsNat r = [(foldl (\n c -> n * 10 + (fromEnum c - 48)) 0 str, s) | (str, s) <- lex r, not (null str), all isDigit str]
+
+readsInteger :: Int -> ReadS Integer
+readsInteger d r = readParen False readsIntegerR r
+
+readsIntegerR :: ReadS Integer
+readsIntegerR r = readsNatI r ++ [(negate n, t) | (m, s) <- lex r, m == "-", (n, t) <- readsNatI s]
+
+readsNatI :: ReadS Integer
+readsNatI r = [(integerLit str, s) | (str, s) <- lex r, not (null str), all isDigit str]
+
+-- The digits of a natural number as an Integer (hprelude.spp).
+integerLit :: String -> Integer
 
 readsDouble :: Int -> ReadS Double
 readsDouble d r = readParen False readsDblR r

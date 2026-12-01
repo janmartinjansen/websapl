@@ -311,10 +311,14 @@ hp_showsP d x r
   | typeId x == 3 = Cons '"' (hp_showStrB (hp_unpack x) (Cons '"' r))
   | otherwise = hp_showCon d x (constrName x) r
 
-hp_showInt d !n r = if (n < 0) (if (d > 6) (Cons '(' (Cons '-' (hp_digits (0 - n) (Cons ')' r)))) (Cons '-' (hp_digits (0 - n) r))) (hp_digits n r)
+// Negative: the digits of n itself (0 - n overflows for the smallest Int, and
+// n < 0 is False for it, see Integer below, so the sign is tested on n / 4).
+hp_showInt d !n r = if (n / 4 < 0 \/ n < 0) (if (d > 6) (Cons '(' (Cons '-' (hp_digitsN n (Cons ')' r)))) (Cons '-' (hp_digitsN n r))) (hp_digits n r)
+hp_digitsN !n r = if (n > (0 - 10)) (Cons (chr (48 - n)) r) (hp_digitsN (n / 10) (Cons (chr (48 - n % 10)) r))
 hp_digits !n r = if (n < 10) (Cons (chr (n + 48)) r) (hp_digits (n / 10) (Cons (chr (n % 10 + 48)) r))
 
 hp_showCon d x n r
+  | n == "HP_Big" = hp_showInteger d x r
   | n == "Nil" = Cons '[' (Cons ']' r)
   | n == "Cons" = if (typeId (getField x 0) == (0 - 1)) (Cons '"' (hp_showStrB x (Cons '"' r))) (Cons '[' (hp_showsP 0 (getField x 0) (hp_showRest (getField x 1) (Cons ']' r))))
   | n == "HUnit" = Cons '(' (Cons ')' r)
@@ -682,3 +686,208 @@ hp_dispReg =: newMArray 1 0
 hp_dispMark = "@@hsdisplay@@"
 
 h_nbDisplayMark d = let !a = writeMArray hp_dispReg 0 d in hp_unpack hp_dispMark
+
+// == Integer (Haskell 98 section C, 1 December 2026) ==============================
+// An Integer is an Int while it is at most 2^59 in size (a small one), else
+// HP_Big s m: the sign s (1 or -1) and the magnitude m as limbs (base 10000,
+// least significant first, see hp_bN above). The form is unique, so two small
+// ones compare with eqnum and a small one never equals an HP_Big. Why 2^59:
+// the VM's Int has 62 bits, and it compares by subtracting, so a comparison
+// whose difference passes 2^61 is wrong (minInt < 0 is False). The sum,
+// difference or product (both below 2^29.5) of two small ones stays below
+// 2^60, so the fast paths use the VM's operators and only check the range.
+
+::HT_Big = HP_Big !s m
+::HT_Ratio = H_MkRatio n d
+
+hp_isSm !x = eqnum (typeId x) 1
+
+hp_iLim =: 536870912 * 1073741824
+hp_limMag =: hp_bN hp_iLim
+hp_iLimN =: 0 - hp_iLim
+hp_inR !x = x <= hp_iLim /\ x >= hp_iLimN
+
+// The fast paths below test typeId and the range inline (a call each costs
+// more than the test).
+
+// An Int as an Integer (an Int can be up to 2^61; its sign is tested on x / 4,
+// see above).
+hp_iFromInt !x = if (x <= hp_iLim /\ x >= hp_iLimN) x (hp_iBigOf x)
+hp_iBigOf !x = (HP_Big (if (x / 4 < 0 \/ x < 0) (0 - 1) 1) (hp_iLimbs x))
+
+// The limbs of the magnitude of an Int (also of the smallest Int: the
+// remainders are taken on the negative number).
+hp_iLimbs !n = if (n / 4 < 0 \/ n < 0) (hp_negLimbs n) (hp_bN n)
+hp_negLimbs !n = if (eqnum n 0) Nil (Cons (0 - (n % 10000)) (hp_negLimbs (n / 10000)))
+
+hp_iSg !x = if (hp_isSm x) (if (x < 0) (0 - 1) 1) (hp_bigSg x)
+hp_bigSg (HP_Big s m) = s
+hp_iMg !x = if (hp_isSm x) (hp_iLimbs x) (hp_bigMg x)
+hp_bigMg (HP_Big s m) = m
+
+// Sign and magnitude to an Integer in the unique form.
+hp_iMk !s mag = hp_iMkN s (hp_bNorm mag)
+hp_iMkN !s m = if (hp_bCmp m hp_limMag <= 0) (hp_iSmall s m) (HP_Big s m)
+hp_iSmall !s m = let v = hp_limbsNeg (h_reverse m) 0 in if (s < 0) v (0 - v)
+hp_limbsNeg Nil !a = a
+hp_limbsNeg (Cons l ls) !a = hp_limbsNeg ls (a * 10000 - l)
+
+hp_half !a = a < 1073741824 /\ a > (0 - 1073741824)
+
+hp_iAdd !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (let !r = a + b in if (r <= hp_iLim /\ r >= hp_iLimN) r (hp_iBigOf r)) (hp_iAddB a b)
+hp_iAddB a b = hp_sAdd (hp_iSg a) (hp_iMg a) (hp_iSg b) (hp_iMg b)
+hp_sAdd !sa ma !sb mb = if (eqnum sa sb) (hp_iMk sa (hp_bAdd ma mb))
+  (if (hp_bCmp ma mb >= 0) (hp_iMk sa (hp_bSub ma mb)) (hp_iMk sb (hp_bSub mb ma)))
+
+hp_iSub !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (let !r = a - b in if (r <= hp_iLim /\ r >= hp_iLimN) r (hp_iBigOf r)) (hp_iAddB a (hp_iNeg b))
+
+hp_iNeg !a = if (hp_isSm a) (0 - a) (HP_Big (0 - hp_bigSg a) (hp_bigMg a))
+
+hp_iMul !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1 /\ a < 1073741824 /\ a > (0 - 1073741824) /\ b < 1073741824 /\ b > (0 - 1073741824))
+  (let !r = a * b in if (r <= hp_iLim /\ r >= hp_iLimN) r (hp_iBigOf r)) (hp_iMulB a b)
+hp_iMulB a b = hp_iMk (hp_iSg a * hp_iSg b) (hp_bMulL (hp_iMg a) (hp_iMg b))
+hp_bMulL Nil b = Nil
+hp_bMulL (Cons x xs) b = hp_bAdd (hp_bMulS b x) (Cons 0 (hp_bMulL xs b))
+
+hp_iAbs !a = if (hp_iLt a 0) (hp_iNeg a) a
+hp_iSignum !a = if (hp_isSm a) (h_signum a) (hp_bigSg a)
+
+// -1, 0, 1
+hp_iCmp !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (if (a < b) (0 - 1) (if (a > b) 1 0)) (hp_iCmpB a b)
+hp_iCmpB a b = let sa = hp_iSg a, sb = hp_iSg b in
+  if (sa < sb) (0 - 1) (if (sa > sb) 1 (sa * hp_bCmp (hp_iMg a) (hp_iMg b)))
+hp_iEq !a !b = if (eqnum (typeId a) 1) (if (eqnum (typeId b) 1) (eqnum a b) False) (if (eqnum (typeId b) 1) False (eqnum (hp_iCmpB a b) 0))
+hp_iNe a b = if (hp_iEq a b) False True
+hp_iLt !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (a < b) (hp_iCmpB a b < 0)
+hp_iLe !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (a <= b) (hp_iCmpB a b <= 0)
+hp_iGt !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (a > b) (hp_iCmpB a b > 0)
+hp_iGe !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1) (a >= b) (hp_iCmpB a b >= 0)
+
+// Division: the VM's operators when both are small and the divisor is not 0.
+hp_smDiv !a !b = eqnum (typeId a) 1 /\ eqnum (typeId b) 1 /\ h_not (eqnum b 0)
+hp_iQuot !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1 /\ h_not (eqnum b 0)) (a / b) (hp_fstQ (hp_iQRB a b))
+hp_iRem !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1 /\ h_not (eqnum b 0)) (a % b) (hp_sndQ (hp_iQRB a b))
+hp_iDiv a b = if (hp_smDiv a b) (h_div a b) (hp_fstQ (hp_iDMB a b))
+hp_iMod a b = if (hp_smDiv a b) (h_mod a b) (hp_sndQ (hp_iDMB a b))
+hp_iQuotRem a b = if (hp_smDiv a b) (a / b, a % b) (hp_iQRB a b)
+hp_iDivMod a b = if (hp_smDiv a b) (h_div a b, h_mod a b) (hp_iDMB a b)
+hp_fstQ (q, r) = q
+hp_sndQ (q, r) = r
+
+hp_iQRB !a !b = if (hp_iEq b 0) (error "divide by zero")
+  (let sa = hp_iSg a, sb = hp_iSg b in let (q, r) = hp_bQR (hp_iMg a) (hp_iMg b) in (hp_iMk (sa * sb) q, hp_iMk sa r))
+hp_iDMB a b = let (q, r) = hp_iQRB a b in
+  if (h_not (hp_iEq r 0) /\ h_not (eqnum (hp_iSg r) (hp_iSg b))) (hp_iSub q 1, hp_iAdd r b) (q, r)
+
+// Long division of magnitudes (b not zero): (quotient, remainder). Each limb
+// of the quotient by binary search over 0..9999.
+hp_bQR a b = hp_bQRL (h_reverse a) b Nil Nil
+hp_bQRL Nil b q r = (hp_bNorm q, r)
+hp_bQRL (Cons l ls) b q r = let r1 = hp_bNorm (Cons l r) in let !d = hp_bDigit b r1 0 9999 in
+  hp_bQRL ls b (Cons d q) (hp_bSub r1 (hp_bMulS b d))
+hp_bDigit b r !lo !hi = if (lo >= hi) lo
+  (let mid = (lo + hi + 1) / 2 in if (hp_bCmp (hp_bMulS b mid) r <= 0) (hp_bDigit b r mid hi) (hp_bDigit b r lo (mid - 1)))
+
+hp_iEven !x = if (hp_isSm x) (h_even x) (hp_limbEven (hp_bigMg x))
+hp_iOdd x = if (hp_iEven x) False True
+hp_limbEven (Cons l ls) = eqnum (l % 2) 0
+
+hp_iGcd a b = hp_iGcdA (hp_iAbs a) (hp_iAbs b)
+hp_iGcdA !a !b = if (hp_iEq b 0) a (hp_iGcdA b (hp_iRem a b))
+hp_iLcm !a !b = if (hp_iEq a 0 \/ hp_iEq b 0) 0 (hp_iAbs (hp_iMul (hp_iQuot a (hp_iGcd a b)) b))
+
+// a ^ n (n an Int or an Integer that is an Int), by squaring.
+hp_iPow a !n = if (hp_isSm n) (if (n < 0) (error "Negative exponent") (hp_iPowA a n 1)) (error "Prelude.^: exponent too large")
+hp_iPowA a !n acc = if (eqnum n 0) acc (if (eqnum n 1) (hp_iMul acc a)
+  (if (eqnum (n % 2) 0) (hp_iPowA (hp_iMul a a) (n / 2) acc) (hp_iPowA (hp_iMul a a) (n / 2) (hp_iMul acc a))))
+
+hp_iSum xs = hp_iSumA 0 xs
+hp_iSumA !a Nil = a
+hp_iSumA !a (Cons x xs) = hp_iSumA (hp_iAdd a x) xs
+hp_iProduct xs = hp_iProdA 1 xs
+hp_iProdA !a Nil = a
+hp_iProdA !a (Cons x xs) = hp_iProdA (hp_iMul a x) xs
+hp_iSubtract a b = hp_iSub b a
+
+// Conversions. Integer to Int wraps around, as in GHC.
+hp_iToInt !x = if (hp_isSm x) x (let v = hp_limbsWrap (h_reverse (hp_bigMg x)) 0 in if (hp_bigSg x < 0) (0 - v) v)
+hp_limbsWrap Nil !a = a
+hp_limbsWrap (Cons l ls) !a = hp_limbsWrap ls (a * 10000 + l)
+hp_iToD !x = if (hp_isSm x) (itof x) (let v = hp_limbsD (h_reverse (hp_bigMg x)) 0.0 in if (hp_bigSg x < 0) (0.0 - v) v)
+hp_limbsD Nil !a = a
+hp_limbsD (Cons l ls) !a = hp_limbsD ls (a * 10000.0 + itof l)
+
+// A Double to an Integer (truncate, floor, ceiling, round). A float of 10^18
+// or more is a whole number already: halve it (exact) until it fits.
+hp_dBig =: itof 1000000000 * itof 1000000000
+hp_dSmall !x = x < hp_dBig /\ x > (0.0 - hp_dBig)
+hp_dToI !x = if (hp_dSmall x) (hp_iFromInt (ftoi x)) (if (hp_isFin x) (hp_dToIH x 0) (error "Integer: infinity or NaN"))
+hp_dToIH !x !k = if (hp_dSmall x) (hp_iMul (hp_iFromInt (ftoi x)) (hp_iPow 2 k)) (hp_dToIH (x / 2.0) (k + 1))
+hp_truncI !x = if (hp_dSmall x) (hp_iFromInt (hp_truncD x)) (hp_dToI x)
+hp_floorI !x = if (hp_dSmall x) (hp_iFromInt (hp_floorD x)) (hp_dToI x)
+hp_ceilI !x = if (hp_dSmall x) (hp_iFromInt (hp_ceilD x)) (hp_dToI x)
+hp_properFractionI !x = let !n = hp_truncI x in (n, x - hp_iToD n)
+hp_roundI !x = if (hp_dSmall x) (hp_iFromInt (hp_roundD x)) (hp_dToI x)
+
+// Digits (a Haskell String) to an Integer: literals beyond 9 digits (the
+// .jvb format holds 32-bit numbers) and read.
+hp_iLit cs = hp_iDigs cs 0
+h_integerLit cs = hp_iDigs cs 0
+hp_iLitNeg cs = hp_iNeg (hp_iDigs cs 0)
+hp_iDigs Nil acc = acc
+hp_iDigs (Cons c cs) acc = hp_iDigs cs (hp_iAdd (hp_iMul acc 10) (ord c - 48))
+
+hp_readInteger s = hp_rdIS (hp_dropSp (hp_unparen s))
+hp_rdIS (Cons '-' cs) = hp_iNeg (hp_rdINat cs)
+hp_rdIS cs = hp_rdINat cs
+hp_rdINat cs = let (ds, rest) = h_span h_isDigit cs in
+  if (h_null ds \/ h_not (h_null (hp_dropSp rest))) (error "Prelude.read: no parse") (hp_iDigs ds 0)
+
+hp_showInteger d !x r = if (hp_isSm x) (hp_showInt d x r) (hp_showBig d (hp_bigSg x) (hp_bigMg x) r)
+hp_showBig d !s m r = if (s < 0) (if (d > 6) (Cons '(' (Cons '-' (hp_bDigits m (Cons ')' r)))) (Cons '-' (hp_bDigits m r))) (hp_bDigits m r)
+hp_bDigits m r = hp_bDigR (h_reverse m) r
+hp_bDigR (Cons l ls) r = hp_digits l (hp_bDig4s ls r)
+hp_bDig4s Nil r = r
+hp_bDig4s (Cons l ls) r = hp_pad4 l (hp_bDig4s ls r)
+hp_pad4 !l r = Cons (hp_dig (l / 1000)) (Cons (hp_dig ((l / 100) % 10)) (Cons (hp_dig ((l / 10) % 10)) (Cons (hp_dig (l % 10)) r)))
+
+// Enum
+hp_iSucc x = hp_iAdd x 1
+hp_iPred x = hp_iSub x 1
+hp_iEnumFrom !a = Cons a (hp_iEnumFrom (hp_iAdd a 1))
+hp_iEnumFromTo !a !b = if (hp_iGt a b) Nil (Cons a (hp_iEnumFromTo (hp_iAdd a 1) b))
+hp_iEnumFromThen !a !b = hp_iEFT a (hp_iSub b a)
+hp_iEFT !a d = Cons a (hp_iEFT (hp_iAdd a d) d)
+hp_iEnumFromThenTo !a !b !c = let d = hp_iSub b a in if (hp_iGe d 0) (hp_iUp a d c) (hp_iDown a d c)
+hp_iUp !a d c = if (hp_iGt a c) Nil (Cons a (hp_iUp (hp_iAdd a d) d c))
+hp_iDown !a d c = if (hp_iLt a c) Nil (Cons a (hp_iDown (hp_iAdd a d) d c))
+
+// == Rational (Haskell 98 section C, 1 December 2026) ==============================
+// Ratio is Haskell in hprelude_typen.hs; here only literals and Double.
+
+// A literal ds × 10^e (the digits as a Haskell String) as a reduced Rational.
+hp_ratLit ds !e = let n = hp_iDigs ds 0 in
+  if (e >= 0) (H_MkRatio (hp_iMul n (hp_iPow 10 e)) 1) (hp_ratRed n (hp_iPow 10 (0 - e)))
+hp_ratRed n d = let g = hp_iGcd n d in H_MkRatio (hp_iQuot n g) (hp_iQuot d g)
+
+hp_toRatInt !n = H_MkRatio (hp_iFromInt n) 1
+hp_toRatInteger n = H_MkRatio n 1
+
+// A Double exactly: double it until it is whole (a float has 24 bits).
+hp_toRatD !x = if (hp_isFin x) (hp_toRatDK x 0) (error "toRational: infinity or NaN")
+hp_toRatDK !x !k = if (eqnum (x - itof (ftoi x)) 0.0 \/ h_not (hp_dSmall x)) (hp_ratRed (hp_dToI x) (hp_iPow 2 k)) (hp_toRatDK (x * 2.0) (k + 1))
+
+// n / d as a float, rounded once: q = n * 2^s / d with 31 or 32 bits (exact
+// as an Int), then itof q (the one rounding) times 2^-s (exact).
+hp_ratToD r = case r (H_MkRatio n d -> hp_ratToDND n d)
+hp_ratToDND n d = if (hp_iEq n 0) 0.0 (if (hp_iLt n 0) (0.0 - hp_ratToDP (hp_iNeg n) d) (hp_ratToDP n d))
+hp_ratToDP a b = let !s = 31 - (hp_iBits a - hp_iBits b) in
+  let q = if (s >= 0) (hp_iQuot (hp_iMul a (hp_iPow 2 s)) b) (hp_iQuot a (hp_iMul b (hp_iPow 2 (0 - s)))) in
+  hp_scale2 (itof (hp_iToInt q)) (0 - s)
+hp_scale2 !x !k = if (k > 0) (hp_scale2 (x * 2.0) (k - 1)) (if (k < 0) (hp_scale2 (x * 0.5) (k + 1)) x)
+hp_iBits !x = if (hp_iLt x 65536) (hp_smallBits x 0) (16 + hp_iBits (hp_iQuot x 65536))
+hp_smallBits !x !k = if (eqnum x 0) k (hp_smallBits (x / 2) (k + 1))
+
+// A Double literal with more than 18 digits or a large exponent (naarspp.spp).
+hp_litD ds !e = hp_ratToD (hp_ratLit ds e)
+

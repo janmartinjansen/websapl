@@ -192,7 +192,7 @@ bash micro_haskell/hlite/hlite.sh --spp Program.hs   # only the Sapl+ translatio
       </div>
       <ul>
         <li><strong>Everything is written in Sapl+</strong>, the higher-level dialect of Sapl, and compiled to JMVM bytecode itself. In WebSapl the whole front-end runs inside the browser's WebAssembly JMVM.</li>
-        <li><strong>Hindley–Milner type inference with type classes</strong>, following the Haskell 2010 report: let-polymorphism, the monomorphism restriction, defaulting (<code>Num</code> → <code>Int</code>, fractional classes → <code>Double</code>), superclasses, and higher kinds (<code>Functor f</code>, <code>Monad m</code>).</li>
+        <li><strong>Hindley–Milner type inference with type classes</strong>, following the Haskell 2010 report: let-polymorphism, the monomorphism restriction, defaulting (<code>Num</code> → <code>Integer</code>, fractional classes → <code>Double</code>), superclasses, and higher kinds (<code>Functor f</code>, <code>Monad m</code>).</li>
         <li><strong>No dictionaries at run time.</strong> Overloaded functions are specialised per type for the whole program: <code>==</code> on an <code>Int</code> becomes a machine comparison, <code>show</code> on a <code>Maybe [Int]</code> a generated function for exactly that type. This is where the speed comes from.</li>
         <li><strong>Lazy evaluation</strong>, as in Haskell: infinite lists, <code>where</code>, sharing.</li>
         <li>Translating and compiling a small program takes about 0.15 s natively; in the browser a notebook run is typically 0.3–1.5 s.</li>
@@ -396,7 +396,7 @@ form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]  -- i
       <div class="prose"><h2>Differences from GHC</h2></div>
       <dl class="diff">
         <dt>Numbers</dt>
-        <dd><code>Int</code> is 62 bits (the JMVM's tagged integers), so overflow differs from GHC's 64 bits. <code>Double</code> is the JMVM's 32-bit float — as precise as Haskell's <code>Float</code> — and <code>show</code> prints it the way GHC prints a <code>Float</code>. There is no arbitrary-precision <code>Integer</code>.</dd>
+        <dd><code>Int</code> is 62 bits (the JMVM's tagged integers), so overflow differs from GHC's 64 bits. <code>Double</code> is the JMVM's 32-bit float — as precise as Haskell's <code>Float</code> — and <code>show</code> prints it the way GHC prints a <code>Float</code>. <code>Integer</code> has arbitrary precision and numbers without a signature default to it, as in Haskell 98 (<code>product [1..25]</code> is exact); that is slower than <code>Int</code>, so give hot code an <code>Int</code> signature. <code>Rational</code> (<code>%</code>, <code>numerator</code>, <code>denominator</code>) and your own <code>Num</code> instances work too.</dd>
         <dt>Foldable and Traversable</dt>
         <dd>They are not classes: <code>sum</code>, <code>length</code>, <code>mapM</code>, <code>traverse</code>, … work on lists. Use <code>M.elems m</code> for a map.</dd>
         <dt>Fixity declarations</dt>

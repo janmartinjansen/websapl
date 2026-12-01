@@ -71,7 +71,7 @@ Haskell ─▶ lexer ─▶ layout ─▶ parser ─▶ fixity ─▶ desugar �
   WebSapl the whole front-end runs inside the browser's WebAssembly JMVM.
 - **Hindley–Milner type inference with type classes**, following the Haskell
   2010 report: let-polymorphism, the monomorphism restriction, defaulting
-  (`Num` → `Int`, fractional classes → `Double`), superclasses, and higher
+  (`Num` → `Integer`, fractional classes → `Double`), superclasses, and higher
   kinds (`Functor f`, `Monad m`).
 - **No dictionaries at run time.** Overloaded functions are specialised per
   type for the whole program: `==` on an `Int` becomes a machine comparison,
@@ -333,7 +333,13 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
 - **Numbers.** `Int` is 62 bits (the JMVM's tagged integers), so overflow
   differs from GHC's 64 bits. `Double` is the JMVM's 32-bit float — as
   precise as Haskell's `Float`; `show` prints it like GHC prints a `Float`.
-  There is no arbitrary-precision `Integer`.
+  `Integer` has arbitrary precision (since 1 December 2026), and numbers
+  without a signature default to it, as in Haskell 98: `product [1..25]` is
+  exact. That is slower than `Int` (a recursive `fib` without a signature
+  runs about 3× slower), so give hot code an `Int` signature.
+  `Rational` (`Data.Ratio`: `%`, `numerator`, `denominator`), your own
+  `Num` and `Fractional` instances, `toRational`/`fromRational` and
+  `realToFrac` work too.
 - **Foldable and Traversable** are not classes: `sum`, `length`, `mapM`,
   `traverse`, ... work on lists. Use `M.elems m` for a map.
 - **Fixity declarations** (`infixl 6 <+>`, also for a backquoted function
