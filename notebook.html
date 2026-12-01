@@ -120,6 +120,8 @@
     .nb-form .bad { border-color: var(--err) !important; }
     .nb-form .ro { color: var(--muted); font-family: var(--font-mono); }
     .out canvas { width: min(100%, 380px); aspect-ratio: 1; display: block; border-radius: 8px; border: 1px solid var(--border); }
+    .hs-input { display: flex; gap: 6px; margin-top: 4px; }
+    .hs-input input { flex: 1; max-width: 420px; font-family: var(--font-mono); font-size: 13px; padding: 3px 6px; }
     .nb-interactive { display: inline-block; max-width: 100%; cursor: pointer; border-radius: 8px; outline: none; }
     .nb-interactive:focus-visible, .nb-interactive:focus { box-shadow: 0 0 0 2px var(--accent, #4a7dff); }
     .nb-interactive-foot { font-size: 11px; color: var(--text-2); font-family: var(--font-mono); margin-top: 2px; min-height: 1em; }
@@ -200,6 +202,7 @@
         <option value="notebooks/wasm_auto_animatie.spp">WebAssembly: auto-animatie (JMVM → Wasm)</option>
         <option value="notebooks/haskell_lite.spp">Haskell lite</option>
         <option value="notebooks/haskell_course.spp">Haskell lite: a small course (English)</option>
+        <option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells (English)</option>
         <optgroup label="TOP: tasks (English)">
           <option value="notebooks/task/index.spp">Overview of the TOP demos</option>
           <option value="notebooks/task/itasks_basics.spp">iTasks examples: one user</option>
@@ -324,6 +327,7 @@
         '<option value="notebooks/wasm_auto_animation_en.spp">WebAssembly: Auto-Switch Animation (JMVM \u2192 Wasm)</option>',
         '<optgroup label="Haskell">',
         '<option value="notebooks/haskell_course.spp">Haskell lite: a small course</option>',
+        '<option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells</option>',
         '</optgroup>',
         '<optgroup label="TOP: tasks">',
         '<option value="notebooks/task/index.spp">Overview of the TOP demos</option>',
@@ -717,6 +721,9 @@
       lastRestored = p.restored.length;
       for (const e of p.valueErrors) console.info(`waarde ${e.name}: ${e.error}`);
       for (const i of defT) if (cells[i]) cells[i].output = { def: true, warnings: p.typeWarnings[i] || [], defs: p.defs[i] || (p.defsSame.includes(i) && cells[i].output && cells[i].output.defs) || [] };
+      // A Haskell definition cell: the Haskell types from hs2spp (not the
+      // session's Sapl names and types).
+      if (hsTr) for (const [i, h] of Object.entries(hsTr.cells)) if (h.kind === "def" && cells[+i] && cells[+i].kind === "hs" && !(hsTr.errors && hsTr.errors[i])) cells[+i].output = { def: true, defs: h.types || [] };
       for (const i of typeT) if (cells[i]) cells[i].output = { types: p.types[i] || [] };
       // Alle definitiecellen gaan mee: een fout ook tonen bij een cel die
       // niet gekozen was (bv. die afhangt van de gewijzigde cel).
@@ -738,7 +745,9 @@
         if (j === trapAt) cells[e.cell].output = { error: "De engine stopte in deze cel (bv. 1 / 0 in de browser). De volgende run bouwt het notebook opnieuw op." };
         else if (trapAt >= 0 && j > trapAt) cells[e.cell].output = { notRun: true, afterStop: true };
         else if (!res) cells[e.cell].output = { notRun: true };
-        else if (e.hs) cells[e.cell].output = Object.assign(NB.hsCellOutput(res.blocks, e.hs), res.error ? { error: res.error } : {});
+        // An interactive Haskell cell (hnb_display.spp) is a Sapl interactive cell.
+        else if (e.hs && NB.hsSplitEof(res.error)) cells[e.cell].output = NB.hsSplitEof(res.error);
+        else if (e.hs && !(res.blocks && res.blocks[0] && res.blocks[0].kind === "interactive")) cells[e.cell].output = Object.assign(NB.hsCellOutput(res.blocks, e.hs), res.error ? { error: res.error } : {});
         else if (res.error) cells[e.cell].output = { error: res.error };
         else cells[e.cell].output = { blocks: res.blocks };
       });
@@ -1034,7 +1043,13 @@
         // Een Display-waarde (Haskell lite): tabel, Markdown, plaatje.
         if (o.hsBlocks) renderBlocks(out, c, o.hsBlocks);
         else if (o.hs) pre("print", o.hs);
+        // At the end of its input (getLine, getChar): an input box. A line
+        // typed there is added to the cell's input and the cell runs again
+        // from the start (1 December 2026); the lines stay until the cell
+        // changes.
+        if (NB.hsNeedsInput(o)) return renderHsInput(out, c);
         if (o.error) pre("err", o.error);
+        if (NB.hsTyped(c).length) renderHsInput(out, c, true);
         return;
       }
       if (o.lc) {
@@ -1056,13 +1071,40 @@
         // uitvoeren), maar het resultaat kan onzin zijn.
         for (const w of o.warnings || []) pre("warn", "typefout: " + w);
         // Beslissing 4 van het CAF-plan: `=:` niet automatisch, wel een hint.
-        const hint = NB.cafHintNames(c.source);
+        const hint = c.kind === "hs" ? [] : NB.cafHintNames(c.source);
         if (hint.length) pre("note", `tip: ${hint.join(", ")} wordt bij elk gebruik opnieuw uitgerekend; met "=:" (bv. ${hint[0]} =: …) één keer, en gedeeld`);
         return;
       }
       if (o.error) return pre("err", o.error);
       if (o.notRun) return pre("note", o.afterStop ? "niet uitgevoerd: een eerdere cel stopte" : "niet uitgevoerd");
       renderBlocks(out, c, o.blocks || []);
+    }
+
+    function renderHsInput(out, c, done) {
+      const row = document.createElement("div");
+      row.className = "hs-input";
+      if (!done) {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.placeholder = IS_EN ? "input, then Enter" : "invoer, dan Enter";
+        inp.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          c.typed = NB.hsTyped(c).concat([inp.value]);
+          c.typedFor = c.source;
+          runCell(cells.indexOf(c));
+        });
+        row.appendChild(inp);
+        setTimeout(() => { if (document.activeElement === document.body || !document.activeElement) inp.focus({ preventScroll: true }); }, 0);
+      }
+      if (NB.hsTyped(c).length) {
+        const again = document.createElement("button");
+        again.textContent = IS_EN ? "↺ start again" : "↺ opnieuw beginnen";
+        again.title = IS_EN ? "Forget the lines typed here and run the cell again" : "De hier getypte regels vergeten en de cel opnieuw uitvoeren";
+        again.addEventListener("click", () => { c.typed = []; runCell(cells.indexOf(c)); });
+        row.appendChild(again);
+      }
+      out.appendChild(row);
     }
 
     function renderBlocks(out, c, blocks) {

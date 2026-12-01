@@ -1,0 +1,66 @@
+// micro_haskell/hlite/hnb_display.spp -- interactive Haskell cells in the
+// notebook (1 December 2026). Not a module: hs2spp appends this text to the
+// generated block (@@hsgen) when the program uses `interactive` or
+// `animated`. It runs in the :nb session, which imports the Prelude
+// (`import "micro_haskell/hlite/hprelude.spp" as HP (..)`) and, for every
+// cell, D (lib/display.spp) and G (grafisch/graphics.cfp).
+//
+// An expression cell is then `hnb_cellOut (show e)`. show of an interactive
+// display (hprelude.spp, h_nbDisplayMark) kept it in hp_dispReg and gave a
+// marker; the cell value is then a Sapl D.DInteractive, which the session
+// runs like a Sapl interactive cell (lib/notebook_glue.cfp). Its update gets
+// the Sapl Event as a Haskell Event, and its view gives the Haskell Display as
+// a Sapl Display.
+
+hnb_cellOut s = hnb_out (hp_pack s)
+
+hnb_out p = if (strEqual p hp_dispMark) (hnb_inter (readMArray hp_dispReg 0)) p
+
+hnb_inter d = case d (H_DInteractive ms h -> hnb_interH ms h) (_ -> D.DText "not an interactive display")
+
+hnb_interH ms h = case h (HP_Inter m u v -> D.DInteractive ms m (hnb_update u) (hnb_view v)) (_ -> D.DText "not an interactive display")
+
+hnb_update u ev m = u (hnb_event ev) m
+
+hnb_view v m = hnb_toD (v m)
+
+hnb_event ev =
+  case ev
+    (D.Click x y -> H_Click x y)
+    (D.Key k -> H_Key (hp_unpack k))
+    (D.Tick ms -> H_Tick ms)
+    (D.Input f s -> H_Input (hp_unpack f) (hp_unpack s))
+    (_ -> H_Key Nil)
+
+hnb_toD d =
+  case d
+    (H_DText s -> D.DText (hp_pack s))
+    (H_DMarkdown s -> D.DMarkdown (hp_pack s))
+    (H_DTable hs rows -> D.DTable (hnb_packs hs) (hnb_rows rows))
+    (H_DGraphics gs -> D.DGraphics (hnb_shapes gs))
+    (H_DColumn ds -> D.DColumn (hnb_toDs ds))
+    (H_DSlider lo hi v -> D.DSlider lo hi v)
+    (H_DChoice os v -> D.DChoice (hnb_packs os) (hp_pack v))
+    (H_DForm rows -> D.DFields "Form" (hnb_rows rows))
+    (H_DInteractive ms h -> D.DText "an interactive display inside a view is not shown")
+
+hnb_toDs ds = case ds (Nil -> Nil) (Cons d rest -> Cons (hnb_toD d) (hnb_toDs rest))
+
+hnb_packs ss = case ss (Nil -> Nil) (Cons s rest -> Cons (hp_pack s) (hnb_packs rest))
+
+hnb_rows rs = case rs (Nil -> Nil) (Cons r rest -> Cons (hnb_packs r) (hnb_rows rest))
+
+hnb_shapes gs = case gs (Nil -> Nil) (Cons g rest -> Cons (hnb_shape g) (hnb_shapes rest))
+
+hnb_shape g =
+  case g
+    (H_GText c p s -> G.GraphText c (hnb_pt p) (hp_pack s))
+    (H_GPolyLine c ps -> G.GraphPolyLine c (hnb_pts ps))
+    (H_GPolygon c ps -> G.GraphPolygon c (hnb_pts ps))
+    (H_GRect c p q -> G.GraphRectangle c (hnb_pt p) (hnb_pt q))
+    (H_GEllipse c p q -> G.GraphEllipse c (hnb_pt p) (hnb_pt q))
+    (H_GDisc c p q -> G.GraphDisc c (hnb_pt p) (hnb_pt q))
+
+hnb_pts ps = case ps (Nil -> Nil) (Cons p rest -> Cons (hnb_pt p) (hnb_pts rest))
+
+hnb_pt (x, y) = G.Pt x y

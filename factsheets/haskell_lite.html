@@ -132,6 +132,7 @@ html { scroll-behavior: smooth; }
       <li><a href="#language">The language</a></li>
       <li><a href="#libraries">Libraries</a></li>
       <li><a href="#display">Tables and pictures</a></li>
+      <li><a href="#interactive">Interactive cells and input</a></li>
       <li><a href="#speed">Speed</a></li>
       <li><a href="#testing">How it is tested</a></li>
       <li><a href="#ghc">Differences from GHC</a></li>
@@ -340,6 +341,25 @@ column [markdown "# Result", text "plain text"]</code></pre>
       </ul>
     </section>
 
+    <section id="interactive">
+      <div class="prose">
+        <h2>Interactive cells, forms and input in the notebook</h2>
+        <p>A Haskell cell can be interactive, as in Elm (the notebook <em>Haskell lite: interactive cells</em>). <code>update</code> gets an <code>Event</code> and the model and gives the next model; the cell shows <code>view model</code>. The model stays in the session: running the cell again starts at the first model.</p>
+      </div>
+      <div class="block">
+<pre><code class="language-haskell">data Event = Click Double Double | Key String | Tick Int | Input String String
+
+interactive (Sieve 1 []) sieveStep sieveView        -- update :: Event -&gt; m -&gt; m, view :: m -&gt; Display
+animated 40 (Ball 0 0 0.03 0.02) ballStep ballView  -- also a Tick every 40 ms
+form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]  -- in a view: Input "size" "4", ...</code></pre>
+      </div>
+      <ul class="prose">
+        <li>A click in the output (x and y from −1 to 1), a key (click in the output first), a <code>Tick</code>, or a change in the view's form is an event.</li>
+        <li>In a view: <code>form</code> with named fields (<code>IntField</code>, <code>DoubleField</code>, <code>BoolField</code>, <code>TextField</code>, <code>ChoiceField</code>), <code>slider low high n</code> and <code>choice options s</code> (these two give <code>Input "" value</code>).</li>
+        <li><strong>Input:</strong> <code>getLine</code>, <code>getChar</code>, <code>getContents</code>, <code>interact</code>, <code>readLn</code> read from a cell of kind <em>invoer</em> (stdin) above the cell. An IO cell that runs out of input shows an input box: a typed line is added to its input and the cell runs again from the start, with the typed lines echoed, like a session at a terminal.</li>
+      </ul>
+    </section>
+
     <section id="speed">
       <div class="prose">
         <h2>Speed</h2>
@@ -380,19 +400,19 @@ column [markdown "# Result", text "plain text"]</code></pre>
         <dt>Foldable and Traversable</dt>
         <dd>They are not classes: <code>sum</code>, <code>length</code>, <code>mapM</code>, <code>traverse</code>, … work on lists. Use <code>M.elems m</code> for a map.</dd>
         <dt>Fixity declarations</dt>
-        <dd><code>infixl 6 &lt;+&gt;</code> is not supported; your own operators are <code>infixl 9</code>. The standard operators have their usual fixities.</dd>
+        <dd>Supported since 30 November 2026, at the top level and locally. Constructors written as operators (<code>data E = Int :+: Int</code>) work too.</dd>
         <dt>Show</dt>
-        <dd>Your own <code>Show</code> instance is used as is, without <code>showsPrec</code>, so inside a constructor it gets no parentheses (<code>Just Point 1 2</code> instead of <code>Just (Point 1 2)</code>). Derived instances, maps and sets do get them.</dd>
+        <dd>An own instance may define <code>show</code> or <code>showsPrec</code> (with <code>shows</code>, <code>showString</code>, <code>showParen</code>); only with <code>showsPrec</code> does it get parentheses inside a constructor, as in GHC.</dd>
         <dt>Records</dt>
         <dd>No <code>{..}</code> (RecordWildCards) and no field puns.</dd>
-        <dt>read</dt>
-        <dd>Only for <code>Int</code> and <code>Double</code>.</dd>
+        <dt>Read</dt>
+        <dd><code>read</code>, <code>reads</code>, <code>readsPrec</code>, <code>lex</code>, <code>readParen</code> and <code>deriving Read</code>, also for records and constructors written as operators.</dd>
         <dt>Classes</dt>
         <dd>Single-parameter classes only. There is no kind inference: an instance like <code>instance Functor Int</code> is rejected with a clear message. A failing pattern in a <code>do</code> of your own monad without <code>MonadFail</code> is a run-time error.</dd>
         <dt>Modules</dt>
         <dd>One module per program (in the notebook: all Haskell cells together). Imports of the standard modules are accepted; your own modules cannot be imported yet.</dd>
         <dt>Notebook</dt>
-        <dd>Haskell cells and Sapl cells do not share definitions yet, and all Haskell cells are run again when one changes. Forms and interactive cells are only for Sapl cells.</dd>
+        <dd>Haskell cells run in the notebook's incremental session: a changed cell is translated again with the whole program, but only what changed is compiled and run again. A form shows named fields, not a record of your own type as <code>D.form</code> does in a Sapl cell.</dd>
       </dl>
     </section>
   </main>

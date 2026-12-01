@@ -19,7 +19,7 @@ import "grafisch/graphics.cfp" as G
 
 ::Display = DText !s | DTable !headers !rows | DMarkdown !s | DGraphics !gs | DForm !v | DSlider !lo !hi !v | DChoice !opts !v | DRecords !xs
            | DInteractive !ms model update view | DColumn !ds | DConnected !url model update view
-           | DUi !json
+           | DUi !json | DFields !con !rows
 
 // Een gebeurtenis voor een interactieve cel (zie hieronder): een klik in het
 // plaatje (x en y van -1.0 tot 1.0, zoals de Graphics-waarden), een toets
@@ -95,6 +95,13 @@ form v = DForm v
 slider lo hi v = DSlider lo hi v
 
 choice opts v = DChoice opts v
+
+// A form from named fields, without a record type (for Haskell cells,
+// micro_haskell/hlite/hnb_display.spp): rows [name, kind, value, options]
+// with kind int, float, str, bool or con (options: the choices, separated by
+// spaces). Only in the view of an interactive cell: a change becomes
+// `Input name value`.
+fields con rows = DFields con rows
 
 // == Interactieve cellen (fase E van docs/2026-10-15_notebook_integraal_plan.md)
 //

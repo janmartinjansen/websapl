@@ -245,6 +245,36 @@ column [markdown "# Result", text "plain text"]
   `black`, `red`, `blue`, `green`, `yellow`, ... Coordinates run from -1 to
   1, with (0, 0) in the middle.
 
+## Interactive cells, forms and input in the notebook
+
+Since 1 December 2026 a Haskell cell can be interactive, as in Elm (the
+notebook *Haskell lite: interactive cells*,
+`notebooks/haskell_interactive.spp`):
+
+```haskell
+data Event = Click Double Double | Key String | Tick Int | Input String String
+
+interactive (Sieve 1 []) sieveStep sieveView      -- update :: Event -> m -> m, view :: m -> Display
+animated 40 (Ball 0 0 0.03 0.02) ballStep ballView  -- also a Tick every 40 ms
+```
+
+- A click in the output (x and y from -1 to 1), a key (click in the output
+  first), a `Tick`, or a change in the view's form is an `Event`; `update`
+  gives the next model and the cell shows `view model`. The model stays in
+  the session: running the cell again starts at the first model.
+- In the view: `form [("size", IntField 3), ("colour", ChoiceField ["red",
+  "blue"] "red"), ("dots", BoolField False)]` (also `DoubleField`,
+  `TextField`) gives `Input "size" "4"` and so on; `slider low high n` and
+  `choice options s` give `Input "" value`. Outside an interactive cell
+  they show as text.
+
+**Input box.** An IO cell that stops because `getLine`, `getChar` or
+`readLn` finds no more input shows an input box under its output. A line
+typed there is added to the cell's input (after the stdin cell above it, if
+any), and the cell runs again from the start; the typed lines are echoed in
+the output, so it reads like a session at a terminal. The lines stay until
+the cell changes, or until **↺ start again**.
+
 ## Speed
 
 Running time of the twelve core benchmarks of the repository, written as
@@ -327,8 +357,8 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   JMVM integer.
 - **Records**: no `{..}` (RecordWildCards) and no field puns.
 - **Read** (since 1 December 2026): `read`, `reads`, `readsPrec`, `lex`,
-  `readParen`, `deriving Read`; not yet for records and operator
-  constructors (they read in prefix form).
+  `readParen`, `deriving Read`, also for records (`P {x = 1, y = 2}`) and
+  constructors written as operators (`a :+: b`, with their fixity).
 - **Classes**: single-parameter classes only; no kind inference (an
   instance like `instance Functor Int` is rejected with a clear message);
   a failing pattern in a `do` of your own monad without `MonadFail` is a
@@ -339,4 +369,6 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
 - **Notebook** (WebSapl, since 30 November 2026): Haskell cells run in the
   notebook's incremental session with the Sapl cells; a changed cell is
   translated again with the whole program, but only what changed is
-  compiled again. Forms and interactive cells are only for Sapl cells.
+  compiled again. Interactive cells and forms work since 1 December 2026
+  (see above), but a form shows named fields, not a record of your own
+  type as `D.form` does in a Sapl cell.

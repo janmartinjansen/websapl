@@ -586,10 +586,35 @@
     return "";
   }
 
-  function hsWithInput(text, input) {
-    const lit = '"' + input.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "") + '"';
-    return text.replace(/^hp_runMain \(/, `hp_runWithInput ${lit} (`);
+  function hsWithInput(text, input, typed) {
+    const lit = (t) => '"' + t.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "") + '"';
+    // Lines typed in the cell's input box (1 December 2026): after the
+    // stdin cell, echoed in the output from there (a position in bytes, as
+    // Sapl counts).
+    if (typed && typed.length) {
+      const extra = typed.map((l) => l + "\n").join("");
+      return text.replace(/^hp_runMain \(/, `hp_runTyped ${lit(input + extra)} ${new TextEncoder().encode(input).length} (`);
+    }
+    return text.replace(/^hp_runMain \(/, `hp_runWithInput ${lit(input)} (`);
   }
+
+  /** The lines typed in an IO cell's input box, while its source is unchanged. */
+  function hsTyped(c) { return c && c.typed && c.typedFor === c.source ? c.typed : []; }
+
+  /**
+   * A Haskell cell that stopped at the end of its input: the session puts
+   * its output and the message together (parseOutput makes it the error);
+   * split them, so the output shows above the input box. Otherwise null.
+   */
+  function hsSplitEof(error) {
+    const m = (error || "").match(/^([\s\S]*?)(Prelude\.get(?:Line|Char): end of file)\s*$/);
+    if (!m) return null;
+    const out = hsCellOutput([{ kind: "print", content: m[1].replace(/\s+$/, "") }], "io");
+    return Object.assign(out, { error: m[2] });
+  }
+
+  /** An IO cell that stopped because getLine/getChar found no more input. */
+  function hsNeedsInput(o) { return !!(o && o.error && /(getLine|getChar): end of file/.test(o.error)); }
 
   /** The cell mode output of hs2spp: { cells: { index: {kind, text} }, gen }. */
   function parseHsCells(text) {
@@ -601,7 +626,11 @@
       if (line === "@@hsgen") { cur = null; continue; }
       (cur ? cur.lines : gen).push(line);
     }
-    for (const k of Object.keys(cells)) cells[k] = { kind: cells[k].kind, text: cells[k].lines.join("\n").trim() };
+    // `// @@hstype name :: type` (a definition cell): the definitions panel
+    for (const k of Object.keys(cells)) {
+      const types = cells[k].lines.map((l) => l.match(/^\/\/ @@hstype (\S+) :: (.*)$/)).filter(Boolean).map((m) => ({ name: m[1], type: m[2] }));
+      cells[k] = { kind: cells[k].kind, text: cells[k].lines.join("\n").trim(), types };
+    }
     return { cells, gen: gen.join("\n").trim() };
   }
 
@@ -727,7 +756,7 @@
         const h = hsTr.cells[i];
         if (h.kind === "def") { if (h.text) out.push(`@@def ${i}`, h.text); }
         else if (only && !only.has(i)) return;
-        else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.kind === "io" ? hsWithInput(h.text, hsStdinFor(cells, i)) : h.text); }
+        else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.kind === "io" ? hsWithInput(h.text, hsStdinFor(cells, i), hsTyped(c)) : h.text); }
         return;
       }
       // Een type-cel: elke regel een expressie, getypeerd tegen de sessie.
@@ -1036,7 +1065,7 @@
     parseNotebook, serializeNotebook, cellSummary, classifyCell, parseOutput, definedNames, cafHintNames,
     referencedNames, providedNames, dependents, lcInput, parseLcOutput,
     hsCellKind, hsProgram, parseHsOutput, hsBlocks, hsCompileError,
-    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, hsStdinFor, hsWithInput, HS_PRELUDE_CELL, HS_GEN_CELL,
+    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, hsStdinFor, hsWithInput, hsTyped, hsNeedsInput, hsSplitEof, HS_PRELUDE_CELL, HS_GEN_CELL,
     parseForm, formBinding, findDefinition, saplLiteral, splitArgs, rewriteDefinition,
     parseInteractive, eventLine, switchLiteral, definitionArgs, canSwitch,
   };

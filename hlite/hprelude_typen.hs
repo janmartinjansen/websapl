@@ -574,6 +574,48 @@ fromJust (Just x) = x
 -- vormen alleen via functies (disc, rect, ...): een eigen
 -- data Shape = Rectangle ... van het programma botst dan niet.
 data Display = DText String | DMarkdown String | DTable [String] [[String]] | DGraphics [GShape] | DColumn [Display]
+             | DSlider Int Int Int | DChoice [String] String | DForm [[String]] | DInteractive Int NbModel
+
+-- Interactive cells (1 December 2026), as D.interactive in Sapl: a model,
+-- update on an event, and a view.
+--   interactive model0 update view      update :: Event -> m -> m, view :: m -> Display
+--   animated ms model0 update view      also a Tick every ms milliseconds
+-- A click (x and y from -1.0 to 1.0, as in pictures), a key, a tick (ms since
+-- the cell started), or a change in a slider or choice the view shows
+-- (Input "" newValue). The model stays in the session. NbModel holds the
+-- model, update and view (hprelude.spp); a program never makes one.
+data Event = Click Double Double | Key String | Tick Int | Input String String deriving (Eq, Show)
+data NbModel = NbModel
+
+interactive :: m -> (Event -> m -> m) -> (m -> Display) -> Display
+animated :: Int -> m -> (Event -> m -> m) -> (m -> Display) -> Display
+
+-- In the view of an interactive cell: a slider (low, high, value) and a
+-- choice; a change becomes an Input event.
+slider :: Int -> Int -> Int -> Display
+slider lo hi v = DSlider lo hi v
+
+choice :: [String] -> String -> Display
+choice os v = DChoice os v
+
+-- A form of named fields; a change becomes Input name newValue (a Bool as
+-- "True"/"False", a choice as the chosen option, without spaces).
+--   form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]
+data FormField = IntField Int | DoubleField Double | BoolField Bool | TextField String | ChoiceField [String] String
+
+form :: [(String, FormField)] -> Display
+form fs = DForm [fieldRow n f | (n, f) <- fs]
+
+fieldRow :: String -> FormField -> [String]
+fieldRow n (IntField v) = [n, "int", show v, ""]
+fieldRow n (DoubleField v) = [n, "float", show v, ""]
+fieldRow n (BoolField b) = [n, "bool", show b, ""]
+fieldRow n (TextField t) = [n, "str", t, ""]
+fieldRow n (ChoiceField os v) = [n, "con", v, unwords os]
+
+-- The notebook (cell mode of hs2spp) keeps an interactive display aside and
+-- shows the cell from there; the text is only a marker.
+nbDisplayMark :: Display -> String
 
 data GShape = GText Int (Double, Double) String | GPolyLine Int [(Double, Double)] | GPolygon Int [(Double, Double)]
             | GRect Int (Double, Double) (Double, Double) | GEllipse Int (Double, Double) (Double, Double)
@@ -696,6 +738,10 @@ displayText (DMarkdown s) = "@@markdown\n" ++ s ++ "\n@@/"
 displayText (DTable hs rows) = "@@table\n" ++ intercalate "\n" (map tableRow (hs : take 500 rows)) ++ (if null (drop 500 rows) then "" else "\n...") ++ "\n@@/"
 displayText (DGraphics gs) = "@@graphics\n" ++ concatMap shapeText gs ++ "\n@@/"
 displayText (DColumn ds) = intercalate "\n" (map displayText ds)
+displayText (DSlider lo hi v) = "@@text\nslider " ++ show lo ++ " " ++ show hi ++ " " ++ show v ++ " (works in the view of an interactive cell)\n@@/"
+displayText (DChoice os v) = "@@text\nchoice " ++ v ++ " (works in the view of an interactive cell)\n@@/"
+displayText (DForm rows) = "@@text\nform (works in the view of an interactive cell)\n@@/"
+displayText (DInteractive ms m) = nbDisplayMark (DInteractive ms m)
 
 tableRow :: [String] -> String
 tableRow cs = intercalate "\t" (map (map plainChar) cs)
@@ -1274,4 +1320,12 @@ readField rd k s = [y | (a, t) <- rd 11 s, y <- k a t]
 
 readDone :: b -> ReadS b
 readDone v s = [(v, s)]
+
+-- For derived Read of records (`C {f = v}`) and constructor operators
+-- (`a :+: b`): one token, and a field read at a given precedence.
+readTok :: String -> ReadS b -> ReadS b
+readTok w k s = [y | (tok, t) <- lex s, tok == w, y <- k t]
+
+readFieldP :: Int -> (Int -> ReadS a) -> (a -> ReadS b) -> ReadS b
+readFieldP p rd k s = [y | (a, t) <- rd p s, y <- k a t]
 

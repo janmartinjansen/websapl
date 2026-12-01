@@ -1835,7 +1835,7 @@ async function hliteLoad() {
     if (!res.ok) throw new Error("hlite/" + name + " niet gevonden");
     return binary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
   };
-  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_typen.hs", false) };
+  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_typen.hs", false), inter: await get("hnb_display.spp", false) };
   // the parsed Prelude (hs2spp's cache; without it hs2spp parses the Prelude)
   try { hliteFiles.pack = await get("hprelude_typen.pack", true); } catch (_) { hliteFiles.pack = null; }
   return hliteFiles;
@@ -1863,7 +1863,8 @@ function hliteVmOutput(raw) {
 async function hsCells(source) {
   const f = await hliteLoad();
   const t0 = performance.now();
-  const files = { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen };
+  // hnb_display.spp: what hs2spp adds for interactive cells
+  const files = { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen, "/micro_haskell/hlite/hnb_display.spp": f.inter };
   if (f.pack) files["/micro_haskell/hlite/hprelude_typen.pack"] = f.pack;
   const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, files, "/Nb.hs\n"));
   if (!v.ok) {

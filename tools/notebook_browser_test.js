@@ -330,6 +330,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
         st.includes("vowels: not yet (2 of 4 cases fail)") && st.includes("area: not yet (3 of 3 cases fail)") &&
         st.includes("myReverse: not yet (2 of 3 cases fail)") && st.includes("sum 42, largest 25") &&
         st.includes("[2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59]"), st.join("\n"));
+      check("haskell_course.spp: het definitiepaneel met de Haskell-typen", st.includes("✓ square :: Int -> Int") && st.includes("✓ area :: Shape -> Double") && st.includes("✓ myReverse :: [a] -> [a]"), st.join("\n"));
       const course = fs.readFileSync(path.join(repo, "notebooks/haskell_course.spp"), "utf8")
         .replace("// square x = x", "// square x = x * x")
         .replace("// vowels s = 0", "// vowels s = length [c | c <- s, elem c \"aeiou\"]")
@@ -338,6 +339,45 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       fs.writeFileSync(TEST_NB, course);
       st = await open("notebooks/_browser_test.spp");
       check("haskell_course.spp opgelost: alles goed", ["square", "vowels", "area", "myReverse"].every((n) => st.includes(n + ": good")), st.join("\n"));
+      // Interactive Haskell cells (1 December 2026): the sieve per click, a
+      // ball on Tick, a form with named fields, a slider.
+      st = await open("notebooks/haskell_interactive.spp");
+      const HW = `[...window.__nbWidgets.values()]`;
+      const hSieve = `${HW}.find((w) => w.ms === 0 && !w.root.querySelector(".nb-form"))`, hBall = `${HW}.find((w) => w.ms > 0 && !w.root.querySelector(".nb-form"))`;
+      const hFig = `${HW}.find((w) => w.ms > 0 && !!w.root.querySelector(".nb-form"))`, hStars = `${HW}.find((w) => w.ms === 0 && !!w.root.querySelector(".nb-form"))`;
+      const hGreen = `((${hSieve}).c.output.blocks[1].content.match(/GraphDisc 10 /g) || []).length`;
+      const hWait = async (js, ms = 5000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await ev(js)) return true; await sleep(50); } return false; };
+      check("haskell_interactive.spp: vier interactieve cellen", !st[1] && (await ev(`window.__nbWidgets.size`)) === 4 && (await ev(`!!(${hSieve}) && !!(${hBall}) && !!(${hFig}) && !!(${hStars})`)), st.join("\n"));
+      const hClick = `(() => { const cv = (${hSieve}).root.querySelector("canvas"); const r = cv.getBoundingClientRect();
+        cv.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); })()`;
+      for (let k = 1; k <= 3; k++) { await ev(hClick); await hWait(`${hGreen} === ${k}`); }
+      check("Haskell-zeef: drie klikken, drie priemgetallen groen", (await ev(hGreen)) === 3, await ev(`(${hSieve}).c.output.blocks[1].content.slice(0, 200)`));
+      const hf0 = await ev(`(${hBall}).frames`);
+      await sleep(2000);
+      const hfps = ((await ev(`(${hBall}).frames`)) - hf0) / 2;
+      console.log(`      Haskell-bal: ${hfps} beelden per seconde (animated 40)`);
+      check("Haskell-bal: minstens 15 beelden per seconde", hfps >= 15, `${hfps}`);
+      const hForm = `(${hFig}).root.querySelector(".nb-form")`, hFigOut = `(${hFig}).c.output.blocks.map((b) => b.content).join("\\n")`;
+      check("Haskell-figuur: formulier met keuzelijst blue", (await ev(`${hForm}.querySelector("select").value`)) === "blue", await ev(`(${hFig}).root.innerText`));
+      await ev(`(() => { const k = ${hForm}.querySelector("select"); k.value = "red"; k.dispatchEvent(new Event("change")); })()`);
+      check("Haskell-figuur: colour red via Input, het plaatje volgt", await hWait(`/GraphPolyLine 12 /.test(${hFigOut})`), (await ev(hFigOut)).slice(0, 300));
+      await ev(`(() => { const i = ${hForm}.querySelector("input[type=number]"); i.value = "5"; i.dispatchEvent(new Event("change")); })()`);
+      check("Haskell-figuur: fx 5 in het model", await hWait(`/field\tfx\tint\t5\t/.test((${hFig}).c.output.blocks.find((b) => b.kind === "form").content)`), await ev(`(${hFig}).c.output.blocks.find((b) => b.kind === "form").content`));
+      await ev(`(() => { const r = (${hStars}).root.querySelector("input[type=range]"); r.value = "12"; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change")); })()`);
+      check("Haskell-schuifbalk: 12 sterren", await hWait(`(${hStars}).c.output.blocks.some((b) => b.kind === "text" && b.content.trim() === "************")`), await ev(`JSON.stringify((${hStars}).c.output.blocks)`));
+      // The input box (1 December 2026): an IO cell that stops at the end of
+      // its input gets one; a typed line is echoed and the cell runs again.
+      fs.writeFileSync(TEST_NB, "//%% [hs]\n// do putStr \"Your name? \"\n//    n <- getLine\n//    putStrLn (\"Hello \" ++ n)\n//    putStr \"A number? \"\n//    k <- readLn\n//    print (k * 2 :: Int)\n");
+      st = await open("notebooks/_browser_test.spp");
+      const hsIn = `document.querySelector(".hs-input input")`;
+      check("invoervak: de cel wacht op invoer", st.includes("Your name?") && (await ev(`!!${hsIn}`)), st.join("\n"));
+      const typeLine = (t) => act(`const i = ${hsIn}; i.value = ${JSON.stringify(t)}; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));`);
+      st = await typeLine("Ann");
+      check("invoervak: Ann, de cel opnieuw tot de volgende vraag", st.includes("Your name? Ann Hello Ann A number? ↺ opnieuw beginnen") && (await ev(`!!${hsIn}`)) && (await ev(`document.querySelector(".cell .out pre").textContent`)) === "Your name? Ann\nHello Ann\nA number?", st.join("\n"));
+      st = await typeLine("21");
+      check("invoervak: 21, klaar (42), geen vak meer, wel opnieuw beginnen", st.includes("Your name? Ann Hello Ann A number? 21 42 ↺ opnieuw beginnen") && !(await ev(`!!${hsIn}`)) && (await ev(`!!document.querySelector(".hs-input button")`)), st.join("\n"));
+      st = await act(`document.querySelector(".hs-input button").click();`);
+      check("invoervak: opnieuw beginnen", st.includes("Your name?") && !st.includes("Ann") && (await ev(`!!${hsIn}`)), st.join("\n"));
       // Both example lists offer it (the English page has its own list).
       check("haskell_course.spp in de lijst", await ev(`!!document.querySelector('#sel-example option[value="notebooks/haskell_course.spp"]')`));
       await send("Page.navigate", { url: `${PAGE}lang=en` }); await sleep(800);
@@ -348,7 +388,8 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     if (!WB) {
       fs.writeFileSync(TEST_NB, "//%% [hs]\n// getLine >>= putStrLn\n//%% [stdin]\n// Ann\n// 3\n//%% [hs]\n// do n <- getLine\n//    k <- readLn\n//    putStrLn (concat (replicate k n))\n//%% [hs]\n// getContents >>= print . length\n");
       st = await open("notebooks/_browser_test.spp");
-      check("Haskell: invoer uit een stdin-cel", /end of file/.test(st[2]) && st[4] === "AnnAnnAnn" && st[5] === "6", st.join("\n"));
+      // above the stdin cell: no input, so an input box (1 December 2026)
+      check("Haskell: invoer uit een stdin-cel", (await ev(`!!document.querySelectorAll(".cell")[0].querySelector(".hs-input input")`)) && st[4] === "AnnAnnAnn" && st[5] === "6", st.join("\n"));
     }
     // A failed pattern match (30 November 2026): an error at that cell, the
     // session goes on (before, the VM stopped with exit(0)).

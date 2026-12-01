@@ -97,9 +97,12 @@ nbDisplay d =
     (D.DChoice opts v -> printString "@@form" <#> nbNl <#> nbLine (Cons "choice" (Cons v opts)))
     (D.DRecords xs -> nbRecords xs)
     (D.DUi s -> printString "@@ui" <#> nbNl <#> printString s <#> nbNl)
+    (D.DFields con rows -> printString "@@form" <#> nbNl <#> nbLine (Cons "record" (Cons con Nil)) <#> nbFieldRows rows)
     (D.DInteractive ms m u vw -> nbRender (vw m))
     (D.DColumn ds -> nbColumn ds)
     (D.DConnected url m u vw -> nbRender (vw m))
+
+nbFieldRows rows = case rows (Nil -> 0) (Cons r rest -> nbLine (Cons "field" r) <#> nbFieldRows rest)
 
 // D.column: elk onderdeel met zijn eigen @@-kop (de pagina toont ze onder
 // elkaar).

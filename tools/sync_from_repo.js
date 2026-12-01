@@ -153,6 +153,8 @@ const ENTRIES = [
   // the parsed typed Prelude, packed (hs2spp's cache, prelude_pack.sh)
   { src: "micro_haskell/hlite/hprelude_typen.pack", dst: "hlite/hprelude_typen.pack" },
   { src: "micro_haskell/hlite/hprelude.spp", dst: "hlite/hprelude.spp" },
+  // the converter for interactive Haskell cells (hs2spp adds it)
+  { src: "micro_haskell/hlite/hnb_display.spp", dst: "hlite/hnb_display.spp" },
   // the same Prelude where a notebook imports it as a module (Haskell cells
   // through :nb, docs/2026-11-10_haskell_notebook_via_nb_plan.md)
   { src: "micro_haskell/hlite/hprelude.spp", dst: "micro_haskell/hlite/hprelude.spp" },
@@ -205,6 +207,7 @@ const ENTRIES = [
   { src: "notebooks/task/index.spp", dst: "notebooks/task/index.spp" },
   { src: "notebooks/haskell_lite.spp", dst: "notebooks/haskell_lite.spp" },
   { src: "notebooks/haskell_course.spp", dst: "notebooks/haskell_course.spp" },
+  { src: "notebooks/haskell_interactive.spp", dst: "notebooks/haskell_interactive.spp" },
   { src: "notebooks/wasm_snelheid.spp", dst: "notebooks/wasm_snelheid.spp" },
   { src: "notebooks/wasm_simulatie.spp", dst: "notebooks/wasm_simulatie.spp" },
   { src: "notebooks/wasm_speed_en.spp", dst: "notebooks/wasm_speed_en.spp" },

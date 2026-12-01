@@ -17,7 +17,10 @@
 ::HT_Maybe = H_Nothing | H_Just x
 ::HT_Either = H_Left x | H_Right x
 ::HT_Ordering = H_LT | H_EQ | H_GT
-::HT_Display = H_DText x | H_DMarkdown x | H_DTable x y | H_DGraphics x | H_DColumn x
+::HT_Display = H_DText x | H_DMarkdown x | H_DTable x y | H_DGraphics x | H_DColumn x | H_DSlider lo hi v | H_DChoice os v | H_DForm rows | H_DInteractive ms m
+::HT_FormField = H_IntField v | H_DoubleField v | H_BoolField v | H_TextField v | H_ChoiceField os v
+::HT_Event = H_Click x y | H_Key k | H_Tick ms | H_Input f v
+::HT_NbModel = H_NbModel | HP_Inter m u v
 ::HT_GShape = H_GText c p s | H_GPolyLine c ps | H_GPolygon c ps | H_GRect c p q | H_GEllipse c p q | H_GDisc c p q
 ::HT_Map_ = H_MTip_ | H_MBin_ !n !k v !l !r
 ::HT_Set_ = H_MSet_ !m
@@ -66,10 +69,19 @@ hp_runMain m = case (m 0) (HIORes a -> 0)
 // the program's. Every IO cell reads the stdin cell from the start.
 // Slot 2: the last character written (0: none yet), so that an IO cell ends
 // its output with a newline (the notebook's markers start a line).
-hp_inBuf =: newMArray 3 0
+// Slot 3 (1 December 2026): 1 + the position from which a line or character
+// read is echoed in the output (0: never). The notebook's input box adds the
+// lines typed so far after the stdin cell and runs the cell again
+// (`hp_runTyped`); echoing those lines makes the output read like a session
+// at a terminal.
+hp_inBuf =: newMArray 4 0
 
-hp_runWithInput txt m = let !a = writeMArray hp_inBuf 0 txt, !b = writeMArray hp_inBuf 1 0, !c = writeMArray hp_inBuf 2 0 in
+hp_runWithInput txt m = hp_runTyped txt (0 - 1) m
+
+hp_runTyped txt !echoFrom m = let !a = writeMArray hp_inBuf 0 txt, !b = writeMArray hp_inBuf 1 0, !c = writeMArray hp_inBuf 2 0, !d = writeMArray hp_inBuf 3 (echoFrom + 1) in
   let !r = hp_runMain m in hp_endLine (readMArray hp_inBuf 2)
+
+hp_echo t !p !e = let f = readMArray hp_inBuf 3 in if (f > 0 /\ p >= f - 1) (printString (strslice t p e) <#> hp_lastOut (strat (e - 1) t)) 0
 
 hp_endLine c = if (c == 0 \/ c == 10) 0 (writeChar 1 10 <#> 0)
 
@@ -91,11 +103,11 @@ hp_lineEnd t !i = if (i >= strlen t) i (if (strat i t == '\n') i (hp_lineEnd t (
 
 h_getLine w = let t = hp_inText, !p = hp_inPos in
   if (p >= strlen t) (error "Prelude.getLine: end of file")
-  (let !e = hp_lineEnd t p in let !x = hp_inSet (if (e < strlen t) (e + 1) e) in HIORes (hp_unpack (strslice t p e)))
+  (let !e = hp_lineEnd t p in let !e1 = (if (e < strlen t) (e + 1) e) in let !x = hp_inSet e1, !y = hp_echo t p e1 in HIORes (hp_unpack (strslice t p e)))
 
 h_getChar w = let t = hp_inText, !p = hp_inPos in
   if (p >= strlen t) (error "Prelude.getChar: end of file")
-  (let !x = hp_inSet (p + 1) in HIORes (strat p t))
+  (let !x = hp_inSet (p + 1), !y = hp_echo t p (p + 1) in HIORes (strat p t))
 
 h_getContents w = let t = hp_inText, !p = hp_inPos in let !x = hp_inSet (strlen t) in HIORes (hp_unpack (strslice t p (strlen t)))
 
@@ -655,3 +667,18 @@ hp_rdExpS (Cons '-' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (0 - e, r)
 hp_rdExpS (Cons '+' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (e, r)
 hp_rdExpS cs = let (e, k, r) = hp_rdDigs cs 0 0 in (e, r)
 hp_scale10 !x !e = if (e > 0) (hp_scale10 (x * 10.0) (e - 1)) (if (e < 0) (hp_scale10 (x / 10.0) (e + 1)) x)
+
+// == Interactive cells (1 December 2026) =========================================
+// interactive/animated keep model, update and view in HP_Inter (a program
+// never sees it). In a notebook, show of such a display stores it in
+// hp_dispReg and gives the marker text; the cell then shows it from there
+// (hnb_display.spp, in the generated block of the notebook session).
+h_interactive m u v = H_DInteractive 0 (HP_Inter m u v)
+
+h_animated ms m u v = H_DInteractive ms (HP_Inter m u v)
+
+hp_dispReg =: newMArray 1 0
+
+hp_dispMark = "@@hsdisplay@@"
+
+h_nbDisplayMark d = let !a = writeMArray hp_dispReg 0 d in hp_unpack hp_dispMark
