@@ -338,6 +338,10 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       fs.writeFileSync(TEST_NB, course);
       st = await open("notebooks/_browser_test.spp");
       check("haskell_course.spp opgelost: alles goed", ["square", "vowels", "area", "myReverse"].every((n) => st.includes(n + ": good")), st.join("\n"));
+      // Both example lists offer it (the English page has its own list).
+      check("haskell_course.spp in de lijst", await ev(`!!document.querySelector('#sel-example option[value="notebooks/haskell_course.spp"]')`));
+      await send("Page.navigate", { url: `${PAGE}lang=en` }); await sleep(800);
+      check("haskell_course.spp in de Engelse lijst", await ev(`!!document.querySelector('#sel-example optgroup[label="Haskell"] option[value="notebooks/haskell_course.spp"]')`));
     }
     // A stdin cell (30 November 2026): the Haskell IO cells below it read it
     // (each from the start); above it there is no input (end of file).
