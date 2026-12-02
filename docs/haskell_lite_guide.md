@@ -107,8 +107,12 @@ What works (all checked against GHC):
   friends are accepted (their functions are always available);
   `Data.Map` and `Data.Set` are real modules with qualified names.
   The report's libraries `Data.Array` (`Array`), `Data.Ix` (`Ix`),
-  `Data.Complex` (`Complex`) and `Numeric` are Haskell modules in
-  `micro_haskell/hlite/lib/`, read only when imported. `System.IO` has the
+  `Data.Complex` (`Complex`), `Numeric`, `System.Time` (`Time`),
+  `System.Locale` (`Locale`), `System.CPUTime` (`CPUTime`) and
+  `System.Random` (`Random`) are Haskell modules in
+  `micro_haskell/hlite/lib/`, read only when imported. Local time uses the
+  current offset from UTC (no time-zone rules), and `Random`'s numbers are
+  its own (L'Ecuyer's generator, as GHC's random up to 1.1). `System.IO` has the
   three handles (`hPutStrLn stdout`, `hGetLine stdin`, `hFlush`, ...) and
   `catchIOError` (also `catch`) catches IO errors.
 - **Your own modules** (since 1 December 2026, with `hlite.sh`): `import A`

@@ -119,6 +119,18 @@ vecToList_ :: Vec_ a -> [a]
 vecUpdate_ :: Vec_ a -> [(Int, a)] -> Vec_ a
 vecAccum_ :: (e -> a -> e) -> Vec_ e -> [(Int, a)] -> Vec_ e
 
+-- The clock and global state, for the library modules Time, CPUTime and
+-- Random (2 December 2026). sysClock_ k is the VM's sysClock: 0 the wall
+-- clock in microseconds since 1970 UTC, 1 the CPU time in microseconds, 2 a
+-- monotonic timer in microseconds, 3 the local offset from UTC in seconds.
+-- localOffset_ () is that offset outside IO (as GHC's Show ClockTime does
+-- with unsafePerformIO). globalGet_ k d is the value in global slot k (0-15),
+-- d while it is empty; slot 0 holds Random's global generator.
+sysClock_ :: Int -> IO Int
+localOffset_ :: () -> Int
+globalGet_ :: Int -> a -> IO a
+globalSet_ :: Int -> a -> IO ()
+
 -- Ratio and Rational (Haskell 98 section C, report ch. 12, 1 December 2026).
 -- A Ratio is always reduced, with a positive denominator. MkRatio is the
 -- constructor (the report's :%); hprelude.spp makes literals (hp_ratLit)

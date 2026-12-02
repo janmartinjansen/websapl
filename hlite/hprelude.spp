@@ -918,6 +918,17 @@ hp_vecAcc f !b Nil = b
 // would see the new value: an endless list for accum (flip (:))).
 hp_vecAcc f !b (Cons (i, x) rest) = case (readMArray b i) (HP_Lazy v -> let !y = f v x in let !w = writeMArray b i (HP_Lazy y) in hp_vecAcc f b rest)
 
+// == The clock and global slots (2 December 2026) =================================
+// sysClock_ and localOffset_ call the VM's sysClock (syscall 9); see
+// hprelude_typen.hs. A global slot is a cell of hp_globals, set when the
+// matching cell of hp_globalsSet is 1.
+h_sysClock_ !k w = let !t = sysClock k in HIORes t
+h_localOffset_ u = sysClock 3
+hp_globals =: newMArray 16 0
+hp_globalsSet =: newMArray 16 0
+h_globalGet_ !k d w = if (readMArray hp_globalsSet k == 0) (HIORes d) (HIORes (readMArray hp_globals k))
+h_globalSet_ !k x w = let !a = writeMArray hp_globals k x in let !b = writeMArray hp_globalsSet k 1 in HIORes HUnit
+
 // == catch (Haskell 98, 1 December 2026) ==========================================
 // Only an IO error (its message starts with "user error ("), as GHC's catch;
 // another error goes on.

@@ -325,12 +325,13 @@ openFileKw =: ['openFile']
 closeFileKw =: ['closeFile']
 readCharKw =: ['readChar']
 writeCharKw =: ['writeChar']
+sysClockKw =: ['sysClock']
 strcreateKw =: ['strcreate']
 
 isSyscallCall name =
   charListEq name readFileKw \/ charListEq name writeFileKw \/ charListEq name readLineKw \/
   charListEq name printStringKw \/ charListEq name openFileKw \/ charListEq name closeFileKw \/
-  charListEq name readCharKw \/ charListEq name writeCharKw
+  charListEq name readCharKw \/ charListEq name writeCharKw \/ charListEq name sysClockKw
 
 syscallArity name =
   if (charListEq name readFileKw) 1
@@ -341,7 +342,8 @@ syscallArity name =
   (if (charListEq name closeFileKw) 1
   (if (charListEq name readCharKw) 1
   (if (charListEq name writeCharKw) 2
-  (error "syscallArity: unknown syscall"))))))))
+  (if (charListEq name sysClockKw) 1
+  (error "syscallArity: unknown syscall")))))))))
 
 syscallIndex name =
   if (charListEq name readFileKw) 0
@@ -352,7 +354,8 @@ syscallIndex name =
   (if (charListEq name closeFileKw) 5
   (if (charListEq name readCharKw) 6
   (if (charListEq name writeCharKw) 7
-  (error "syscallIndex: unknown syscall"))))))))
+  (if (charListEq name sysClockKw) 9
+  (error "syscallIndex: unknown syscall")))))))))
 
 // `strcreate` -> `array_create_dynamic 1` (parser.ama:574), own instruction
 // family, arity always 1.
