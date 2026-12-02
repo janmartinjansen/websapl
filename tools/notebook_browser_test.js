@@ -339,6 +339,14 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       fs.writeFileSync(TEST_NB, course);
       st = await open("notebooks/_browser_test.spp");
       check("haskell_course.spp opgelost: alles goed", ["square", "vowels", "area", "myReverse"].every((n) => st.includes(n + ": good")), st.join("\n"));
+      // Library modules in Haskell cells (2 December 2026): System.Time,
+      // System.Random, Data.Array, Numeric, System.CPUTime from hlite/lib/.
+      st = await open("notebooks/haskell_libraries.spp");
+      check("haskell_libraries.spp: library modules (Time, Random, Array, Numeric)", !st[1] && !st.some((x) => /typefout|onbekende|niet gevonden|niet in Haskell lite/.test(x)) &&
+        st.some((x) => /^\w+day +\d+ \w+ 20\d\d, \d\d:\d\d:\d\d \(UTC/.test(x)) && st.includes("February 2000 Su Mo Tu We Th Fr Sa 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29") &&
+        st.includes("[6,1,2,2,4,2,6,1,2,5,5,3,3,1,3,3,1,5,1,2]") && st.includes("array (1,6) [(1,989),(2,1038),(3,980),(4,1002),(5,995),(6,996)]") &&
+        st.some((x) => /^darts estimate error 100 3\.1200/.test(x)) && st.some((x) => /^You rolled a [1-6]$/.test(x)) && st.some((x) => /^Your hand: (\S\S ){4}\S\S$/.test(x)), st.join("\n"));
+
       // Interactive Haskell cells (1 December 2026): the sieve per click, a
       // ball on Tick, a form with named fields, a slider.
       st = await open("notebooks/haskell_interactive.spp");

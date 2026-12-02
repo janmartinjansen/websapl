@@ -207,6 +207,7 @@ const ENTRIES = [
   { src: "notebooks/task/index.spp", dst: "notebooks/task/index.spp" },
   { src: "notebooks/haskell_lite.spp", dst: "notebooks/haskell_lite.spp" },
   { src: "notebooks/haskell_course.spp", dst: "notebooks/haskell_course.spp" },
+  { src: "notebooks/haskell_libraries.spp", dst: "notebooks/haskell_libraries.spp" },
   { src: "notebooks/haskell_interactive.spp", dst: "notebooks/haskell_interactive.spp" },
   { src: "notebooks/wasm_snelheid.spp", dst: "notebooks/wasm_snelheid.spp" },
   { src: "notebooks/wasm_simulatie.spp", dst: "notebooks/wasm_simulatie.spp" },
@@ -331,6 +332,17 @@ const ENTRIES = [
   { src: "taalproto/while/progs/priemen.while", dst: "taalproto/while/progs/priemen.while" },
   { src: "taalproto/while/progs/priemen_groot.while", dst: "taalproto/while/progs/priemen_groot.while" },
 ];
+// Haskell lite's library modules (micro_haskell/hlite/lib, Haskell 98
+// section E): the whole tree, for Haskell cells that import them (worker.js,
+// hliteLoad).
+(function walkHliteLib(rel) {
+  for (const e of fs.readdirSync(path.join(REPO, "micro_haskell/hlite/lib", rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const p = rel ? rel + "/" + e.name : e.name;
+    if (e.isDirectory()) walkHliteLib(p);
+    else if (e.name.endsWith(".hs")) ENTRIES.push({ src: "micro_haskell/hlite/lib/" + p, dst: "hlite/lib/" + p });
+  }
+})("");
+
 // De vooraf gebouwde stukken van de REPL in Sapl (repl_sapl/build/modules/,
 // build_mini_repl.sh): de hele map, zodat een nieuw stuk vanzelf meegaat.
 for (const f of fs.readdirSync(path.join(REPO, "repl_sapl/build/modules")).sort()) {

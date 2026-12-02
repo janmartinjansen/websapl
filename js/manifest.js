@@ -2057,7 +2057,7 @@ window.WEBSAPL_TREE = [
         "path": "docs/haskell_lite_guide.md",
         "type": "file",
         "ext": ".md",
-        "size": 18168,
+        "size": 18438,
         "isBinary": false
       },
       {
@@ -2305,7 +2305,7 @@ window.WEBSAPL_TREE = [
         "path": "factsheets/haskell_lite.html",
         "type": "file",
         "ext": ".html",
-        "size": 32763,
+        "size": 32904,
         "isBinary": false
       },
       {
@@ -2981,6 +2981,150 @@ window.WEBSAPL_TREE = [
     "type": "directory",
     "children": [
       {
+        "name": "lib",
+        "path": "hlite/lib",
+        "type": "directory",
+        "children": [
+          {
+            "name": "Data",
+            "path": "hlite/lib/Data",
+            "type": "directory",
+            "children": [
+              {
+                "name": "Array.hs",
+                "path": "hlite/lib/Data/Array.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 2261,
+                "isBinary": false
+              },
+              {
+                "name": "Complex.hs",
+                "path": "hlite/lib/Data/Complex.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 3426,
+                "isBinary": false
+              },
+              {
+                "name": "Ix.hs",
+                "path": "hlite/lib/Data/Ix.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 1995,
+                "isBinary": false
+              }
+            ],
+            "_expanded": false
+          },
+          {
+            "name": "System",
+            "path": "hlite/lib/System",
+            "type": "directory",
+            "children": [
+              {
+                "name": "CPUTime.hs",
+                "path": "hlite/lib/System/CPUTime.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 428,
+                "isBinary": false
+              },
+              {
+                "name": "Locale.hs",
+                "path": "hlite/lib/System/Locale.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 1149,
+                "isBinary": false
+              },
+              {
+                "name": "Random.hs",
+                "path": "hlite/lib/System/Random.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 5065,
+                "isBinary": false
+              },
+              {
+                "name": "Time.hs",
+                "path": "hlite/lib/System/Time.hs",
+                "type": "file",
+                "ext": ".hs",
+                "size": 9306,
+                "isBinary": false
+              }
+            ],
+            "_expanded": false
+          },
+          {
+            "name": "Array.hs",
+            "path": "hlite/lib/Array.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 110,
+            "isBinary": false
+          },
+          {
+            "name": "Complex.hs",
+            "path": "hlite/lib/Complex.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 120,
+            "isBinary": false
+          },
+          {
+            "name": "CPUTime.hs",
+            "path": "hlite/lib/CPUTime.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 126,
+            "isBinary": false
+          },
+          {
+            "name": "Ix.hs",
+            "path": "hlite/lib/Ix.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 95,
+            "isBinary": false
+          },
+          {
+            "name": "Locale.hs",
+            "path": "hlite/lib/Locale.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 121,
+            "isBinary": false
+          },
+          {
+            "name": "Numeric.hs",
+            "path": "hlite/lib/Numeric.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 6764,
+            "isBinary": false
+          },
+          {
+            "name": "Random.hs",
+            "path": "hlite/lib/Random.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 121,
+            "isBinary": false
+          },
+          {
+            "name": "Time.hs",
+            "path": "hlite/lib/Time.hs",
+            "type": "file",
+            "ext": ".hs",
+            "size": 111,
+            "isBinary": false
+          }
+        ],
+        "_expanded": false
+      },
+      {
         "name": "hnb_display.spp",
         "path": "hlite/hnb_display.spp",
         "type": "file",
@@ -3017,7 +3161,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1286056,
+        "size": 1286144,
         "isBinary": true
       }
     ],
@@ -3642,6 +3786,14 @@ window.WEBSAPL_TREE = [
         "type": "file",
         "ext": ".spp",
         "size": 4542,
+        "isBinary": false
+      },
+      {
+        "name": "haskell_libraries.spp",
+        "path": "notebooks/haskell_libraries.spp",
+        "type": "file",
+        "ext": ".spp",
+        "size": 5989,
         "isBinary": false
       },
       {
@@ -5388,7 +5540,7 @@ window.WEBSAPL_TREE = [
     "path": "notebook.html",
     "type": "file",
     "ext": ".html",
-    "size": 109317,
+    "size": 109544,
     "isBinary": false
   },
   {

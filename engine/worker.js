@@ -1841,6 +1841,31 @@ async function hliteLoad() {
   return hliteFiles;
 }
 
+// The library modules (hlite/lib/, micro_haskell/hlite/lib in the repo:
+// Data.Array, Numeric, System.Time, System.Random, ...), fetched once when a
+// Haskell cell imports something: { "/micro_haskell/hlite/lib/X/Y.hs": text }.
+// hs2spp reads only the ones the cells import (usermodules.spp); the list
+// comes from manifest.json (sync_from_repo.js copies the whole tree).
+let hliteLibPromise = null;
+function hliteLib() {
+  if (!hliteLibPromise) {
+    hliteLibPromise = (async () => {
+      const res = await fetch("../manifest.json?v=" + Date.now());
+      if (!res.ok) throw new Error("manifest.json niet gevonden");
+      const paths = [];
+      const walk = (items) => { for (const it of items || []) { if (it.type === "directory") walk(it.children); else if (/^hlite\/lib\/.*\.hs$/.test(it.path)) paths.push(it.path); } };
+      walk((await res.json()).tree);
+      const files = {};
+      await Promise.all(paths.map(async (p) => {
+        const r = await fetch("../" + p + "?v=" + Date.now());
+        if (r.ok) files["/micro_haskell/" + p] = await r.text();
+      }));
+      return files;
+    })().catch((err) => { hliteLibPromise = null; throw err; });
+  }
+  return hliteLibPromise;
+}
+
 // De uitvoer van een VM-run: { ok, body } -- ok als het programma tot
 // "res: N" kwam (body: wat ervoor stond), anders body = de melding (tot "stop").
 function hliteVmOutput(raw) {
@@ -1866,9 +1891,11 @@ async function hsCells(source) {
   // hnb_display.spp: what hs2spp adds for interactive cells
   const files = { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen, "/micro_haskell/hlite/hnb_display.spp": f.inter };
   if (f.pack) files["/micro_haskell/hlite/hprelude_typen.pack"] = f.pack;
+  if (/^import\s/m.test(source)) Object.assign(files, await hliteLib());
   const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, files, "/Nb.hs\n"));
   if (!v.ok) {
-    const r = v.body.match(/regel (\d+)/);
+    // `regel 5 in micro_haskell/hlite/lib/...` is a line of a library module
+    const r = v.body.match(/regel (\d+)(?!\d| in )/);
     const pos = /^(typefout|verwacht|onbekende)/.test(v.body) && r && Number(r[1]) < 1000000 ? `Nb.hs:${r[1]}:1: ` : "";
     return { success: true, compileError: pos + v.body };
   }

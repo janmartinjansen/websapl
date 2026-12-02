@@ -385,10 +385,17 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   instance like `instance Functor Int` is rejected with a clear message);
   a failing pattern in a `do` of your own monad without `MonadFail` is a
   run-time error.
-- **Modules**: own modules work in whole programs (`hlite.sh`); a notebook
-  is one module (all Haskell cells together), and there an import of an own
-  module or a library module such as `Data.Array` is not possible yet. A
-  module is compiled together with the program, not separately.
+- **Modules**: own modules work in whole programs (`hlite.sh`). A notebook
+  is module Main (all Haskell cells together) and can import the library
+  modules (`Data.Array`, `Numeric`, `System.Time`, `System.Random`, ...;
+  since 2 December 2026, example notebook
+  `notebooks/haskell_libraries.spp`); in WebSapl there are no own module
+  files. A module is compiled together with the program, not separately.
+- **Lazy list elements in a notebook**: in a notebook session the elements
+  of a list are evaluated when the list is built (whole programs are lazy,
+  as Haskell). So `length [1, undefined, 3]` fails there, and an array that
+  refers to itself (a memo table with `listArray`) does not terminate. A
+  known difference, to be fixed separately.
 - **Floats**: `cosh` and `sinh` are computed from `exp` and can differ from
   GHC's `Float` in the last digit.
 - **Notebook** (WebSapl, since 30 November 2026): Haskell cells run in the
