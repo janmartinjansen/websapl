@@ -1,0 +1,1238 @@
+// experiments/itasks_ui/editor.spp -- iTasks-style Editor, EditState, EditorReport, controls, containers, modifiers.
+module IEditor
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+
+::list = Nil | Cons !x xs
+
+// == Core types ===============================================================
+
+::Opt = None | Some val
+
+::Res = Ok val | Err !msg
+
+::VSt = VSt !nextId
+
+initVSt = VSt 1
+
+nextEditorId vst = case vst (VSt n -> (n, VSt (n + 1)))
+
+::EditorReport = EmptyEditor | ValidEditor val | InvalidEditor errs
+
+isValidReport r = case r (ValidEditor _ -> True) (_ -> False)
+
+isEmptyReport r = case r (EmptyEditor -> True) (_ -> False)
+
+isInvalidReport r = case r (InvalidEditor _ -> True) (_ -> False)
+
+reportErrors r = case r (InvalidEditor es -> es) (_ -> Nil)
+
+reportValue r = case r (ValidEditor v -> Some v) (_ -> None)
+
+optMap f o = case o (None -> None) (Some x -> Some (f x))
+
+// EditState kept apart from value:
+//   LeafState editorId touched rawVal
+//   CompoundState meta children
+//   AnnotatedState meta inner
+::EditState = LeafState !editorId !touched !rawVal
+            | CompoundState !meta children
+            | AnnotatedState !meta !inner
+
+::ResetResult = ResetResult !ui !state !writeOpt
+
+::EditResult = EditResult !change !state !writeOpt
+
+rrUi r = case r (ResetResult u s w -> u)
+rrState r = case r (ResetResult u s w -> s)
+rrWrite r = case r (ResetResult u s w -> w)
+
+erChange r = case r (EditResult c s w -> c)
+erState r = case r (EditResult c s w -> s)
+erWrite r = case r (EditResult c s w -> w)
+
+::Editor = Editor onReset onEdit onRefresh writeValue
+
+edOnReset ed attrs optR vst = case ed (Editor f _ _ _ -> f attrs optR vst)
+edOnEdit ed eid jv st vst = case ed (Editor _ f _ _ -> f eid jv st vst)
+edOnRefresh ed optR st vst = case ed (Editor _ _ f _ -> f optR st vst)
+edWriteValue ed st = case ed (Editor _ _ _ f -> f st)
+
+// == Leaf editor builder ======================================================
+
+resToOpt r = case r (Ok w -> Some w) (Err _ -> None)
+
+leafEditorToEditor uiType initFn editFn refreshFn writeFn =
+  Editor
+    (\initAttrs optR vst ->
+      let !(eid, vst1) = nextEditorId vst,
+          !(leafAttrs, st) = initFn optR,
+          allAttrs = U.setAttr "editorId" (J.JInt eid) (U.mergeAttrs leafAttrs initAttrs),
+          ui = U.uia uiType allAttrs,
+          editSt = LeafState eid False (Sh.dyn st),
+          wOpt = resToOpt (writeFn st) in
+      (Ok (ResetResult ui editSt wOpt), vst1))
+    (\targetEid jsonVal editSt vst ->
+      case editSt
+        (LeafState eid touched dynSt ->
+          if (eid != targetEid) (Ok None, vst)
+          (let !(ch, st1) = editFn jsonVal (Sh.dyn dynSt),
+               newEditSt = LeafState eid True (Sh.dyn st1),
+               wOpt = resToOpt (writeFn st1) in
+           (Ok (Some (EditResult ch newEditSt wOpt)), vst)))
+        (_ -> (Ok None, vst)))
+    (\optR editSt vst ->
+      case editSt
+        (LeafState eid touched dynSt ->
+          let !(ch, st1) = refreshFn optR (Sh.dyn dynSt),
+              newEditSt = LeafState eid False (Sh.dyn st1),
+              wOpt = resToOpt (writeFn st1) in
+          (Ok (EditResult ch newEditSt wOpt), vst))
+        (_ -> (Err "leafEditorToEditor.onRefresh: unexpected EditState", vst)))
+    (\editSt ->
+      case editSt
+        (LeafState eid touched dynSt -> writeFn (Sh.dyn dynSt))
+        (_ -> Err "leafEditorToEditor.writeValue: unexpected EditState"))
+
+// == Modifiers ================================================================
+
+emptyEditor =
+  Editor
+    (\initAttrs optR vst -> (Ok (ResetResult (U.uic U.UIEmpty) (CompoundState (Sh.dyn 0) Nil) None), vst))
+    (\eid jv st vst -> (Ok None, vst))
+    (\optR st vst -> (Ok (EditResult U.NoChange st None), vst))
+    (\st -> Err "emptyEditor has no value")
+
+mapEditorRead f ed =
+  Editor
+    (\attrs optR vst -> edOnReset ed attrs (optMap f optR) vst)
+    (\eid jv st vst -> edOnEdit ed eid jv st vst)
+    (\optR st vst -> edOnRefresh ed (optMap f optR) st vst)
+    (\st -> edWriteValue ed st)
+
+mapEditorWrite f ed =
+  Editor
+    (\attrs optR vst ->
+      let !(res, vst1) = edOnReset ed attrs optR vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok rr -> (Ok (ResetResult (rrUi rr) (rrState rr) (optMap f (rrWrite rr))), vst1)))
+    (\eid jv st vst ->
+      let !(res, vst1) = edOnEdit ed eid jv st vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok None -> (Ok None, vst1))
+        (Ok (Some er) -> (Ok (Some (EditResult (erChange er) (erState er) (optMap f (erWrite er)))), vst1)))
+    (\optR st vst ->
+      let !(res, vst1) = edOnRefresh ed optR st vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok er -> (Ok (EditResult (erChange er) (erState er) (optMap f (erWrite er))), vst1)))
+    (\st ->
+      case (edWriteValue ed st)
+        (Err e -> Err e)
+        (Ok w -> Ok (f w)))
+
+mapReport f rep =
+  case rep
+    (EmptyEditor -> EmptyEditor)
+    (InvalidEditor es -> InvalidEditor es)
+    (ValidEditor v -> ValidEditor (f v))
+
+mapEditorValid f ed = mapEditorWrite (mapReport f) ed
+
+applyWriteErrOpt f wOpt =
+  case wOpt
+    (None -> Ok None)
+    (Some w -> case (f w) (Err e -> Err e) (Ok w2 -> Ok (Some w2)))
+
+mapEditorWriteError f ed =
+  Editor
+    (\attrs optR vst ->
+      let !(res, vst1) = edOnReset ed attrs optR vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok rr ->
+          case (applyWriteErrOpt f (rrWrite rr))
+            (Err e -> (Err e, vst1))
+            (Ok wOpt2 -> (Ok (ResetResult (rrUi rr) (rrState rr) wOpt2), vst1))))
+    (\eid jv st vst ->
+      let !(res, vst1) = edOnEdit ed eid jv st vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok None -> (Ok None, vst1))
+        (Ok (Some er) ->
+          case (applyWriteErrOpt f (erWrite er))
+            (Err e -> (Err e, vst1))
+            (Ok wOpt2 -> (Ok (Some (EditResult (erChange er) (erState er) wOpt2)), vst1))))
+    (\optR st vst ->
+      let !(res, vst1) = edOnRefresh ed optR st vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok er ->
+          case (applyWriteErrOpt f (erWrite er))
+            (Err e -> (Err e, vst1))
+            (Ok wOpt2 -> (Ok (EditResult (erChange er) (erState er) wOpt2), vst1))))
+    (\st ->
+      case (edWriteValue ed st)
+        (Err e -> Err e)
+        (Ok w -> f w))
+
+// Validation modifier on EditorReport: sets/clears "error" attribute in UI too.
+validateReport checkFn ed =
+  Editor
+    (\attrs optR vst ->
+      let !(res, vst1) = edOnReset ed attrs optR vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok rr ->
+          let !(rep2, errOpt) = applyReportCheck checkFn (rrWrite rr),
+              ui2 = case errOpt (None -> rrUi rr) (Some msg -> U.uiWithAttrs (U.setAttr "error" (J.JStr msg) (U.uiAttrsOf (rrUi rr))) (rrUi rr)),
+              hadErr = case errOpt (None -> False) (Some _ -> True) in
+          (Ok (ResetResult ui2 (AnnotatedState (Sh.dyn hadErr) (rrState rr)) rep2), vst1)))
+    (\eid jv st vst ->
+      case st
+        (AnnotatedState meta innerSt ->
+          let hadErr = Sh.dyn meta,
+              !(res, vst1) = edOnEdit ed eid jv innerSt vst in
+          case res
+            (Err e -> (Err e, vst1))
+            (Ok None -> (Ok None, vst1))
+            (Ok (Some er) ->
+              let !(rep2, errOpt) = applyReportCheck checkFn (erWrite er),
+                  newHadErr = case errOpt (None -> False) (Some _ -> True),
+                  ch2 = adjustErrorChange hadErr newHadErr errOpt (erChange er) in
+              (Ok (Some (EditResult ch2 (AnnotatedState (Sh.dyn newHadErr) (erState er)) rep2)), vst1)))
+        (_ -> (Err "validateReport.onEdit: unexpected state", vst)))
+    (\optR st vst ->
+      case st
+        (AnnotatedState meta innerSt ->
+          let hadErr = Sh.dyn meta,
+              !(res, vst1) = edOnRefresh ed optR innerSt vst in
+          case res
+            (Err e -> (Err e, vst1))
+            (Ok er ->
+              let !(rep2, errOpt) = applyReportCheck checkFn (erWrite er),
+                  newHadErr = case errOpt (None -> False) (Some _ -> True),
+                  ch2 = adjustErrorChange hadErr newHadErr errOpt (erChange er) in
+              (Ok (EditResult ch2 (AnnotatedState (Sh.dyn newHadErr) (erState er)) rep2), vst1)))
+        (_ -> (Err "validateReport.onRefresh: unexpected state", vst)))
+    (\st ->
+      case st
+        (AnnotatedState _ innerSt ->
+          case (edWriteValue ed innerSt)
+            (Err e -> Err e)
+            (Ok rep -> Ok (checkReport checkFn rep)))
+        (_ -> Err "validateReport.writeValue: unexpected state"))
+
+applyReportCheck checkFn wOpt =
+  case wOpt
+    (None -> (None, None))
+    (Some rep ->
+      let rep2 = checkReport checkFn rep in
+      case rep2
+        (InvalidEditor errs -> (Some rep2, case errs (Nil -> None) (Cons e _ -> Some e)))
+        (_ -> (Some rep2, None)))
+
+checkReport checkFn rep =
+  case rep
+    (ValidEditor v ->
+      case (checkFn v)
+        (Ok v2 -> ValidEditor v2)
+        (Err msg -> InvalidEditor (Cons msg Nil)))
+    (EmptyEditor -> EmptyEditor)
+    (InvalidEditor es -> InvalidEditor es)
+
+adjustErrorChange !hadErr !newHadErr errOpt ch =
+  case errOpt
+    (Some msg -> appendAttrChange (U.SetAttribute "error" (J.JStr msg)) ch)
+    (None -> if hadErr (appendAttrChange (U.DelAttribute "error") ch) ch)
+
+appendAttrChange ac ch =
+  case ch
+    (U.NoChange -> U.ChangeUI (Cons ac Nil) Nil)
+    (U.ReplaceUI ui ->
+      let attrs = U.uiAttrsOf ui,
+          newAttrs = case ac (U.SetAttribute k v -> U.setAttr k v attrs) (U.DelAttribute k -> U.delAttr k attrs) in
+      U.ReplaceUI (U.uiWithAttrs newAttrs ui))
+    (U.ChangeUI as cs -> U.ChangeUI (L.append as (Cons ac Nil)) cs)
+
+withExtraAttributes extraAttrs ed =
+  Editor
+    (\initAttrs optR vst -> edOnReset ed (U.mergeAttrs extraAttrs initAttrs) optR vst)
+    (\eid jv st vst -> edOnEdit ed eid jv st vst)
+    (\optR st vst -> edOnRefresh ed optR st vst)
+    (\st -> edWriteValue ed st)
+
+withLabel lbl ed = withExtraAttributes (U.labelAttr lbl) ed
+
+withTitle ttl ed = withExtraAttributes (U.titleAttr ttl) ed
+
+withHint hnt ed = withExtraAttributes (U.hintAttr hnt) ed
+
+withVariant v ed = withExtraAttributes (U.variantAttr v) ed
+
+viewConstantValue val ed =
+  Editor
+    (\attrs optR vst -> edOnReset ed attrs (Some val) vst)
+    (\eid jv st vst -> edOnEdit ed eid jv st vst)
+    (\optR st vst -> (Ok (EditResult U.NoChange st None), vst))
+    (\st -> edWriteValue ed st)
+
+// == Controls =================================================================
+
+::TextLeafSt = TextLeafSt !raw !errOpt
+
+tlRaw s = case s (TextLeafSt r _ -> r)
+tlErr s = case s (TextLeafSt _ e -> e)
+
+diffErrorAttr oldErr newErr =
+  case newErr
+    (Some msg -> Cons (U.SetAttribute "error" (J.JStr msg)) Nil)
+    (None -> case oldErr (Some _ -> Cons (U.DelAttribute "error") Nil) (None -> Nil))
+
+makeTextChange oldRaw oldErr newRaw newErr =
+  let valCh = if (T.equal oldRaw newRaw) Nil (Cons (U.SetAttribute "value" (J.JStr newRaw)) Nil),
+      errCh = diffErrorAttr oldErr newErr,
+      allCh = L.append valCh errCh in
+  case allCh
+    (Nil -> U.NoChange)
+    (_ -> U.ChangeUI allCh Nil)
+
+// textField: empty string is EmptyEditor (required), non-empty is ValidEditor.
+textField = textFieldWith U.UITextField
+
+textArea = textFieldWith U.UITextArea
+
+textFieldWith uiType =
+  leafEditorToEditor uiType
+    (\optR ->
+      let raw = case optR (None -> "") (Some s -> s) in
+      (U.valueAttr (J.JStr raw), TextLeafSt raw None))
+    (\jsonVal st ->
+      let newRaw = case jsonVal (J.JStr s -> s) (_ -> tlRaw st) in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw None, TextLeafSt newRaw None))
+    (\optR st ->
+      let newRaw = case optR (None -> "") (Some s -> s) in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw None, TextLeafSt newRaw None))
+    (\st ->
+      let raw = tlRaw st in
+      Ok (if (T.isEmpty raw) EmptyEditor (ValidEditor raw)))
+
+// integerField: keeps raw invalid text in EditState & UI, never falls back to stale value.
+integerField =
+  leafEditorToEditor U.UIIntegerField
+    (\optR ->
+      let raw = case optR (None -> "") (Some n -> T.showInt n) in
+      (U.mergeAttrs (U.hintAttr "whole number") (U.valueAttr (J.JStr raw)), TextLeafSt raw None))
+    (\jsonVal st ->
+      let newRaw = case jsonVal (J.JStr s -> s) (J.JInt n -> T.showInt n) (_ -> tlRaw st),
+          newErr = validateIntRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\optR st ->
+      let newRaw = case optR (None -> "") (Some n -> T.showInt n),
+          newErr = validateIntRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\st ->
+      let raw = tlRaw st,
+          trimmed = T.trim raw in
+      if (T.isEmpty trimmed) (Ok EmptyEditor)
+      (case (validateIntRaw raw)
+        (Some msg -> Ok (InvalidEditor (Cons msg Nil)))
+        (None -> Ok (ValidEditor (T.readInt trimmed)))))
+
+validateIntRaw s =
+  let t = T.trim s in
+  if (T.isEmpty t) None
+  (if (Sh.isIntText t) None (Some "whole number required"))
+
+// decimalField: keeps raw invalid text in EditState & UI.
+decimalField =
+  leafEditorToEditor U.UIDecimalField
+    (\optR ->
+      let raw = case optR (None -> "") (Some f -> ftoa f) in
+      (U.mergeAttrs (U.hintAttr "decimal number") (U.valueAttr (J.JStr raw)), TextLeafSt raw None))
+    (\jsonVal st ->
+      let newRaw = case jsonVal (J.JStr s -> s) (J.JFloat f -> ftoa f) (J.JInt n -> T.showInt n) (_ -> tlRaw st),
+          newErr = validateDecRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\optR st ->
+      let newRaw = case optR (None -> "") (Some f -> ftoa f),
+          newErr = validateDecRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\st ->
+      let raw = tlRaw st,
+          trimmed = T.trim raw in
+      if (T.isEmpty trimmed) (Ok EmptyEditor)
+      (case (validateDecRaw raw)
+        (Some msg -> Ok (InvalidEditor (Cons msg Nil)))
+        (None -> Ok (ValidEditor (T.readFloat trimmed)))))
+
+validateDecRaw s =
+  let t = T.trim s in
+  if (T.isEmpty t) None
+  (if (Sh.isNumText t) None (Some "decimal number required"))
+
+// charField: single character required.
+charField =
+  leafEditorToEditor U.UICharField
+    (\optR ->
+      let raw = case optR (None -> "") (Some c -> T.fromChar c) in
+      (U.valueAttr (J.JStr raw), TextLeafSt raw None))
+    (\jsonVal st ->
+      let newRaw = case jsonVal (J.JStr s -> s) (_ -> tlRaw st),
+          newErr = validateCharRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\optR st ->
+      let newRaw = case optR (None -> "") (Some c -> T.fromChar c),
+          newErr = validateCharRaw newRaw in
+      (makeTextChange (tlRaw st) (tlErr st) newRaw newErr, TextLeafSt newRaw newErr))
+    (\st ->
+      let raw = tlRaw st in
+      if (T.isEmpty raw) (Ok EmptyEditor)
+      (if (strlen raw == 1) (Ok (ValidEditor (strat 0 raw)))
+       (Ok (InvalidEditor (Cons "single character required" Nil)))))
+
+validateCharRaw s =
+  if (T.isEmpty s) None
+  (if (strlen s == 1) None (Some "single character required"))
+
+// checkBox: mandatory Bool (defaults to False when None).
+eqBool a b = if a b (if b False True)
+
+checkBox =
+  leafEditorToEditor U.UICheckBox
+    (\optR ->
+      let b = case optR (None -> False) (Some v -> v) in
+      (U.valueAttr (J.JBool b), b))
+    (\jsonVal st ->
+      let b = case jsonVal (J.JBool v -> v) (_ -> st),
+          ch = if (eqBool st b) U.NoChange (U.ChangeUI (Cons (U.SetAttribute "value" (J.JBool b)) Nil) Nil) in
+      (ch, b))
+    (\optR st ->
+      let b = case optR (None -> False) (Some v -> v),
+          ch = if (eqBool st b) U.NoChange (U.ChangeUI (Cons (U.SetAttribute "value" (J.JBool b)) Nil) Nil) in
+      (ch, b))
+    (\st -> Ok (ValidEditor st))
+
+// optionalBoolDropdown: allows EmptyEditor ("no choice") vs True/False.
+optionalBoolDropdown =
+  mapEditorRead (\b -> if b 0 1)
+    (mapEditorWrite (\rep ->
+      case rep
+        (EmptyEditor -> EmptyEditor)
+        (InvalidEditor es -> InvalidEditor es)
+        (ValidEditor idx -> ValidEditor (idx == 0)))
+      (dropdown (Cons "True" (Cons "False" Nil))))
+
+// slider minV maxV
+::SliderSt = SliderSt !valOpt !errOpt
+
+slVal s = case s (SliderSt v _ -> v)
+slErr s = case s (SliderSt _ e -> e)
+
+slider !minV !maxV =
+  leafEditorToEditor U.UISlider
+    (\optR ->
+      let initAttrs = U.mergeAttrs (U.minAttr minV) (U.maxAttr maxV),
+          vAttr = case optR (None -> J.JNull) (Some n -> J.JInt n) in
+      (U.mergeAttrs initAttrs (U.valueAttr vAttr), SliderSt optR None))
+    (\jsonVal st ->
+      let newOpt = case jsonVal (J.JInt n -> Some n) (J.JNull -> None) (_ -> slVal st),
+          newErr = validateSliderRange minV maxV newOpt,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case newOpt (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt newOpt newErr))
+    (\optR st ->
+      let newErr = validateSliderRange minV maxV optR,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case optR (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt optR newErr))
+    (\st ->
+      case (slVal st)
+        (None -> Ok EmptyEditor)
+        (Some n ->
+          if ((n >= minV) /\ (n <= maxV)) (Ok (ValidEditor n))
+          (Ok (InvalidEditor (Cons "value out of range" Nil)))))
+
+validateSliderRange !minV !maxV opt =
+  case opt
+    (None -> None)
+    (Some n -> if ((n >= minV) /\ (n <= maxV)) None (Some "value out of range"))
+
+// dropdown opts: selects an index in [0 .. length opts - 1].
+dropdown opts =
+  let nOpts = L.length opts in
+  leafEditorToEditor U.UIDropdown
+    (\optR ->
+      let vAttr = case optR (None -> J.JNull) (Some idx -> J.JInt idx) in
+      (U.mergeAttrs (U.optionsAttr opts) (U.valueAttr vAttr), SliderSt optR None))
+    (\jsonVal st ->
+      let newOpt = case jsonVal (J.JInt i -> if (i < 0) None (Some i)) (J.JNull -> None) (_ -> slVal st),
+          newErr = validateIdx nOpts newOpt,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case newOpt (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt newOpt newErr))
+    (\optR st ->
+      let newErr = validateIdx nOpts optR,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case optR (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt optR newErr))
+    (\st ->
+      case (slVal st)
+        (None -> Ok EmptyEditor)
+        (Some idx ->
+          if ((idx >= 0) /\ (idx < nOpts)) (Ok (ValidEditor idx))
+          (Ok (InvalidEditor (Cons "invalid selection" Nil)))))
+
+validateIdx !nOpts opt =
+  case opt
+    (None -> None)
+    (Some idx -> if ((idx >= 0) /\ (idx < nOpts)) None (Some "invalid selection"))
+
+// checkGroup opts: selects multiple indices.
+checkGroup opts =
+  leafEditorToEditor U.UICheckGroup
+    (\optR ->
+      let idxs = case optR (None -> Nil) (Some xs -> xs),
+          vAttr = J.JArr (L.map (\i -> J.JInt i) idxs) in
+      (U.mergeAttrs (U.optionsAttr opts) (U.mergeAttrs (U.multipleAttr True) (U.valueAttr vAttr)), idxs))
+    (\jsonVal st ->
+      let newIdxs = case jsonVal (J.JArr xs -> extractIntList xs) (_ -> st),
+          oldJ = J.JArr (L.map (\i -> J.JInt i) st),
+          newJ = J.JArr (L.map (\i -> J.JInt i) newIdxs),
+          ch = if (J.jEq oldJ newJ) U.NoChange (U.ChangeUI (Cons (U.SetAttribute "value" newJ) Nil) Nil) in
+      (ch, newIdxs))
+    (\optR st ->
+      let newIdxs = case optR (None -> Nil) (Some xs -> xs),
+          oldJ = J.JArr (L.map (\i -> J.JInt i) st),
+          newJ = J.JArr (L.map (\i -> J.JInt i) newIdxs),
+          ch = if (J.jEq oldJ newJ) U.NoChange (U.ChangeUI (Cons (U.SetAttribute "value" newJ) Nil) Nil) in
+      (ch, newIdxs))
+    (\st -> Ok (ValidEditor st))
+
+extractIntList xs =
+  case xs
+    (Nil -> Nil)
+    (Cons j rest -> case j (J.JInt i -> Cons i (extractIntList rest)) (_ -> extractIntList rest))
+
+// Read-only views
+viewLeaf uiType toJson =
+  leafEditorToEditor uiType
+    (\optR ->
+      let jv = case optR (None -> J.JStr "") (Some r -> toJson r) in
+      (U.valueAttr jv, (optR, jv)))
+    (\jsonVal st -> (U.NoChange, st))
+    (\optR st ->
+      let !(_, oldJ) = st,
+          newJ = case optR (None -> J.JStr "") (Some r -> toJson r),
+          ch = if (J.jEq oldJ newJ) U.NoChange (U.ChangeUI (Cons (U.SetAttribute "value" newJ) Nil) Nil) in
+      (ch, (optR, newJ)))
+    (\st ->
+      let !(optR, _) = st in
+      case optR (None -> Ok EmptyEditor) (Some r -> Ok (ValidEditor r)))
+
+textView toStr = viewLeaf U.UITextView (\r -> J.JStr (toStr r))
+
+htmlView toStr = viewLeaf U.UIHtmlView (\r -> J.JStr (toStr r))
+
+labelView toStr = viewLeaf U.UILabel (\r -> J.JStr (toStr r))
+
+// customWidget: contract for JS plugins (maps, timelines, Pikaday, SVG).
+::CustomLeafSt = CustomLeafSt !rawJson !report !errOpt
+
+clJson s = case s (CustomLeafSt j _ _ -> j)
+clRep s = case s (CustomLeafSt _ r _ -> r)
+clErr s = case s (CustomLeafSt _ _ e -> e)
+
+customWidget kind extraAttrs encodeVal decodeEvent =
+  leafEditorToEditor (U.UICustom kind)
+    (\optR ->
+      let jv = case optR (None -> J.JNull) (Some r -> encodeVal r),
+          rep = case optR
+                  (None -> EmptyEditor)
+                  (Some _ -> case (decodeEvent jv) (Ok w -> ValidEditor w) (Err m -> InvalidEditor (Cons m Nil))) in
+      (U.mergeAttrs extraAttrs (U.valueAttr jv), CustomLeafSt jv rep None))
+    (\jsonVal st ->
+      let !(rep, newErr) = case (decodeEvent jsonVal)
+                             (Ok w -> (ValidEditor w, None))
+                             (Err msg -> (InvalidEditor (Cons msg Nil), Some msg)),
+          valCh = if (J.jEq (clJson st) jsonVal) Nil (Cons (U.SetAttribute "value" jsonVal) Nil),
+          errCh = diffErrorAttr (clErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), CustomLeafSt jsonVal rep newErr))
+    (\optR st ->
+      let jv = case optR (None -> J.JNull) (Some r -> encodeVal r),
+          !(rep, newErr) = case optR
+                             (None -> (EmptyEditor, None))
+                             (Some _ -> case (decodeEvent jv)
+                                          (Ok w -> (ValidEditor w, None))
+                                          (Err msg -> (InvalidEditor (Cons msg Nil), Some msg))),
+          valCh = if (J.jEq (clJson st) jv) Nil (Cons (U.SetAttribute "value" jv) Nil),
+          errCh = diffErrorAttr (clErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), CustomLeafSt jv rep newErr))
+    (\st -> Ok (clRep st))
+
+// == Containers & compound combinators ========================================
+
+// optionalEditor: toggle checkbox + inner editor (inserted/removed dynamically).
+optionalEditor innerEd =
+  Editor
+    (\initAttrs optOptR vst ->
+      let !(togEid, vst1) = nextEditorId vst,
+          enabled = case optOptR (None -> False) (Some None -> False) (Some (Some _) -> True),
+          togAttrs = U.mergeAttrs (U.editorIdAttr togEid) (U.mergeAttrs (U.optionalAttr True) (U.valueAttr (J.JBool enabled))),
+          togUi = U.uia U.UICheckBox togAttrs in
+      if (enabled == False)
+        (let ui = U.UI U.UIContainer (U.addClass "optional" initAttrs) (Cons togUi Nil),
+             st = CompoundState (Sh.dyn (togEid, False)) Nil in
+         (Ok (ResetResult ui st (Some (ValidEditor None))), vst1))
+        (let innerOpt = case optOptR (Some (Some v) -> Some v) (_ -> None),
+             !(res, vst2) = edOnReset innerEd U.noAttrs innerOpt vst1 in
+         case res
+           (Err e -> (Err e, vst2))
+           (Ok rr ->
+             let ui = U.UI U.UIContainer (U.addClass "optional" initAttrs) (Cons togUi (Cons (rrUi rr) Nil)),
+                 st = CompoundState (Sh.dyn (togEid, True)) (Cons (rrState rr) Nil),
+                 wOpt = optMap wrapOptReport (rrWrite rr) in
+             (Ok (ResetResult ui st wOpt), vst2))))
+    (\targetEid jsonVal st vst ->
+      case st
+        (CompoundState meta childStates ->
+          let !(togEid, enabled) = Sh.dyn meta in
+          if (targetEid == togEid)
+            (let newEnabled = case jsonVal (J.JBool b -> b) (_ -> enabled) in
+             if (eqBool enabled newEnabled)
+               (Ok (Some (EditResult U.NoChange st (optEditorWrite enabled innerEd childStates))), vst)
+               (let togCh = U.AtChild 0 (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "value" (J.JBool newEnabled)) Nil) Nil)) in
+                if newEnabled
+                  (let !(res, vst1) = edOnReset innerEd U.noAttrs None vst in
+                   case res
+                     (Err e -> (Err e, vst1))
+                     (Ok rr ->
+                       let ch = U.ChangeUI Nil (Cons togCh (Cons (U.AtChild 1 (U.InsertChild (rrUi rr))) Nil)),
+                           st1 = CompoundState (Sh.dyn (togEid, True)) (Cons (rrState rr) Nil),
+                           wOpt = optMap wrapOptReport (rrWrite rr) in
+                       (Ok (Some (EditResult ch st1 wOpt)), vst1)))
+                  (let ch = U.ChangeUI Nil (Cons togCh (Cons (U.AtChild 1 U.RemoveChild) Nil)),
+                       st1 = CompoundState (Sh.dyn (togEid, False)) Nil in
+                   (Ok (Some (EditResult ch st1 (Some (ValidEditor None)))), vst))))
+            (if (enabled == False) (Ok None, vst)
+             (case childStates
+               (Nil -> (Ok None, vst))
+               (Cons cSt _ ->
+                 let !(res, vst1) = edOnEdit innerEd targetEid jsonVal cSt vst in
+                 case res
+                   (Err e -> (Err e, vst1))
+                   (Ok None -> (Ok None, vst1))
+                   (Ok (Some er) ->
+                     let ch = U.ChangeUI Nil (Cons (U.AtChild 1 (U.ChangeChild (erChange er))) Nil),
+                         st1 = CompoundState (Sh.dyn (togEid, True)) (Cons (erState er) Nil),
+                         wOpt = optMap wrapOptReport (erWrite er) in
+                     (Ok (Some (EditResult ch st1 wOpt)), vst1))))))
+        (_ -> (Ok None, vst)))
+    (\optOptR st vst ->
+      case st
+        (CompoundState meta childStates ->
+          let !(togEid, enabled) = Sh.dyn meta,
+              newEnabled = case optOptR (None -> False) (Some None -> False) (Some (Some _) -> True) in
+          if (enabled == False /\ newEnabled == False)
+            (Ok (EditResult U.NoChange st (Some (ValidEditor None))), vst)
+          (if (enabled /\ newEnabled)
+            (let innerOpt = case optOptR (Some (Some v) -> Some v) (_ -> None),
+                 cSt = L.head childStates,
+                 !(res, vst1) = edOnRefresh innerEd innerOpt cSt vst in
+             case res
+               (Err e -> (Err e, vst1))
+               (Ok er ->
+                 let ch = U.ChangeUI Nil (Cons (U.AtChild 1 (U.ChangeChild (erChange er))) Nil),
+                     st1 = CompoundState (Sh.dyn (togEid, True)) (Cons (erState er) Nil),
+                     wOpt = optMap wrapOptReport (erWrite er) in
+                 (Ok (EditResult ch st1 wOpt), vst1)))
+          (if newEnabled
+            (let innerOpt = case optOptR (Some (Some v) -> Some v) (_ -> None),
+                 !(res, vst1) = edOnReset innerEd U.noAttrs innerOpt vst in
+             case res
+               (Err e -> (Err e, vst1))
+               (Ok rr ->
+                 let togCh = U.AtChild 0 (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "value" (J.JBool True)) Nil) Nil)),
+                     ch = U.ChangeUI Nil (Cons togCh (Cons (U.AtChild 1 (U.InsertChild (rrUi rr))) Nil)),
+                     st1 = CompoundState (Sh.dyn (togEid, True)) (Cons (rrState rr) Nil),
+                     wOpt = optMap wrapOptReport (rrWrite rr) in
+                 (Ok (EditResult ch st1 wOpt), vst1)))
+            (let togCh = U.AtChild 0 (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "value" (J.JBool False)) Nil) Nil)),
+                 ch = U.ChangeUI Nil (Cons togCh (Cons (U.AtChild 1 U.RemoveChild) Nil)),
+                 st1 = CompoundState (Sh.dyn (togEid, False)) Nil in
+             (Ok (EditResult ch st1 (Some (ValidEditor None))), vst)))))
+        (_ -> (Err "optionalEditor.onRefresh: unexpected EditState", vst)))
+    (\st ->
+      case st
+        (CompoundState meta childStates ->
+          let !(_, enabled) = Sh.dyn meta in
+          if (enabled == False) (Ok (ValidEditor None))
+          (case childStates
+            (Nil -> Err "optionalEditor.writeValue: missing inner state")
+            (Cons cSt _ ->
+              case (edWriteValue innerEd cSt)
+                (Err e -> Err e)
+                (Ok rep -> Ok (wrapOptReport rep)))))
+        (_ -> Err "optionalEditor.writeValue: unexpected EditState"))
+
+wrapOptReport rep =
+  case rep
+    (EmptyEditor -> EmptyEditor)
+    (InvalidEditor es -> InvalidEditor es)
+    (ValidEditor v -> ValidEditor (Some v))
+
+optEditorWrite !enabled innerEd childStates =
+  if (enabled == False) (Some (ValidEditor None))
+  (case childStates
+    (Nil -> None)
+    (Cons cSt _ -> optMap wrapOptReport (resToOpt (edWriteValue innerEd cSt))))
+
+// listEditor: dynamic list with add, remove, move and per-item child edits.
+listEditor itemEd =
+  Editor
+    (\initAttrs optXs vst ->
+      let !(ctrlEid, vst1) = nextEditorId vst,
+          xs = case optXs (None -> Nil) (Some ys -> ys),
+          !(res, vst2) = resetItems itemEd xs vst1 in
+      case res
+        (Err e -> (Err e, vst2))
+        (Ok pair ->
+          let !(uis, sts) = pair,
+              n = L.length uis,
+              attrs = U.mergeAttrs (U.editorIdAttr ctrlEid) (U.setAttr "count" (J.JInt n) (U.addClass "list" initAttrs)),
+              ui = U.UI U.UIList attrs uis,
+              st = CompoundState (Sh.dyn ctrlEid) sts,
+              wOpt = resToOpt (combineListWrites itemEd sts) in
+          (Ok (ResetResult ui st wOpt), vst2)))
+    (\targetEid jsonVal st vst ->
+      case st
+        (CompoundState meta itemSts ->
+          let ctrlEid = Sh.dyn meta in
+          if (targetEid == ctrlEid)
+            (handleListCtrl itemEd ctrlEid jsonVal itemSts vst)
+            (routeListEditClean itemEd ctrlEid targetEid jsonVal itemSts vst))
+        (_ -> (Ok None, vst)))
+    (\optXs st vst ->
+      case st
+        (CompoundState meta itemSts ->
+          let ctrlEid = Sh.dyn meta,
+              xs = case optXs (None -> Nil) (Some ys -> ys),
+              oldLen = L.length itemSts,
+              newLen = L.length xs,
+              !(res, vst1) = refreshItems itemEd xs itemSts 0 vst in
+          case res
+            (Err e -> (Err e, vst1))
+            (Ok pair ->
+              let !(cChanges, newSts) = pair,
+                  aChanges = if (oldLen == newLen) Nil (Cons (U.SetAttribute "count" (J.JInt newLen)) Nil),
+                  ch = case aChanges
+                         (Nil -> case cChanges (Nil -> U.NoChange) (_ -> U.ChangeUI Nil cChanges))
+                         (_ -> U.ChangeUI aChanges cChanges),
+                  st1 = CompoundState (Sh.dyn ctrlEid) newSts,
+                  wOpt = resToOpt (combineListWrites itemEd newSts) in
+              (Ok (EditResult ch st1 wOpt), vst1)))
+        (_ -> (Err "listEditor.onRefresh: unexpected EditState", vst)))
+    (\st ->
+      case st
+        (CompoundState _ itemSts -> combineListWrites itemEd itemSts)
+        (_ -> Err "listEditor.writeValue: unexpected EditState"))
+
+resetItems itemEd xs vst =
+  case xs
+    (Nil -> (Ok (Nil, Nil), vst))
+    (Cons x rest ->
+      let !(res1, vst1) = edOnReset itemEd U.noAttrs (Some x) vst in
+      case res1
+        (Err e -> (Err e, vst1))
+        (Ok rr ->
+          let !(res2, vst2) = resetItems itemEd rest vst1 in
+          case res2
+            (Err e -> (Err e, vst2))
+            (Ok pair ->
+              let !(uis, sts) = pair in
+              (Ok (Cons (rrUi rr) uis, Cons (rrState rr) sts), vst2))))
+
+refreshItems itemEd xs sts !idx vst =
+  case xs
+    (Nil -> (Ok (removeTailChanges sts idx, Nil), vst))
+    (Cons x rest ->
+      case sts
+        (Nil ->
+          let !(res1, vst1) = edOnReset itemEd U.noAttrs (Some x) vst in
+          case res1
+            (Err e -> (Err e, vst1))
+            (Ok rr ->
+              let !(res2, vst2) = refreshItems itemEd rest Nil (idx + 1) vst1 in
+              case res2
+                (Err e -> (Err e, vst2))
+                (Ok pair ->
+                  let !(cs, stTail) = pair in
+                  (Ok (Cons (U.AtChild idx (U.InsertChild (rrUi rr))) cs, Cons (rrState rr) stTail), vst2))))
+        (Cons s sRest ->
+          let !(res1, vst1) = edOnRefresh itemEd (Some x) s vst in
+          case res1
+            (Err e -> (Err e, vst1))
+            (Ok er ->
+              let !(res2, vst2) = refreshItems itemEd rest sRest (idx + 1) vst1 in
+              case res2
+                (Err e -> (Err e, vst2))
+                (Ok pair ->
+                  let !(cs, stTail) = pair,
+                      cs2 = case (erChange er)
+                              (U.NoChange -> cs)
+                              (subCh -> Cons (U.AtChild idx (U.ChangeChild subCh)) cs) in
+                  (Ok (cs2, Cons (erState er) stTail), vst2)))))
+
+removeTailChanges sts !idx =
+  case sts
+    (Nil -> Nil)
+    (Cons _ rest -> Cons (U.AtChild idx U.RemoveChild) (removeTailChanges rest idx))
+
+handleListCtrl itemEd !ctrlEid jsonVal itemSts vst =
+  case (J.jGet "op" jsonVal)
+    (J.JErr _ -> (Ok None, vst))
+    (J.JOk (J.JStr op) ->
+      if (T.equal op "add")
+        (let !(res, vst1) = edOnReset itemEd U.noAttrs None vst in
+         case res
+           (Err e -> (Err e, vst1))
+           (Ok rr ->
+             let idx = L.length itemSts,
+                 newSts = L.append itemSts (Cons (rrState rr) Nil),
+                 newLen = idx + 1,
+                 ch = U.ChangeUI (Cons (U.SetAttribute "count" (J.JInt newLen)) Nil) (Cons (U.AtChild idx (U.InsertChild (rrUi rr))) Nil),
+                 st1 = CompoundState (Sh.dyn ctrlEid) newSts,
+                 wOpt = resToOpt (combineListWrites itemEd newSts) in
+             (Ok (Some (EditResult ch st1 wOpt)), vst1)))
+      (if (T.equal op "remove")
+        (case (J.jGet "index" jsonVal)
+          (J.JOk (J.JInt i) ->
+            let n = L.length itemSts in
+            if ((i < 0) \/ (i >= n)) (Ok None, vst)
+            (let newSts = U.removeAt i itemSts,
+                 ch = U.ChangeUI (Cons (U.SetAttribute "count" (J.JInt (n - 1))) Nil) (Cons (U.AtChild i U.RemoveChild) Nil),
+                 st1 = CompoundState (Sh.dyn ctrlEid) newSts,
+                 wOpt = resToOpt (combineListWrites itemEd newSts) in
+             (Ok (Some (EditResult ch st1 wOpt)), vst)))
+          (_ -> (Ok None, vst)))
+      (if (T.equal op "move")
+        (case (J.jGet "from" jsonVal)
+          (J.JOk (J.JInt fromIdx) ->
+            case (J.jGet "to" jsonVal)
+              (J.JOk (J.JInt toIdx) ->
+                let n = L.length itemSts in
+                if ((fromIdx < 0) \/ (fromIdx >= n) \/ (toIdx < 0) \/ (toIdx >= n) \/ (fromIdx == toIdx))
+                  (Ok None, vst)
+                  (let el = L.nth fromIdx itemSts,
+                       newSts = U.insertAt toIdx el (U.removeAt fromIdx itemSts),
+                       ch = U.ChangeUI Nil (Cons (U.AtChild fromIdx (U.MoveChild toIdx)) Nil),
+                       st1 = CompoundState (Sh.dyn ctrlEid) newSts,
+                       wOpt = resToOpt (combineListWrites itemEd newSts) in
+                   (Ok (Some (EditResult ch st1 wOpt)), vst)))
+              (_ -> (Ok None, vst)))
+          (_ -> (Ok None, vst)))
+      (Ok None, vst))))
+    (J.JOk _ -> (Ok None, vst))
+
+// routeListEditClean handles list item routing while preserving prefix states.
+
+routeListEditClean itemEd !ctrlEid !targetEid jsonVal sts vst =
+  let !(res, vst1) = routeItemEdit itemEd targetEid jsonVal sts 0 vst in
+  case res
+    (Err e -> (Err e, vst1))
+    (Ok None -> (Ok None, vst1))
+    (Ok (Some pair) ->
+      let !(subCh, newSts) = pair,
+          st1 = CompoundState (Sh.dyn ctrlEid) newSts,
+          wOpt = resToOpt (combineListWrites itemEd newSts) in
+      (Ok (Some (EditResult subCh st1 wOpt)), vst1))
+
+routeItemEdit itemEd !targetEid jsonVal sts !idx vst =
+  case sts
+    (Nil -> (Ok None, vst))
+    (Cons s rest ->
+      let !(res, vst1) = edOnEdit itemEd targetEid jsonVal s vst in
+      case res
+        (Err e -> (Err e, vst1))
+        (Ok (Some er) ->
+          let ch = case (erChange er) (U.NoChange -> U.NoChange) (sub -> U.ChangeUI Nil (Cons (U.AtChild idx (U.ChangeChild sub)) Nil)) in
+          (Ok (Some (ch, Cons (erState er) rest)), vst1))
+        (Ok None ->
+          let !(res2, vst2) = routeItemEdit itemEd targetEid jsonVal rest (idx + 1) vst1 in
+          case res2
+            (Err e -> (Err e, vst2))
+            (Ok None -> (Ok None, vst2))
+            (Ok (Some pair) ->
+              let !(ch, rest2) = pair in
+              (Ok (Some (ch, Cons s rest2)), vst2))))
+
+combineListWrites itemEd sts = combineWritesLoop itemEd sts Nil Nil
+
+combineWritesLoop itemEd sts vals errs =
+  case sts
+    (Nil ->
+      case errs
+        (Nil -> Ok (ValidEditor (L.reverse vals)))
+        (_ -> Ok (InvalidEditor errs)))
+    (Cons s rest ->
+      case (edWriteValue itemEd s)
+        (Err e -> Err e)
+        (Ok (InvalidEditor es) -> combineWritesLoop itemEd rest vals (L.append errs es))
+        (Ok EmptyEditor ->
+          case errs
+            (Nil -> combineCheckRestErrs itemEd rest)
+            (_ -> combineWritesLoop itemEd rest vals errs))
+        (Ok (ValidEditor v) -> combineWritesLoop itemEd rest (Cons v vals) errs))
+
+combineCheckRestErrs itemEd sts =
+  case sts
+    (Nil -> Ok EmptyEditor)
+    (Cons s rest ->
+      case (edWriteValue itemEd s)
+        (Err e -> Err e)
+        (Ok (InvalidEditor es) -> Ok (InvalidEditor es))
+        (_ -> combineCheckRestErrs itemEd rest))
+
+// listEditor defined above.
+
+// chooseWithDropdown: lazy branch construction (supports recursive types like Tree).
+// splitFn :: r -> (Int, subR)
+// mkEditor :: Int -> Editor
+chooseWithDropdown labels splitFn mkEditor =
+  let nOpts = L.length labels in
+  Editor
+    (\initAttrs optR vst ->
+      let !(dropEid, vst1) = nextEditorId vst,
+          !(selIdx, subOpt) = case optR (None -> (0 - 1, None)) (Some r -> let !(i, sr) = splitFn r in (i, Some sr)),
+          dropUi = U.uia U.UIDropdown (U.mergeAttrs (U.editorIdAttr dropEid) (U.mergeAttrs (U.optionsAttr labels) (U.valueAttr (if (selIdx < 0) J.JNull (J.JInt selIdx))))) in
+      if (selIdx < 0)
+        (let ui = U.UI U.UIContainer (U.addClass "choose" initAttrs) (Cons dropUi Nil),
+             st = CompoundState (Sh.dyn (dropEid, selIdx)) Nil in
+         (Ok (ResetResult ui st (Some EmptyEditor)), vst1))
+        (let branchEd = mkEditor selIdx,
+             !(res, vst2) = edOnReset branchEd U.noAttrs subOpt vst1 in
+         case res
+           (Err e -> (Err e, vst2))
+           (Ok rr ->
+             let ui = U.UI U.UIContainer (U.addClass "choose" initAttrs) (Cons dropUi (Cons (rrUi rr) Nil)),
+                 st = CompoundState (Sh.dyn (dropEid, selIdx)) (Cons (rrState rr) Nil) in
+             (Ok (ResetResult ui st (rrWrite rr)), vst2))))
+    (\targetEid jsonVal st vst ->
+      case st
+        (CompoundState meta childSts ->
+          let !(dropEid, selIdx) = Sh.dyn meta in
+          if (targetEid == dropEid)
+            (let newIdx = case jsonVal (J.JInt i -> i) (J.JNull -> 0 - 1) (_ -> selIdx) in
+             if ((newIdx >= nOpts) \/ (newIdx < (0 - 1))) (Ok None, vst)
+             (if (newIdx == selIdx) (Ok (Some (EditResult U.NoChange st (chooseWrite mkEditor selIdx childSts))), vst)
+             (let dropCh = U.AtChild 0 (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "value" (if (newIdx < 0) J.JNull (J.JInt newIdx))) Nil) Nil)) in
+              if (newIdx < 0)
+                (let ch = U.ChangeUI Nil (Cons dropCh (Cons (U.AtChild 1 U.RemoveChild) Nil)),
+                     st1 = CompoundState (Sh.dyn (dropEid, newIdx)) Nil in
+                 (Ok (Some (EditResult ch st1 (Some EmptyEditor))), vst))
+                (let branchEd = mkEditor newIdx,
+                     !(res, vst1) = edOnReset branchEd U.noAttrs None vst in
+                 case res
+                   (Err e -> (Err e, vst1))
+                   (Ok rr ->
+                     let childCh = if (selIdx < 0) (U.AtChild 1 (U.InsertChild (rrUi rr))) (U.AtChild 1 (U.ChangeChild (U.ReplaceUI (rrUi rr)))),
+                         ch = U.ChangeUI Nil (Cons dropCh (Cons childCh Nil)),
+                         st1 = CompoundState (Sh.dyn (dropEid, newIdx)) (Cons (rrState rr) Nil) in
+                     (Ok (Some (EditResult ch st1 (rrWrite rr))), vst1))))))
+            (if (selIdx < 0) (Ok None, vst)
+             (case childSts
+               (Nil -> (Ok None, vst))
+               (Cons cSt _ ->
+                 let branchEd = mkEditor selIdx,
+                     !(res, vst1) = edOnEdit branchEd targetEid jsonVal cSt vst in
+                 case res
+                   (Err e -> (Err e, vst1))
+                   (Ok None -> (Ok None, vst1))
+                   (Ok (Some er) ->
+                     let ch = case (erChange er) (U.NoChange -> U.NoChange) (sub -> U.ChangeUI Nil (Cons (U.AtChild 1 (U.ChangeChild sub)) Nil)),
+                         st1 = CompoundState (Sh.dyn (dropEid, selIdx)) (Cons (erState er) Nil) in
+                     (Ok (Some (EditResult ch st1 (erWrite er))), vst1))))))
+        (_ -> (Ok None, vst)))
+    (\optR st vst ->
+      case st
+        (CompoundState meta childSts ->
+          let !(dropEid, selIdx) = Sh.dyn meta,
+              !(newIdx, subOpt) = case optR (None -> (0 - 1, None)) (Some r -> let !(i, sr) = splitFn r in (i, Some sr)) in
+          if (newIdx < 0 /\ selIdx < 0)
+            (Ok (EditResult U.NoChange st (Some EmptyEditor)), vst)
+          (if (newIdx == selIdx)
+            (let branchEd = mkEditor selIdx,
+                 cSt = L.head childSts,
+                 !(res, vst1) = edOnRefresh branchEd subOpt cSt vst in
+             case res
+               (Err e -> (Err e, vst1))
+               (Ok er ->
+                 let ch = case (erChange er) (U.NoChange -> U.NoChange) (sub -> U.ChangeUI Nil (Cons (U.AtChild 1 (U.ChangeChild sub)) Nil)),
+                     st1 = CompoundState (Sh.dyn (dropEid, selIdx)) (Cons (erState er) Nil) in
+                 (Ok (EditResult ch st1 (erWrite er)), vst1)))
+            (let dropCh = U.AtChild 0 (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "value" (if (newIdx < 0) J.JNull (J.JInt newIdx))) Nil) Nil)) in
+             if (newIdx < 0)
+               (let ch = U.ChangeUI Nil (Cons dropCh (Cons (U.AtChild 1 U.RemoveChild) Nil)),
+                    st1 = CompoundState (Sh.dyn (dropEid, newIdx)) Nil in
+                (Ok (EditResult ch st1 (Some EmptyEditor)), vst))
+               (let branchEd = mkEditor newIdx,
+                    !(res, vst1) = edOnReset branchEd U.noAttrs subOpt vst in
+                case res
+                  (Err e -> (Err e, vst1))
+                  (Ok rr ->
+                    let childCh = if (selIdx < 0) (U.AtChild 1 (U.InsertChild (rrUi rr))) (U.AtChild 1 (U.ChangeChild (U.ReplaceUI (rrUi rr)))),
+                        ch = U.ChangeUI Nil (Cons dropCh (Cons childCh Nil)),
+                        st1 = CompoundState (Sh.dyn (dropEid, newIdx)) (Cons (rrState rr) Nil) in
+                    (Ok (EditResult ch st1 (rrWrite rr)), vst1))))))
+        (_ -> (Err "chooseWithDropdown.onRefresh: unexpected EditState", vst)))
+    (\st ->
+      case st
+        (CompoundState meta childSts ->
+          let !(_, selIdx) = Sh.dyn meta in
+          if (selIdx < 0) (Ok EmptyEditor)
+          (case childSts
+            (Nil -> Err "chooseWithDropdown.writeValue: missing child state")
+            (Cons cSt _ -> edWriteValue (mkEditor selIdx) cSt)))
+        (_ -> Err "chooseWithDropdown.writeValue: unexpected EditState"))
+
+chooseWrite mkEditor !selIdx childSts =
+  if (selIdx < 0) (Some EmptyEditor)
+  (case childSts
+    (Nil -> None)
+    (Cons cSt _ -> resToOpt (edWriteValue (mkEditor selIdx) cSt)))
+
+// gridEditor: table choice widget.
+gridEditor cols rowFn eqFn items =
+  let nItems = L.length items in
+  leafEditorToEditor U.UIGrid
+    (\optR ->
+      let idxOpt = case optR (None -> None) (Some r -> findItemIdx eqFn r items 0),
+          vAttr = case idxOpt (None -> J.JNull) (Some i -> J.JInt i),
+          attrs = U.mergeAttrs (U.columnsAttr cols) (U.mergeAttrs (U.rowsAttr (L.map rowFn items)) (U.valueAttr vAttr)) in
+      (attrs, SliderSt idxOpt None))
+    (\jsonVal st ->
+      let newOpt = case jsonVal (J.JInt i -> if (i < 0) None (Some i)) (J.JNull -> None) (_ -> slVal st),
+          newErr = validateIdx nItems newOpt,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case newOpt (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt newOpt newErr))
+    (\optR st ->
+      let newOpt = case optR (None -> None) (Some r -> findItemIdx eqFn r items 0),
+          newErr = validateIdx nItems newOpt,
+          oldJ = case (slVal st) (None -> J.JNull) (Some n -> J.JInt n),
+          newJ = case newOpt (None -> J.JNull) (Some n -> J.JInt n),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (slErr st) newErr,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), SliderSt newOpt newErr))
+    (\st ->
+      case (slVal st)
+        (None -> Ok EmptyEditor)
+        (Some i ->
+          if ((i >= 0) /\ (i < nItems)) (Ok (ValidEditor (L.nth i items)))
+          (Ok (InvalidEditor (Cons "invalid grid row" Nil)))))
+
+findItemIdx eqFn x xs !i =
+  case xs
+    (Nil -> None)
+    (Cons y ys -> if (eqFn x y) (Some i) (findItemIdx eqFn x ys (i + 1)))
+
+// pairEditor: combines two editors into an editor for (a, b).
+pairEditor edA edB =
+  Editor
+    (\initAttrs optPair vst ->
+      let optA = case optPair (None -> None) (Some p -> let !(a, _) = p in Some a),
+          optB = case optPair (None -> None) (Some p -> let !(_, b) = p in Some b),
+          !(resA, vst1) = edOnReset edA U.noAttrs optA vst in
+      case resA
+        (Err e -> (Err e, vst1))
+        (Ok rrA ->
+          let !(resB, vst2) = edOnReset edB U.noAttrs optB vst1 in
+          case resB
+            (Err e -> (Err e, vst2))
+            (Ok rrB ->
+              let ui = U.UI U.UIContainer (U.addClass "pair" initAttrs) (Cons (rrUi rrA) (Cons (rrUi rrB) Nil)),
+                  st = CompoundState (Sh.dyn 0) (Cons (rrState rrA) (Cons (rrState rrB) Nil)),
+                  wOpt = resToOpt (combinePairWrite edA edB (rrState rrA) (rrState rrB)) in
+              (Ok (ResetResult ui st wOpt), vst2))))
+    (\targetEid jsonVal st vst ->
+      case st
+        (CompoundState _ (Cons stA (Cons stB Nil)) ->
+          let !(resA, vst1) = edOnEdit edA targetEid jsonVal stA vst in
+          case resA
+            (Err e -> (Err e, vst1))
+            (Ok (Some erA) ->
+              let ch = case (erChange erA) (U.NoChange -> U.NoChange) (sub -> U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild sub)) Nil)),
+                  st1 = CompoundState (Sh.dyn 0) (Cons (erState erA) (Cons stB Nil)),
+                  wOpt = resToOpt (combinePairWrite edA edB (erState erA) stB) in
+              (Ok (Some (EditResult ch st1 wOpt)), vst1))
+            (Ok None ->
+              let !(resB, vst2) = edOnEdit edB targetEid jsonVal stB vst1 in
+              case resB
+                (Err e -> (Err e, vst2))
+                (Ok None -> (Ok None, vst2))
+                (Ok (Some erB) ->
+                  let ch = case (erChange erB) (U.NoChange -> U.NoChange) (sub -> U.ChangeUI Nil (Cons (U.AtChild 1 (U.ChangeChild sub)) Nil)),
+                      st1 = CompoundState (Sh.dyn 0) (Cons stA (Cons (erState erB) Nil)),
+                      wOpt = resToOpt (combinePairWrite edA edB stA (erState erB)) in
+                  (Ok (Some (EditResult ch st1 wOpt)), vst2))))
+        (_ -> (Ok None, vst)))
+    (\optPair st vst ->
+      case st
+        (CompoundState _ (Cons stA (Cons stB Nil)) ->
+          let optA = case optPair (None -> None) (Some p -> let !(a, _) = p in Some a),
+              optB = case optPair (None -> None) (Some p -> let !(_, b) = p in Some b),
+              !(resA, vst1) = edOnRefresh edA optA stA vst in
+          case resA
+            (Err e -> (Err e, vst1))
+            (Ok erA ->
+              let !(resB, vst2) = edOnRefresh edB optB stB vst1 in
+              case resB
+                (Err e -> (Err e, vst2))
+                (Ok erB ->
+                  let c1 = case (erChange erA) (U.NoChange -> Nil) (sub -> Cons (U.AtChild 0 (U.ChangeChild sub)) Nil),
+                      c2 = case (erChange erB) (U.NoChange -> Nil) (sub -> Cons (U.AtChild 1 (U.ChangeChild sub)) Nil),
+                      cs = L.append c1 c2,
+                      ch = case cs (Nil -> U.NoChange) (_ -> U.ChangeUI Nil cs),
+                      st1 = CompoundState (Sh.dyn 0) (Cons (erState erA) (Cons (erState erB) Nil)),
+                      wOpt = resToOpt (combinePairWrite edA edB (erState erA) (erState erB)) in
+                  (Ok (EditResult ch st1 wOpt), vst2))))
+        (_ -> (Err "pairEditor.onRefresh: unexpected EditState", vst)))
+    (\st ->
+      case st
+        (CompoundState _ (Cons stA (Cons stB Nil)) -> combinePairWrite edA edB stA stB)
+        (_ -> Err "pairEditor.writeValue: unexpected EditState"))
+
+combinePairWrite edA edB stA stB =
+  case (edWriteValue edA stA)
+    (Err e -> Err e)
+    (Ok repA ->
+      case (edWriteValue edB stB)
+        (Err e -> Err e)
+        (Ok repB -> Ok (combineTwoReports (\a b -> (a, b)) repA repB)))
+
+combineTwoReports fn repA repB =
+  case repA
+    (InvalidEditor es1 ->
+      case repB
+        (InvalidEditor es2 -> InvalidEditor (L.append es1 es2))
+        (_ -> InvalidEditor es1))
+    (EmptyEditor ->
+      case repB
+        (InvalidEditor es2 -> InvalidEditor es2)
+        (_ -> EmptyEditor))
+    (ValidEditor a ->
+      case repB
+        (InvalidEditor es2 -> InvalidEditor es2)
+        (EmptyEditor -> EmptyEditor)
+        (ValidEditor b -> ValidEditor (fn a b)))
+
+// == Stateful custom widgets & dynamic grid editor ============================
+
+::StatefulCustomSt = StatefulCustomSt optVal !rawJson !errOpt
+
+scVal s = case s (StatefulCustomSt v _ _ -> v)
+scJson s = case s (StatefulCustomSt _ j _ -> j)
+scErr s = case s (StatefulCustomSt _ _ e -> e)
+
+customStatefulWidget kind extraAttrs encodeVal applyEvent =
+  leafEditorToEditor (U.UICustom kind)
+    (\optR ->
+      let jv = case optR (None -> J.JNull) (Some r -> encodeVal r) in
+      (U.mergeAttrs extraAttrs (U.valueAttr jv), StatefulCustomSt optR jv None))
+    (\jsonVal st ->
+      case (applyEvent jsonVal (scVal st))
+        (Ok newVal ->
+          let newJ = encodeVal newVal,
+              valCh = if (J.jEq (scJson st) newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+              errCh = diffErrorAttr (scErr st) None,
+              allCh = L.append valCh errCh in
+          (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), StatefulCustomSt (Some newVal) newJ None))
+        (Err msg ->
+          let errCh = diffErrorAttr (scErr st) (Some msg) in
+          (case errCh (Nil -> U.NoChange) (_ -> U.ChangeUI errCh Nil), StatefulCustomSt (scVal st) (scJson st) (Some msg))))
+    (\optR st ->
+      let newJ = case optR (None -> J.JNull) (Some r -> encodeVal r),
+          valCh = if (J.jEq (scJson st) newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          errCh = diffErrorAttr (scErr st) None,
+          allCh = L.append valCh errCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), StatefulCustomSt optR newJ None))
+    (\st ->
+      case (scErr st)
+        (Some m -> Ok (InvalidEditor (Cons m Nil)))
+        (None ->
+          case (scVal st)
+            (None -> Ok EmptyEditor)
+            (Some v -> Ok (ValidEditor v))))
+
+// dynamicGridEditor: read value is (items, Opt selectedItem); write value is ValidEditor selectedItem or EmptyEditor.
+::DynGridSt = DynGridSt dgItems !dgRowsJson !dgSelIdx
+
+dgItems s = case s (DynGridSt xs _ _ -> xs)
+dgRows s = case s (DynGridSt _ r _ -> r)
+dgSel s = case s (DynGridSt _ _ i -> i)
+
+rowsToJson rowFn items =
+  J.JArr (L.map (\it -> J.JArr (L.map (\c -> J.JStr c) (rowFn it))) items)
+
+selToIdx eqFn selOpt items =
+  case selOpt
+    (None -> 0 - 1)
+    (Some s -> case (findItemIdx eqFn s items 0) (None -> 0 - 1) (Some i -> i))
+
+dynamicGridEditor cols rowFn eqFn =
+  leafEditorToEditor U.UIGrid
+    (\optPair ->
+      let !(items, selOpt) = case optPair (None -> (Nil, None)) (Some p -> p),
+          rowsJ = rowsToJson rowFn items,
+          idx = selToIdx eqFn selOpt items,
+          vJ = if (idx < 0) J.JNull (J.JInt idx),
+          attrs = U.mergeAttrs (U.columnsAttr cols) (U.mergeAttrs (U.singleAttr "rows" rowsJ) (U.valueAttr vJ)) in
+      (attrs, DynGridSt items rowsJ idx))
+    (\jsonVal st ->
+      let items = dgItems st,
+          n = L.length items,
+          rawIdx = case jsonVal (J.JInt i -> i) (J.JNull -> 0 - 1) (_ -> dgSel st),
+          newIdx = if ((rawIdx >= 0) /\ (rawIdx < n)) rawIdx (0 - 1),
+          oldJ = if (dgSel st < 0) J.JNull (J.JInt (dgSel st)),
+          newJ = if (newIdx < 0) J.JNull (J.JInt newIdx),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil) in
+      (case valCh (Nil -> U.NoChange) (_ -> U.ChangeUI valCh Nil), DynGridSt items (dgRows st) newIdx))
+    (\optPair st ->
+      let !(items, selOpt) = case optPair (None -> (Nil, None)) (Some p -> p),
+          newRowsJ = rowsToJson rowFn items,
+          newIdx = selToIdx eqFn selOpt items,
+          rowsCh = if (J.jEq (dgRows st) newRowsJ) Nil (Cons (U.SetAttribute "rows" newRowsJ) Nil),
+          oldJ = if (dgSel st < 0) J.JNull (J.JInt (dgSel st)),
+          newJ = if (newIdx < 0) J.JNull (J.JInt newIdx),
+          valCh = if (J.jEq oldJ newJ) Nil (Cons (U.SetAttribute "value" newJ) Nil),
+          allCh = L.append rowsCh valCh in
+      (case allCh (Nil -> U.NoChange) (_ -> U.ChangeUI allCh Nil), DynGridSt items newRowsJ newIdx))
+    (\st ->
+      let idx = dgSel st,
+          items = dgItems st in
+      if ((idx >= 0) /\ (idx < L.length items))
+        (Ok (ValidEditor (L.nth idx items)))
+        (Ok EmptyEditor))

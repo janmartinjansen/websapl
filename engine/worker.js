@@ -2529,8 +2529,8 @@ function nbR2wFilterCfp(cfpText, isLib, libCanon, dropPrefixes, dropFuncSet, dro
           fn.startsWith(`__fields_${libCanon}__`) || fn.startsWith(`__alts_${libCanon}__`)) {
         roots.push(fn);
       }
-    } else if (!isDropped(fn) && !/^__(?:lam|pat|zf|ap)\w/.test(fn)) {
-      // opgetilde hulpfuncties (__lam_/__pat_/__zf_/__apN) alleen als iets ze bereikt:
+    } else if (!isDropped(fn) && !/^__(?:lam|let|pat|zf|ap)\w/.test(fn)) {
+      // opgetilde hulpfuncties (__lam_/__let_/__pat_/__zf_/__apN) alleen als iets ze bereikt:
       // de driver tilt ook de lambda's van geïmporteerde bibliotheken op (met een
       // tag per run), en die zitten al in nb_base of de bibliotheekmodule
       roots.push(fn);

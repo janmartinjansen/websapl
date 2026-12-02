@@ -1,0 +1,245 @@
+// experiments/itasks_ui/web_cell.spp -- D.interactive bridge for iTasks-style UIs in WebSapl.
+module IWebCell
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/display.spp" as D
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/layout.spp" as Lay
+
+::list = Nil | Cons !x xs
+
+::ActionKind = ActOnValid | ActAlways | ActDisabled
+
+::ActionSpec = ActionSpec !label !kind
+
+::CellModel = CellModel !editState !vst !layoutSess !lastChange !steps !submitted !prevValid
+
+::CellSpec = CellSpec csRule csActs csEd csShow csInit
+
+::TabSpec = TabSpec !title !editor !optInit
+
+::TabCellModel = TabCellModel !tabStates !vst !layoutSess !lastChange !steps
+
+nl = T.fromChar (chr 10)
+
+// == Single editor notebook cell ==============================================
+
+cell ed showVal =
+  cellWithActions Lay.standardFormLayout (Cons (ActionSpec "Opslaan" ActOnValid) Nil) ed showVal E.None
+
+cellInit ed showVal initVal =
+  cellWithActions Lay.standardFormLayout (Cons (ActionSpec "Opslaan" ActOnValid) Nil) ed showVal (E.Some initVal)
+
+cellWith rule actionLbl ed showVal optInit =
+  let acts = if (T.isEmpty actionLbl) Nil (Cons (ActionSpec actionLbl ActOnValid) Nil) in
+  cellWithActions rule acts ed showVal optInit
+
+cellWithActions rule actionSpecs ed showVal optInit =
+  let initFn = (\_ -> initCellModel rule actionSpecs ed optInit),
+      m0 = initFn 0,
+      spec = CellSpec rule actionSpecs ed showVal optInit in
+  D.interactive m0 (stepCellModel spec) (viewCellModel ed showVal)
+
+initCellModel rule actionSpecs ed optInit =
+  let !(rr, vst1) = case (E.edOnReset ed U.noAttrs optInit E.initVSt)
+                      ((E.Ok r, v) -> (r, v))
+                      ((E.Err m, _) -> error m),
+      st0 = E.rrState rr,
+      validNow = isValidFromWrite ed st0 (E.rrWrite rr),
+      raw0 = wrapWithActions (E.rrUi rr) actionSpecs validNow,
+      sess0 = Lay.initLayout rule raw0 in
+  CellModel st0 vst1 sess0 U.NoChange 0 E.None validNow
+
+wrapWithActions bodyUi actionSpecs !validNow =
+  case actionSpecs
+    (Nil -> bodyUi)
+    (_ -> U.UI U.UIContainer (U.addClass "interact" U.noAttrs) (Cons bodyUi (actionUis actionSpecs validNow)))
+
+actionUis specs !validNow =
+  case specs
+    (Nil -> Nil)
+    (Cons sp rest -> Cons (actionUi sp validNow) (actionUis rest validNow))
+
+actionUi sp !validNow =
+  case sp
+    (ActionSpec lbl kind ->
+      let en = case kind (ActOnValid -> validNow) (ActAlways -> True) (ActDisabled -> False) in
+      U.uia U.UIAction (U.mergeAttrs (U.labelAttr lbl) (U.enabledAttr en)))
+
+isValidFromWrite ed st wOpt =
+  let repRes = case wOpt (E.Some r -> E.Ok r) (E.None -> E.edWriteValue ed st) in
+  case repRes
+    (E.Ok (E.ValidEditor _) -> True)
+    (_ -> False)
+
+stepCellModel spec ev model =
+  case spec
+    (CellSpec rule actionSpecs ed showVal optInit ->
+      case ev
+        (D.Input field payload ->
+          case model
+            (CellModel st vst sess lastCh !steps submitted !prevValid ->
+              if (T.equal field "!action")
+                (if (T.equal payload "Reset")
+                  (initCellModel rule actionSpecs ed optInit)
+                  (case (E.edWriteValue ed st)
+                    (E.Ok (E.ValidEditor v) ->
+                      CellModel st vst sess lastCh steps (E.Some (T.concat [payload, ": ", showVal v])) prevValid)
+                    (_ -> model)))
+                (let eid = T.readInt field,
+                     jv = decodePayload payload in
+                 case (E.edOnEdit ed eid jv st vst)
+                   ((E.Ok (E.Some er), vst1) ->
+                     let newSt = E.erState er,
+                         validNow = isValidFromWrite ed newSt (E.erWrite er),
+                         rawCh = buildRawChange actionSpecs (E.erChange er) prevValid validNow,
+                         !(outCh, newSess) = Lay.stepLayout rawCh sess in
+                     CellModel newSt vst1 newSess outCh (steps + 1) E.None validNow)
+                   (_ -> model))))
+        (_ -> model))
+
+decodePayload payload =
+  case (J.decode payload)
+    (J.JOk j -> j)
+    (J.JErr _ -> J.JStr payload)
+
+buildRawChange actionSpecs bodyCh !prevValid !validNow =
+  case actionSpecs
+    (Nil -> bodyCh)
+    (_ ->
+      let bPart = case bodyCh (U.NoChange -> Nil) (c -> Cons (U.AtChild 0 (U.ChangeChild c)) Nil),
+          aPart = actionDiffs actionSpecs prevValid validNow 1,
+          allParts = L.append bPart aPart in
+      case allParts
+        (Nil -> U.NoChange)
+        (_ -> U.ChangeUI Nil allParts))
+
+actionDiffs specs !prevValid !validNow !idx =
+  case specs
+    (Nil -> Nil)
+    (Cons sp rest ->
+      let tailDiff = actionDiffs rest prevValid validNow (idx + 1) in
+      case sp
+        (ActionSpec _ ActOnValid ->
+          if (eqBool prevValid validNow) tailDiff
+          (Cons (U.AtChild idx (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "enabled" (J.JBool validNow)) Nil) Nil))) tailDiff))
+        (_ -> tailDiff))
+
+eqBool a b = if a b (if b False True)
+
+viewCellModel ed showVal model =
+  case model
+    (CellModel st _ sess lastCh !steps submitted _ ->
+      let repStr = formatReport ed showVal st,
+          subLine = case submitted
+                      (E.None -> "")
+                      (E.Some s -> T.concat ["  |  **Ingediend:** `", s, "`"]),
+          diffStr = U.uiChangeJsonStr lastCh,
+          md = T.concat [
+            "**EditorReport:** ", repStr, subLine, nl, nl,
+            "**Laatste `UIChange` (stap ", T.showInt steps, "):** `", diffStr, "`"
+          ] in
+      D.column (Cons (D.uiTree (T.concat [U.uiJsonStr (Lay.sessionUI sess), nl, diffStr])) (Cons (D.markdown md) Nil)))
+
+formatReport ed showVal st =
+  case (E.edWriteValue ed st)
+    (E.Err m -> T.concat ["`Error: ", m, "`"])
+    (E.Ok E.EmptyEditor -> "`EmptyEditor`")
+    (E.Ok (E.InvalidEditor errs) -> T.concat ["`InvalidEditor [", T.join ", " errs, "]`"])
+    (E.Ok (E.ValidEditor v) -> T.concat ["`ValidEditor (", showVal v, ")`"])
+
+// == Multi-tab cell (UITabSet via Lay.arrangeWithTabs) ========================
+
+tabsCell tabSpecs =
+  let m0 = initTabsModel tabSpecs in
+  D.interactive m0 (stepTabsModel tabSpecs) (viewTabsModel tabSpecs)
+
+initTabsModel tabSpecs =
+  let !(uis, sts, vst1) = resetTabs tabSpecs E.initVSt,
+      raw0 = U.UI U.UIContainer U.noAttrs uis,
+      sess0 = Lay.initLayout Lay.arrangeWithTabs raw0 in
+  TabCellModel sts vst1 sess0 U.NoChange 0
+
+resetTabs specs vst =
+  case specs
+    (Nil -> (Nil, Nil, vst))
+    (Cons sp rest ->
+      case sp
+        (TabSpec ttl ed optInit ->
+          let !(rr, vst1) = case (E.edOnReset ed U.noAttrs optInit vst)
+                              ((E.Ok r, v) -> (r, v))
+                              ((E.Err m, _) -> error m),
+              tabUi = U.UI U.UIPanel (U.titleAttr ttl) (Cons (E.rrUi rr) Nil),
+              !(uis, sts, vst2) = resetTabs rest vst1 in
+          (Cons tabUi uis, Cons (E.rrState rr) sts, vst2)))
+
+stepTabsModel tabSpecs ev model =
+  case ev
+    (D.Input field payload ->
+      case model
+        (TabCellModel sts vst sess lastCh !steps ->
+          let eid = T.readInt field,
+              jv = decodePayload payload,
+              !(res, vst1) = routeTabEdit tabSpecs sts eid jv 0 vst in
+          case res
+            (E.None -> model)
+            (E.Some pair ->
+              let !(rawCh, newSts) = pair,
+                  !(outCh, newSess) = Lay.stepLayout rawCh sess in
+              TabCellModel newSts vst1 newSess outCh (steps + 1))))
+    (_ -> model)
+
+routeTabEdit specs sts !eid jv !idx vst =
+  case specs
+    (Nil -> (E.None, vst))
+    (Cons sp spRest ->
+      case sts
+        (Nil -> (E.None, vst))
+        (Cons st stRest ->
+          case sp
+            (TabSpec _ ed _ ->
+              let !(res, vst1) = E.edOnEdit ed eid jv st vst in
+              case res
+                (E.Ok (E.Some er) ->
+                  let innerCh = case (E.erChange er)
+                                  (U.NoChange -> U.NoChange)
+                                  (c -> U.ChangeUI Nil (Cons (U.AtChild idx (U.ChangeChild (U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild c)) Nil)))) Nil)) in
+                  (E.Some (innerCh, Cons (E.erState er) stRest), vst1))
+                (_ ->
+                  let !(res2, vst2) = routeTabEdit spRest stRest eid jv (idx + 1) vst1 in
+                  case res2
+                    (E.None -> (E.None, vst2))
+                    (E.Some pair ->
+                      let !(ch, rest2) = pair in
+                      (E.Some (ch, Cons st rest2), vst2))))))
+
+viewTabsModel tabSpecs model =
+  case model
+    (TabCellModel sts _ sess lastCh !steps ->
+      let summaries = tabSummaries tabSpecs sts,
+          diffStr = U.uiChangeJsonStr lastCh,
+          md = T.concat [
+            "**Tabbladen:** ", T.join "  ·  " summaries, nl, nl,
+            "**Laatste `UIChange` (stap ", T.showInt steps, "):** `", diffStr, "`"
+          ] in
+      D.column (Cons (D.uiTree (T.concat [U.uiJsonStr (Lay.sessionUI sess), nl, diffStr])) (Cons (D.markdown md) Nil)))
+
+tabSummaries specs sts =
+  case specs
+    (Nil -> Nil)
+    (Cons sp spRest ->
+      case sts
+        (Nil -> Nil)
+        (Cons st stRest ->
+          case sp
+            (TabSpec ttl ed _ ->
+              let status = case (E.edWriteValue ed st)
+                             (E.Ok (E.ValidEditor _) -> "Valid")
+                             (E.Ok (E.InvalidEditor _) -> "Invalid")
+                             (E.Ok E.EmptyEditor -> "Empty")
+                             (E.Err _ -> "Error"),
+                  item = T.concat [ttl, ": `", status, "`"] in
+              Cons item (tabSummaries spRest stRest))))

@@ -1,0 +1,297 @@
+// experiments/itasks_ui/json.spp -- JSON ADT, encoder and decoder for iTasks-style UIs.
+module IJson
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+
+::list = Nil | Cons !x xs
+
+::JField = JField !key !val
+
+::Json = JNull | JBool !b | JInt !n | JFloat !f | JStr !s | JArr items | JObj fields
+
+::JRes = JOk val | JErr !msg
+
+::PRes = POk !val !pos | PErr !msg
+
+::StrRes = StrOk !str !pos | StrErr !msg
+
+::FieldsRes = FieldsOk !fields !pos | FieldsErr !msg
+
+::ItemsRes = ItemsOk !items !pos | ItemsErr !msg
+
+// == Object helpers ===========================================================
+
+jfKey f = case f (JField k v -> k)
+
+jfVal f = case f (JField k v -> v)
+
+jObj fields = JObj fields
+
+jGet key obj =
+  case obj
+    (JObj fs -> jGetIn key fs)
+    (_ -> JErr "jGet: not an object")
+
+jGetIn key fs =
+  case fs
+    (Nil -> JErr (T.append "jGet: missing key " key))
+    (Cons f rest -> if (T.equal (jfKey f) key) (JOk (jfVal f)) (jGetIn key rest))
+
+jHas key obj =
+  case (jGet key obj)
+    (JOk _ -> True)
+    (JErr _ -> False)
+
+jSet key val obj =
+  case obj
+    (JObj fs -> JObj (jSetIn key val fs))
+    (_ -> JObj (Cons (JField key val) Nil))
+
+jSetIn key val fs =
+  case fs
+    (Nil -> Cons (JField key val) Nil)
+    (Cons f rest -> if (T.equal (jfKey f) key) (Cons (JField key val) rest) (Cons f (jSetIn key val rest)))
+
+jDel key obj =
+  case obj
+    (JObj fs -> JObj (jDelIn key fs))
+    (_ -> obj)
+
+jDelIn key fs =
+  case fs
+    (Nil -> Nil)
+    (Cons f rest -> if (T.equal (jfKey f) key) (jDelIn key rest) (Cons f (jDelIn key rest)))
+
+jMerge base over =
+  case base
+    (JObj fs1 -> case over (JObj fs2 -> JObj (jMergeFields fs1 fs2)) (_ -> base))
+    (_ -> base)
+
+jMergeFields acc fs =
+  case fs
+    (Nil -> acc)
+    (Cons f rest -> jMergeFields (jSetIn (jfKey f) (jfVal f) acc) rest)
+
+// == Structural equality ======================================================
+
+jEq a b =
+  case a
+    (JNull -> case b (JNull -> True) (_ -> False))
+    (JBool x -> case b (JBool y -> if x y (if y False True)) (_ -> False))
+    (JInt x -> case b (JInt y -> x == y) (_ -> False))
+    (JFloat x -> case b (JFloat y -> x == y) (_ -> False))
+    (JStr x -> case b (JStr y -> T.equal x y) (_ -> False))
+    (JArr xs -> case b (JArr ys -> jEqArr xs ys) (_ -> False))
+    (JObj fs1 -> case b (JObj fs2 -> jEqObj fs1 fs2) (_ -> False))
+
+jEqArr xs ys =
+  case xs
+    (Nil -> case ys (Nil -> True) (_ -> False))
+    (Cons a as -> case ys (Nil -> False) (Cons b bs -> if (jEq a b) (jEqArr as bs) False))
+
+jEqObj fs1 fs2 = jAllFieldsIn fs1 fs2 /\ jAllKeysIn fs2 fs1
+
+jAllFieldsIn fs1 fs2 =
+  case fs1
+    (Nil -> True)
+    (Cons f rest -> case (jGetIn (jfKey f) fs2) (JOk v -> if (jEq (jfVal f) v) (jAllFieldsIn rest fs2) False) (JErr _ -> False))
+
+jAllKeysIn fs1 fs2 =
+  case fs1
+    (Nil -> True)
+    (Cons f rest -> case (jGetIn (jfKey f) fs2) (JOk _ -> jAllKeysIn rest fs2) (JErr _ -> False))
+
+// == JSON encoder =============================================================
+
+encode j =
+  case j
+    (JNull -> "null")
+    (JBool b -> if b "true" "false")
+    (JInt n -> T.showInt n)
+    (JFloat f -> ftoa f)
+    (JStr s -> jQuote s)
+    (JArr xs -> T.concat ["[", T.join "," (L.map encode xs), "]"])
+    (JObj fs -> T.concat ["{", T.join "," (L.map encodeField fs), "}"])
+
+encodeField f =
+  case f (JField k v -> T.concat [jQuote k, ":", encode v])
+
+jQuote s = T.concat [quoteStr, T.concat (L.map escChar (T.chars s)), quoteStr]
+
+quoteStr = T.fromChar (chr 34)
+
+backslashStr = T.fromChar (chr 92)
+
+escChar !c =
+  if (c == 34) (T.append backslashStr quoteStr)
+  (if (c == 92) (T.append backslashStr backslashStr)
+  (if (c == 8) (T.append backslashStr "b")
+  (if (c == 9) (T.append backslashStr "t")
+  (if (c == 10) (T.append backslashStr "n")
+  (if (c == 12) (T.append backslashStr "f")
+  (if (c == 13) (T.append backslashStr "r")
+  (if (c < 32) (T.append backslashStr (T.append "u00" (hex2 c)))
+  (T.fromChar c))))))))
+
+hex2 !n = T.append (T.fromChar (hexDigit (n / 16))) (T.fromChar (hexDigit (n % 16)))
+
+hexDigit !d = if (d < 10) (48 + d) (87 + d)
+
+// == JSON decoder =============================================================
+
+decode s =
+  let n = strlen s,
+      p0 = skipWs s 0 n in
+  if (p0 >= n) (JErr "empty JSON")
+  (case (parseVal s p0 n)
+    (PErr msg -> JErr msg)
+    (POk v p1 ->
+      let p2 = skipWs s p1 n in
+      if (p2 < n) (JErr "trailing characters after JSON") (JOk v)))
+
+skipWs s !i !n =
+  if (i >= n) i
+  (let c = strat i s in
+   if ((c == 32) \/ (c == 9) \/ (c == 10) \/ (c == 13)) (skipWs s (i + 1) n) i)
+
+parseVal s !i !n =
+  let p = skipWs s i n in
+  if (p >= n) (PErr "unexpected end of JSON")
+  (let c = strat p s in
+   if (c == 34) (parseStrVal s p n)
+   (if (c == 123) (parseObj s p n)
+   (if (c == 91) (parseArr s p n)
+   (if (c == 116) (parseLit s p n "true" (JBool True))
+   (if (c == 102) (parseLit s p n "false" (JBool False))
+   (if (c == 110) (parseLit s p n "null" JNull)
+   (if ((c == 45) \/ ((c >= 48) /\ (c <= 57))) (parseNum s p n)
+   (PErr "unexpected character in JSON"))))))))
+
+parseLit s !p !n lit val =
+  let len = strlen lit in
+  if (p + len > n) (PErr (T.append "expected " lit))
+  (if (T.equal (T.slice p len s) lit) (POk val (p + len)) (PErr (T.append "expected " lit)))
+
+parseStrVal s !p !n =
+  case (parseRawStr s p n)
+    (StrErr msg -> PErr msg)
+    (StrOk str p2 -> POk (JStr str) p2)
+
+parseRawStr s !p !n =
+  if (p >= n) (StrErr "expected string")
+  (if (strat p s != 34) (StrErr "expected quote")
+  (parseStrLoop s (p + 1) n Nil))
+
+parseStrLoop s !i !n acc =
+  if (i >= n) (StrErr "unterminated string")
+  (let c = strat i s in
+   if (c == 34) (StrOk (T.concat (L.reverse acc)) (i + 1))
+   (if (c == 92) (parseEsc s (i + 1) n acc)
+   (if (c < 32) (StrErr "unescaped control character in string")
+   (parseStrLoop s (i + 1) n (Cons (T.fromChar c) acc)))))
+
+parseEsc s !i !n acc =
+  if (i >= n) (StrErr "unterminated escape")
+  (let c = strat i s in
+   if (c == 34) (parseStrLoop s (i + 1) n (Cons quoteStr acc))
+   (if (c == 92) (parseStrLoop s (i + 1) n (Cons backslashStr acc))
+   (if (c == 47) (parseStrLoop s (i + 1) n (Cons "/" acc))
+   (if (c == 98) (parseStrLoop s (i + 1) n (Cons (T.fromChar (chr 8)) acc))
+   (if (c == 102) (parseStrLoop s (i + 1) n (Cons (T.fromChar (chr 12)) acc))
+   (if (c == 110) (parseStrLoop s (i + 1) n (Cons (T.fromChar (chr 10)) acc))
+   (if (c == 114) (parseStrLoop s (i + 1) n (Cons (T.fromChar (chr 13)) acc))
+   (if (c == 116) (parseStrLoop s (i + 1) n (Cons (T.fromChar (chr 9)) acc))
+   (if (c == 117) (parseUnicodeEsc s (i + 1) n acc)
+   (StrErr "unknown escape sequence"))))))))))
+
+parseUnicodeEsc s !i !n acc =
+  if (i + 4 > n) (StrErr "short unicode escape")
+  (let h0 = hexVal (strat i s),
+       h1 = hexVal (strat (i + 1) s),
+       h2 = hexVal (strat (i + 2) s),
+       h3 = hexVal (strat (i + 3) s) in
+   if ((h0 < 0) \/ (h1 < 0) \/ (h2 < 0) \/ (h3 < 0)) (StrErr "invalid hex in unicode escape")
+   (let cp = (((h0 * 16 + h1) * 16 + h2) * 16) + h3 in
+    parseStrLoop s (i + 4) n (Cons (T.fromChar (chr cp)) acc)))
+
+hexVal !c =
+  if ((c >= 48) /\ (c <= 57)) (c - 48)
+  (if ((c >= 65) /\ (c <= 70)) (c - 55)
+  (if ((c >= 97) /\ (c <= 102)) (c - 87)
+  (0 - 1)))
+
+// Number parsing
+parseNum s !p !n =
+  let pSign = if (strat p s == 45) (p + 1) p in
+  if (pSign >= n) (PErr "invalid number")
+  (if (notDigit (strat pSign s)) (PErr "invalid number")
+  (let pInt = skipDigits s pSign n in
+   parseNumFrac s p pInt n))
+
+notDigit !c = (c < 48) \/ (c > 57)
+
+skipDigits s !i !n =
+  if (i >= n) i (if (notDigit (strat i s)) i (skipDigits s (i + 1) n))
+
+parseNumFrac s !start !p !n =
+  if (p < n /\ (strat p s == 46))
+    (if (p + 1 >= n \/ notDigit (strat (p + 1) s))
+      (PErr "invalid fraction in number")
+      (parseNumExp s start (skipDigits s (p + 1) n) n True))
+    (parseNumExp s start p n False)
+
+parseNumExp s !start !p !n !isFloat =
+  if (p < n /\ ((strat p s == 101) \/ (strat p s == 69)))
+    (let p1 = if (p + 1 < n /\ ((strat (p + 1) s == 43) \/ (strat (p + 1) s == 45))) (p + 2) (p + 1) in
+     if (p1 >= n \/ notDigit (strat p1 s))
+       (PErr "invalid exponent in number")
+       (let pEnd = skipDigits s p1 n in
+        POk (JFloat (atof (T.slice start (pEnd - start) s))) pEnd))
+    (let txt = T.slice start (p - start) s in
+     if isFloat (POk (JFloat (atof txt)) p) (POk (JInt (T.readInt txt)) p))
+
+// Array parsing
+parseArr s !p !n =
+  let p1 = skipWs s (p + 1) n in
+  if (p1 >= n) (PErr "unterminated array")
+  (if (strat p1 s == 93) (POk (JArr Nil) (p1 + 1))
+  (case (parseArrItems s p1 n Nil)
+    (ItemsErr msg -> PErr msg)
+    (ItemsOk items p2 -> POk (JArr (L.reverse items)) p2)))
+
+parseArrItems s !i !n acc =
+  case (parseVal s i n)
+    (PErr msg -> ItemsErr msg)
+    (POk v p1 ->
+      let p2 = skipWs s p1 n in
+      if (p2 >= n) (ItemsErr "unterminated array")
+      (let c = strat p2 s in
+       if (c == 93) (ItemsOk (Cons v acc) (p2 + 1))
+       (if (c == 44) (parseArrItems s (p2 + 1) n (Cons v acc))
+       (ItemsErr "expected ',' or ']' in array"))))
+
+// Object parsing
+parseObj s !p !n =
+  let p1 = skipWs s (p + 1) n in
+  if (p1 >= n) (PErr "unterminated object")
+  (if (strat p1 s == 125) (POk (JObj Nil) (p1 + 1))
+  (case (parseObjFields s p1 n Nil)
+    (FieldsErr msg -> PErr msg)
+    (FieldsOk fs p2 -> POk (JObj (L.reverse fs)) p2)))
+
+parseObjFields s !i !n acc =
+  let p0 = skipWs s i n in
+  case (parseRawStr s p0 n)
+    (StrErr msg -> FieldsErr msg)
+    (StrOk key p1 ->
+      let p2 = skipWs s p1 n in
+      if (p2 >= n \/ (strat p2 s != 58)) (FieldsErr "expected ':' after object key")
+      (case (parseVal s (p2 + 1) n)
+        (PErr msg -> FieldsErr msg)
+        (POk val p3 ->
+          let p4 = skipWs s p3 n in
+          if (p4 >= n) (FieldsErr "unterminated object")
+          (let c = strat p4 s in
+           if (c == 125) (FieldsOk (Cons (JField key val) acc) (p4 + 1))
+           (if (c == 44) (parseObjFields s (p4 + 1) n (Cons (JField key val) acc))
+           (FieldsErr "expected ',' or '}' in object"))))))

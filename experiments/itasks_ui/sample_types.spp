@@ -1,0 +1,42 @@
+// experiments/itasks_ui/sample_types.spp -- module types with global editor_Date hook and modular sum type.
+module SampleTypes
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as G
+
+::list = Nil | Cons !x xs
+
+::Date = { !year : Int, !month : Int, !day : Int }
+
+::ModEvent = { !mevTitle : String, !mevWhen : Date }
+
+::Shipping = Standard | Express { !courier : String, !days : Int }
+
+pad2 !n = if (n < 10) (T.append "0" (T.showInt n)) (T.showInt n)
+
+formatDate d = T.concat [T.showInt (year d), "-", pad2 (month d), "-", pad2 (day d)]
+
+parseDate s =
+  let parts = T.split '-' (T.trim s) in
+  case parts
+    (Cons ys (Cons ms (Cons ds Nil)) ->
+      if (Sh.isIntText ys /\ Sh.isIntText ms /\ Sh.isIntText ds)
+        (let y = T.readInt ys,
+             m = T.readInt ms,
+             d = T.readInt ds in
+         if ((m >= 1) /\ (m <= 12) /\ (d >= 1) /\ (d <= 31))
+           (E.Ok (Date y m d))
+           (E.Err "date out of range"))
+        (E.Err "expected YYYY-MM-DD"))
+    (_ -> E.Err "expected YYYY-MM-DD")
+
+// Global hook for Date (automatically picked up by G.gEditor at any depth).
+editor_Date purpose =
+  case purpose
+    (G.ViewValue -> E.textView formatDate)
+    (G.EditValue ->
+      E.withHint "YYYY-MM-DD"
+        (E.mapEditorRead formatDate
+          (E.validateReport parseDate E.textField)))

@@ -1,0 +1,233 @@
+// experiments/itasks_ui/layout.spp -- iTasks-style LayoutRule DSL and incremental LayoutSession.
+module ILayout
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+
+::list = Nil | Cons !x xs
+
+// == Selections ===============================================================
+
+::UISelection = SelectAll
+              | SelectByPath !path
+              | SelectByType !uiType
+              | SelectByClass !cls
+              | SelectByAttribute !key !val
+              | SelectByHasAttribute !key
+              | SelectByDepth !depth
+              | SelectChildren
+              | SelectDescendants
+              | SelectAND !s1 !s2
+              | SelectOR !s1 !s2
+              | SelectNOT !s
+
+intListEq xs ys =
+  case xs
+    (Nil -> case ys (Nil -> True) (_ -> False))
+    (Cons a as -> case ys (Nil -> False) (Cons b bs -> (a == b) /\ intListEq as bs))
+
+notBool b = if b False True
+
+matches sel curPath !relDepth ui =
+  case sel
+    (SelectAll -> True)
+    (SelectByPath p -> intListEq curPath p)
+    (SelectByType t -> U.uiTypeEq (U.uiTypeOf ui) t)
+    (SelectByClass cls -> U.hasClass cls (U.uiAttrsOf ui))
+    (SelectByAttribute k v ->
+      case (U.getAttr k (U.uiAttrsOf ui))
+        (U.AttrSome v2 -> J.jEq v v2)
+        (U.AttrNone -> False))
+    (SelectByHasAttribute k -> U.hasAttr k (U.uiAttrsOf ui))
+    (SelectByDepth d -> relDepth == d)
+    (SelectChildren -> relDepth == 1)
+    (SelectDescendants -> relDepth >= 1)
+    (SelectAND s1 s2 -> matches s1 curPath relDepth ui /\ matches s2 curPath relDepth ui)
+    (SelectOR s1 s2 -> matches s1 curPath relDepth ui \/ matches s2 curPath relDepth ui)
+    (SelectNOT s -> notBool (matches s curPath relDepth ui))
+
+// == Layout rules =============================================================
+
+::LayoutRule = SetUIType !uiType
+             | SetUIAttribute !key !val
+             | DelUIAttribute !key
+             | AddClass !cls
+             | RemoveClass !cls
+             | ModifyUIAttributes fn
+             | WrapUI !uiType
+             | UnwrapUI
+             | HideUI
+             | InsertChildUI !idx !ui
+             | MoveSubUIs !sel !targetPath !idx
+             | LayoutSubUIs !sel !rule
+             | SequenceLayouts rules
+
+applyLayout rule ui = applyLayoutAt rule Nil ui
+
+applyLayoutAt rule curPath ui =
+  case rule
+    (SetUIType t -> U.UI t (U.uiAttrsOf ui) (U.uiChildren ui))
+    (SetUIAttribute k v -> U.uiWithAttrs (U.setAttr k v (U.uiAttrsOf ui)) ui)
+    (DelUIAttribute k -> U.uiWithAttrs (U.delAttr k (U.uiAttrsOf ui)) ui)
+    (AddClass cls -> U.uiWithAttrs (U.addClass cls (U.uiAttrsOf ui)) ui)
+    (RemoveClass cls -> U.uiWithAttrs (U.removeClass cls (U.uiAttrsOf ui)) ui)
+    (ModifyUIAttributes fn -> U.uiWithAttrs (fn (U.uiAttrsOf ui)) ui)
+    (WrapUI t -> U.UI t U.noAttrs (Cons ui Nil))
+    (UnwrapUI ->
+      case (U.uiChildren ui)
+        (Cons c Nil -> c)
+        (_ -> ui))
+    (HideUI -> U.uic U.UIEmpty)
+    (InsertChildUI idx childUi -> U.uiWithChildren (U.insertAt idx childUi (U.uiChildren ui)) ui)
+    (MoveSubUIs sel targetPath idx -> moveSubUIs sel targetPath idx curPath ui)
+    (LayoutSubUIs sel subRule -> layoutSubUIs sel subRule curPath 0 ui)
+    (SequenceLayouts rules -> applySequence rules curPath ui)
+
+applySequence rules curPath ui =
+  case rules
+    (Nil -> ui)
+    (Cons r rest -> applySequence rest curPath (applyLayoutAt r curPath ui))
+
+layoutSubUIs sel subRule curPath !relDepth ui =
+  let children2 = layoutChildren sel subRule curPath (relDepth + 1) (U.uiChildren ui) 0,
+      ui2 = U.uiWithChildren children2 ui in
+  if (matches sel curPath relDepth ui2)
+    (applyLayoutAt subRule curPath ui2)
+    ui2
+
+layoutChildren sel subRule basePath !relDepth cs !idx =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest ->
+      let childPath = L.append basePath (Cons idx Nil),
+          c2 = layoutSubUIs sel subRule childPath relDepth c in
+      Cons c2 (layoutChildren sel subRule basePath relDepth rest (idx + 1)))
+
+// MoveSubUIs: extract all sub-UIs matching `sel`, then insert at `targetPath` at `idx`.
+moveSubUIs sel targetPath !idx basePath ui =
+  let !(extracted, pruned) = extractMatching sel basePath 0 ui in
+  insertAtPath targetPath idx extracted pruned
+
+// Returns (extractedList, remainingUi). Does not extract root itself.
+extractMatching sel curPath !relDepth ui =
+  let !(extCs, remCs) = extractMatchingList sel curPath (relDepth + 1) (U.uiChildren ui) 0 in
+  (extCs, U.uiWithChildren remCs ui)
+
+extractMatchingList sel basePath !relDepth cs !idx =
+  case cs
+    (Nil -> (Nil, Nil))
+    (Cons c rest ->
+      let childPath = L.append basePath (Cons idx Nil) in
+      if (matches sel childPath relDepth c)
+        (let !(extRest, remRest) = extractMatchingList sel basePath relDepth rest (idx + 1) in
+         (Cons c extRest, remRest))
+        (let !(extSub, c2) = extractMatching sel childPath relDepth c,
+             !(extRest, remRest) = extractMatchingList sel basePath relDepth rest (idx + 1) in
+         (L.append extSub extRest, Cons c2 remRest)))
+
+insertAtPath path !idx items ui =
+  case path
+    (Nil -> U.uiWithChildren (insertManyAt idx items (U.uiChildren ui)) ui)
+    (Cons i rest ->
+      U.uiWithChildren (U.mapAt i (\c -> insertAtPath rest idx items c) (U.uiChildren ui)) ui)
+
+insertManyAt !idx items xs =
+  case items
+    (Nil -> xs)
+    (Cons it rest -> insertManyAt (idx + 1) rest (U.insertAt idx it xs))
+
+// == Standard layouts (Layout.StandardForms & Layout.Common) ==================
+
+hideDisabledActions =
+  LayoutSubUIs (SelectAND (SelectByType U.UIAction) (SelectByAttribute "enabled" (J.JBool False))) HideUI
+
+standardFormLayout =
+  SequenceLayouts
+    (Cons (SetUIType U.UIPanel)
+    (Cons (AddClass "form")
+    (Cons (InsertChildUI 0 (U.uic U.UIButtonBar))
+    (Cons (MoveSubUIs (SelectByType U.UIAction) (Cons 0 Nil) 0)
+    (Cons (MoveSubUIs (SelectByPath (Cons 0 Nil)) Nil 9999)
+    Nil)))))
+
+arrangeHorizontal = AddClass "horizontal"
+
+arrangeWithTabs =
+  SequenceLayouts
+    (Cons (SetUIType U.UITabSet)
+    (Cons (LayoutSubUIs SelectChildren (SequenceLayouts (Cons (SetUIType U.UIPanel) (Cons (AddClass "tab") Nil))))
+    Nil))
+
+frameWithTitle title =
+  SequenceLayouts
+    (Cons (WrapUI U.UIPanel)
+    (Cons (SetUIAttribute "title" (J.JStr title))
+    Nil))
+
+arrangeSplitHorizontal sizes =
+  SequenceLayouts
+    (Cons (SetUIType U.UIContainer)
+    (Cons (AddClass "split-h")
+    (Cons (SetUIAttribute "sizes" (J.JArr (L.map U.sizeToJson sizes)))
+    Nil)))
+
+arrangeSplitVertical sizes =
+  SequenceLayouts
+    (Cons (SetUIType U.UIContainer)
+    (Cons (AddClass "split-v")
+    (Cons (SetUIAttribute "sizes" (J.JArr (L.map U.sizeToJson sizes)))
+    Nil)))
+
+arrangeWithSideBar !sidePx =
+  arrangeSplitHorizontal (Cons (U.ExactPx sidePx) (Cons (U.FlexWeight 1) Nil))
+
+arrangeWithHeader !headerPx =
+  arrangeSplitVertical (Cons (U.ExactPx headerPx) (Cons (U.FlexWeight 1) Nil))
+
+arrangeAppShell = AddClass "app-shell"
+
+arrangeToolBar =
+  SequenceLayouts
+    (Cons (SetUIType U.UIToolBar)
+    (Cons (AddClass "app-toolbar")
+    Nil))
+
+frameCompact title =
+  SequenceLayouts
+    (Cons (WrapUI U.UIPanel)
+    (Cons (SetUIAttribute "title" (J.JStr title))
+    (Cons (AddClass "compact")
+    Nil)))
+
+inWindow title =
+  SequenceLayouts
+    (Cons (WrapUI U.UIWindow)
+    (Cons (SetUIAttribute "title" (J.JStr title))
+    (Cons (SetUIAttribute "windowMode" (J.JStr "modal"))
+    Nil)))
+
+inFloatingWindow title =
+  SequenceLayouts
+    (Cons (WrapUI U.UIWindow)
+    (Cons (SetUIAttribute "title" (J.JStr title))
+    (Cons (SetUIAttribute "windowMode" (J.JStr "floating"))
+    Nil)))
+
+// == Incremental LayoutSession (LUI equivalent) ===============================
+
+::LayoutSession = LayoutSession !rule !rawUI !laidOutUI
+
+initLayout rule rawUI = LayoutSession rule rawUI (applyLayout rule rawUI)
+
+sessionUI sess = case sess (LayoutSession _ _ laid -> laid)
+
+sessionRawUI sess = case sess (LayoutSession _ raw _ -> raw)
+
+stepLayout rawChange sess =
+  case sess
+    (LayoutSession rule rawUI laidOutUI ->
+      let newRaw = U.applyUIChange rawChange rawUI,
+          newLaid = applyLayout rule newRaw,
+          outCh = U.diffUI laidOutUI newLaid in
+      (outCh, LayoutSession rule newRaw newLaid))

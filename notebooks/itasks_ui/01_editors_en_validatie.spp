@@ -1,0 +1,35 @@
+//%% [markdown]
+// # 1. Editors, losse `EditState` en validatie
+//
+// In iTasks zijn **editor-staat** (`EditState`) en **waarde** (`EditorReport`) gescheiden:
+//
+// - Een leeg of half ingevuld formulier heeft nog geen waarde (`EmptyEditor`): de knop **Opslaan** blijft uitgeschakeld.
+// - Ongeldige invoer (zoals `abc` in een getalveld) blijft in het invoerveld staan met een foutmelding (`InvalidEditor`), en valt **niet** terug op een oude waarde.
+// - Met `validateReport` voeg je eigen domeinvalidatie toe die meteen de UI bijwerkt via een `UIChange`.
+//
+// Probeer hieronder eerst `abc`, daarna `15`, en daarna `21` in het leeftijdsveld (druk op Enter of verlaat het veld).
+//%%
+import "lib/text.spp" as T
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::Address = { !street : String, !city : String }
+::Customer = { !custName : String, !addr : Address }
+::Order = { !orderId : Int, !customer : Customer }
+
+checkAdult n = if (n >= 18) (E.Ok n) (E.Err "minimaal 18 jaar")
+
+adultAgeEditor = E.withLabel "Leeftijd" (E.withHint "heel getal, minimaal 18" (E.validateReport checkAdult E.integerField))
+//%%
+W.cell adultAgeEditor T.showInt
+//%% [markdown]
+// ## Geneste records (`Order` → `Customer` → `Address`)
+//
+// `GE.gEditorCon` leidt voor elk genest record automatisch sub-editors met leesbare labels (`Order id`, `Cust name`, ...) af. Zolang één veld leeg of ongeldig is, geeft het hele record `EmptyEditor` of `InvalidEditor` terug en blijft **Opslaan** uit.
+//%%
+showOrder o = T.concat ["#", T.showInt (orderId o), " voor ", custName (customer o), " (", street (addr (customer o)), ", ", city (addr (customer o)), ")"]
+
+orderEditor = GE.gEditorCon Nil Order GE.EditValue
+//%%
+W.cell orderEditor showOrder

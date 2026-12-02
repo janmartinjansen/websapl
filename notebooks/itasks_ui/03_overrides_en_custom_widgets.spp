@@ -1,0 +1,85 @@
+//%% [markdown]
+// # 3. Diepe overrides (`gEditor{|Date|}`) en custom widgets
+//
+// In iTasks definieer je één keer een editor voor een domeintype (zoals `Date`), waarna elk record op **elke diepte** die editor gebruikt.
+// Onze `gEditor` ondersteunt twee lagen in vaste voorrang:
+//
+// `lokaal register (Override)  >  globale haak (editor_<Type>)  >  generieke afleiding`
+//
+// Cel 1 gebruikt automatisch `SampleTypes.editor_Date` zonder register; cel 2 overschrijft `Date` lokaal met een `UICustom "pikaday"`-widget.
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/sample_types.spp" as ST
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::list = Nil | Cons !x xs
+
+::ChoiceRow = ChoiceRow !code !naam !prijs
+
+showModEvent ev = T.concat [ST.mevTitle ev, " @ ", ST.formatDate (ST.mevWhen ev)]
+
+pikadayDateEditor purpose =
+  case purpose
+    (GE.ViewValue -> E.textView ST.formatDate)
+    (GE.EditValue ->
+      E.customWidget "pikaday" (U.singleAttr "format" (J.JStr "YYYY-MM-DD"))
+        (\d -> J.JStr (ST.formatDate d))
+        (\j -> case j (J.JStr s -> ST.parseDate s) (_ -> E.Err "verwacht YYYY-MM-DD")))
+
+localReg = [GE.Override "Date" pikadayDateEditor]
+//%%
+W.cell (GE.gEditorCon Nil ST.ModEvent GE.EditValue) showModEvent
+//%% [markdown]
+// ## Cel 2: lokaal register met `UICustom "pikaday"`
+//
+// Dezelfde `ST.ModEvent`, maar nu met `localReg`: op diepte 2 verschijnt de `pikaday`-datumkiezer (met kalender, snelknoppen én vrij invoerveld om ongeldige datums te testen).
+//%%
+W.cell (GE.gEditorCon localReg ST.ModEvent GE.EditValue) showModEvent
+//%% [markdown]
+// ## Cel 3: `slider`, `checkGroup` en `optionalEditor`
+//%%
+prefsEditor =
+  E.pairEditor
+    (E.withLabel "Prioriteit" (E.slider 1 10))
+    (E.pairEditor
+      (E.withLabel "Opties" (E.checkGroup ["Snel", "Verzekerd", "Cadeau"]))
+      (E.withLabel "Toelichting" (GE.optOf Nil Sh.TStr GE.EditValue)))
+
+showPrefs p =
+  let !(prio, rest) = p,
+      !(opts, noteOpt) = rest,
+      noteTxt = case noteOpt (E.None -> "(geen)") (E.Some s -> s) in
+  T.concat ["prio=", T.showInt prio, ", opties=[", T.join "," (L.map T.showInt opts), "], note=", noteTxt]
+//%%
+W.cell prefsEditor showPrefs
+//%% [markdown]
+// ## Cel 4: `gridEditor` en `UICustom "map-pin"`
+//
+// Kies een rij in de tabel of klik een vak op het 10×10-raster aan.
+//%%
+gridRows = [ChoiceRow "A1" "Koffie" 3, ChoiceRow "B2" "Thee" 2, ChoiceRow "C3" "Taart" 5]
+
+rowCode r = case r (ChoiceRow c _ _ -> c)
+rowCols r = case r (ChoiceRow c nm pr -> [c, nm, T.showInt pr])
+
+prodGridEd = E.withLabel "Product" (E.gridEditor ["Code", "Naam", "EUR"] rowCols (\a b -> T.equal (rowCode a) (rowCode b)) gridRows)
+
+pinEd =
+  E.withLabel "Locatie"
+    (E.customWidget "map-pin" U.noAttrs
+      (\p -> let !(x, y) = p in J.JArr [J.JInt x, J.JInt y])
+      (\j -> case j (J.JArr (Cons (J.JInt x) (Cons (J.JInt y) Nil)) -> E.Ok (x, y)) (_ -> E.Err "klik een vak")))
+
+showGridPin p =
+  let !(r, pt) = p,
+      !(x, y) = pt in
+  T.concat [rowCode r, " @ [", T.showInt x, ",", T.showInt y, "]"]
+//%%
+W.cellWith (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.arrangeHorizontal]) "Bevestig" (E.pairEditor prodGridEd pinEd) showGridPin E.None

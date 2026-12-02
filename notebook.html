@@ -123,11 +123,27 @@
     .hs-input { display: flex; gap: 6px; margin-top: 4px; }
     .hs-input input { flex: 1; max-width: 420px; font-family: var(--font-mono); font-size: 13px; padding: 3px 6px; }
     .nb-interactive { display: inline-block; max-width: 100%; cursor: pointer; border-radius: 8px; outline: none; }
+    .nb-interactive:has(.itasks-app-shell) { display: block; width: 100%; }
     .nb-interactive:focus-visible, .nb-interactive:focus { box-shadow: 0 0 0 2px var(--accent, #4a7dff); }
     .nb-interactive-foot { font-size: 11px; color: var(--text-2); font-family: var(--font-mono); margin-top: 2px; min-height: 1em; }
     .nb-interactive-foot.err { color: var(--err, #c0392b); }
     .nb-interactive-foot.wasm { color: var(--accent); }
     .nb-interactive-foot.hot { color: #d97706; }
+    /* Fullscreen app mode (?app=1): full-viewport interactive shell, code hidden */
+    .appmode-back { display: none; position: fixed; right: 12px; bottom: 12px; z-index: 40; font-size: 12px; padding: 4px 10px; opacity: 0.72; }
+    .appmode-back:hover { opacity: 1; }
+    body.appmode .appmode-back { display: inline-flex; align-items: center; gap: 4px; }
+    body.appmode header, body.appmode .add-row, body.appmode .help,
+    body.appmode .gutter, body.appmode .cell-tools, body.appmode .cell-in,
+    body.appmode .nb-interactive-foot, body.appmode .cell.md,
+    body.appmode .cell:not(:has(.itasks-ui)) { display: none; }
+    body.appmode .wrap { max-width: none; padding: 0; margin: 0; height: 100dvh; overflow: hidden; }
+    body.appmode #cells { height: 100%; }
+    body.appmode .cell:has(.itasks-ui) { display: block; margin: 0; height: 100%; }
+    body.appmode .cell-body { border: none; padding: 0; height: 100%; background: transparent; }
+    body.appmode .out { margin: 0; padding: 0; height: 100%; }
+    body.appmode .nb-interactive { display: block; width: 100%; height: 100%; border-radius: 0; cursor: default; }
+    body.appmode .nb-interactive:focus-visible, body.appmode .nb-interactive:focus { box-shadow: none; }
     .add-row { display: flex; gap: 8px; margin-left: 64px; }
     .help { color: var(--muted); font-size: 12px; margin: 30px 0 0 64px; }
     .help code { font-family: var(--font-mono); }
@@ -216,6 +232,15 @@
           <option value="notebooks/task/pool_reflect.spp">A pool, and a value others can see</option>
           <option value="notebooks/task/location.spp">Where a task runs</option>
         </optgroup>
+        <optgroup label="iTasks UI (experiment)">
+          <option value="notebooks/itasks_ui/index.spp">Overzicht: iTasks UI-generatie</option>
+          <option value="notebooks/itasks_ui/01_editors_en_validatie.spp">1. Editors, EditState &amp; validatie</option>
+          <option value="notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp">2. Somtypen, lijsten &amp; recursieve boom</option>
+          <option value="notebooks/itasks_ui/03_overrides_en_custom_widgets.spp">3. Overrides (gEditor{|Date|}) &amp; custom widgets</option>
+          <option value="notebooks/itasks_ui/04_layout_en_diff_inspector.spp">4. Layout-DSL, tabs &amp; UIChange-inspector</option>
+          <option value="notebooks/itasks_ui/05_openstreetmap_en_formulier.spp">5. OpenStreetMap (Leaflet) &amp; formulier</option>
+          <option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR-meldkamer, split + OSM)</option>
+        </optgroup>
         <optgroup label="Presentaties">
           <option value="top2026/presentatie.spp">TOP Software, 26 November 2026 (English, in progress)</option>
           <option value="notebookdemo/presentatie.spp">Notebooks: the Killer App (English)</option>
@@ -241,6 +266,7 @@
       <span class="status" id="status">engine laden…</span>
     </header>
     <div id="banner" class="banner" hidden></div>
+    <button type="button" id="appmode-back" class="appmode-back" title="Schakel terug naar notebook-weergave">← Notebook</button>
     <div class="present-banner" id="present-banner"><span class="pb-l"></span><span class="pb-m"></span><span class="pb-r"></span></div>
     <div class="present-bar">
       <span class="pstatus" id="present-status"></span>
@@ -291,6 +317,7 @@
   <script src="js/graphics_renderer.js?v=20260926_modtag"></script>
   <script src="js/notebook_core.js?v=20261128"></script>
   <script src="js/ui_render.js?v=20261129b"></script>
+  <script src="js/itasks_ui_render.js?v=20261202c"></script>
   <script>
   (function () {
     const NB = window.SaplNotebook;
@@ -342,6 +369,15 @@
         '<option value="notebooks/task/users.spp">Users (C2Sketch)</option>',
         '<option value="notebooks/task/pool_reflect.spp">A pool, and a value others can see</option>',
         '<option value="notebooks/task/location.spp">Where a task runs</option>',
+        '</optgroup>',
+        '<optgroup label="iTasks UI (experiment)">',
+        '<option value="notebooks/itasks_ui/index.spp">Overview: iTasks UI generation</option>',
+        '<option value="notebooks/itasks_ui/01_editors_en_validatie.spp">1. Editors, EditState &amp; validation</option>',
+        '<option value="notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp">2. Sum types, lists &amp; recursive tree</option>',
+        '<option value="notebooks/itasks_ui/03_overrides_en_custom_widgets.spp">3. Overrides (gEditor{|Date|}) &amp; custom widgets</option>',
+        '<option value="notebooks/itasks_ui/04_layout_en_diff_inspector.spp">4. Layout DSL, tabs &amp; UIChange inspector</option>',
+        '<option value="notebooks/itasks_ui/05_openstreetmap_en_formulier.spp">5. OpenStreetMap (Leaflet) &amp; form</option>',
+        '<option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR command center)</option>',
         '</optgroup>',
         '<optgroup label="Presentations">',
         '<option value="top2026/presentatie.spp">TOP Software 2026 Presentation</option>',
@@ -1117,7 +1153,7 @@
         else if (b.kind === "markdown") { const d = document.createElement("div"); d.className = "md-view"; d.innerHTML = marked.parse(b.content); out.appendChild(d); }
         else if (b.kind === "table") out.appendChild(renderTable(b.content));
         else if (b.kind === "form") renderForm(out, c, b);
-        else if (b.kind === "ui") { const d = document.createElement("div"); out.appendChild(d); try { const u = SaplUi.parseBlock(b.content); SaplUi.render(d, u.tree, () => {}, u.layout); } catch (e) { pre("err", "unreadable task UI: " + e.message); } }
+        else if (b.kind === "ui") { const d = document.createElement("div"); out.appendChild(d); try { const u = SaplUi.parseBlock(b.content); if (window.ITasksUi && ITasksUi.isITasksUi(u.tree)) ITasksUi.render(d, u.tree, () => {}, u.layout); else SaplUi.render(d, u.tree, () => {}, u.layout); } catch (e) { pre("err", "unreadable task UI: " + e.message); } }
         else if (b.kind === "graphics") {
           const cv = document.createElement("canvas");
           out.appendChild(cv);
@@ -1212,7 +1248,7 @@
                 part = { kind: b.kind, el: document.createElement("div") };
                 view.appendChild(part.el);
               }
-              try { const u = SaplUi.parseBlock(b.content); SaplUi.render(part.el, u.tree, (field, value) => widgetSend(w, NB.eventLine("input", field, value)), u.layout); }
+              try { const u = SaplUi.parseBlock(b.content); const sendFn = (field, value) => widgetSend(w, NB.eventLine("input", field, value)); if (window.ITasksUi && ITasksUi.isITasksUi(u.tree)) ITasksUi.render(part.el, u.tree, sendFn, u.layout); else SaplUi.render(part.el, u.tree, sendFn, u.layout); }
               catch (e) { part.el.textContent = "unreadable task UI: " + e.message; }
             } else if (b.kind === "form") {
               const f = NB.parseForm(b.content);
@@ -1244,7 +1280,7 @@
       };
       root.addEventListener("click", (e) => {
         // Een klik in een formulier is invoer, geen Click voor het model.
-        if (e.target.closest && e.target.closest(".nb-form, .top-ui")) return;
+        if (e.target.closest && e.target.closest(".nb-form, .top-ui, .itasks-ui")) return;
         root.focus();
         const p = w.point(e);
         widgetSend(w, NB.eventLine("click", p.x.toFixed(4), p.y.toFixed(4)));
@@ -2022,6 +2058,15 @@
     try { stored = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); } catch (_) {}
     // ?nb=pad: dat notebook openen (bv. notebook.html?nb=notebooks/kennismaking.spp).
     const nbParam = new URLSearchParams(location.search).get("nb");
+    const appParam = new URLSearchParams(location.search).get("app") === "1";
+    if (appParam) document.body.classList.add("appmode");
+    const backAppBtn = el("appmode-back");
+    if (backAppBtn) {
+      backAppBtn.addEventListener("click", () => {
+        document.body.classList.toggle("appmode");
+        window.dispatchEvent(new Event("resize"));
+      });
+    }
     if (nbParam) loadExample(nbParam);
     else if (IS_EN) loadExample("notebooks/examples_en.spp");
     else if (stored && stored.text) load(stored.text, stored.fileName);

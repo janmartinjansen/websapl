@@ -1,0 +1,56 @@
+//%% [markdown]
+// # 2. Somtypen, dynamische lijsten en recursieve typen
+//
+// Deze demo laat samengestelde en recursieve datatypen zien met `GE.gEditor`:
+//
+// - **Somtype met genest record** (`Delivery`) én een **gemoduleerd somtype** (`SampleTypes.Shipping` via `sampleTypes____alts_Shipping`).
+// - **Dynamische lijst-editor** (`[Item]`) met toevoegen, verplaatsen (`↑`/`↓`) en verwijderen (`✕`), waarbij elke rij zijn eigen `editorId` behoudt.
+// - **Recursieve boom (`Tree`)** via luie takopbouw in `chooseWithDropdown`: pas bij het kiezen van `Node` worden nieuwe sub-editors aangemaakt.
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/sample_types.spp" as ST
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::list = Nil | Cons !x xs
+
+::Address = { !street : String, !city : String }
+::Delivery = Pickup | Ship { !to : Address, !express : Bool }
+
+::Item = { !itemName : String, !qty : Int }
+
+::Tree = Leaf | Node { !nodeVal : Int, !left : Tree, !right : Tree }
+
+showDelivery d =
+  case d
+    (Pickup -> "Pickup")
+    (Ship a ex -> T.concat ["Ship naar ", street a, ", ", city a, if ex " (express)" ""])
+
+showShipping s =
+  case s
+    (ST.Standard -> "Standard")
+    (ST.Express c d -> T.concat ["Express via ", c, " (", T.showInt d, " dagen)"])
+
+showItems xs = T.join ", " (L.map (\it -> T.concat [itemName it, " x", T.showInt (qty it)]) xs)
+
+showTree tr =
+  case tr
+    (Leaf -> "Leaf")
+    (Node v l r -> T.concat ["Node ", T.showInt v, " (", showTree l, ") (", showTree r, ")"])
+//%%
+W.cell (E.pairEditor (GE.gEditorFor Nil Pickup GE.EditValue) (GE.gEditorFor Nil ST.Standard GE.EditValue)) (\p -> let !(d, s) = p in T.concat [showDelivery d, " | ", showShipping s])
+//%% [markdown]
+// ## Dynamische lijst-editor (`[Item]`)
+//
+// Klik op **+ Toevoegen**, vul meerdere regels in, en verplaats rijen met **↑** / **↓** of verwijder er een met **✕**.
+//%%
+W.cell (GE.gEditor Nil (Sh.TList (Sh.ofCon Item)) GE.EditValue) showItems
+//%% [markdown]
+// ## Luie recursieve boom (`Tree`)
+//
+// Kies **Node** in de dropdown om een tak uit te vouwen; kies **Leaf** om een deelboom af te sluiten.
+//%%
+W.cell (GE.gEditorFor Nil Leaf GE.EditValue) showTree

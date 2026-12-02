@@ -1,0 +1,132 @@
+// experiments/itasks_ui/leaflet.spp -- OpenStreetMap / Leaflet data model and stateful custom widget.
+module ILeaflet
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as G
+
+::list = Nil | Cons !x xs
+
+// == Geospatial types (all field names unique) ===============================
+
+::LatLng = LatLng !lat !lng
+
+llLat p = case p (LatLng la _ -> la)
+llLng p = case p (LatLng _ lo -> lo)
+
+::MapMarker = { !mId : String, !mPos : LatLng, !mLabel : String, !mKind : String, !mInfo : String }
+
+::MapLine = { !lId : String, !lPoints : [LatLng], !lColor : String, !lLabel : String }
+
+::MapCircle = { !cId : String, !cCenter : LatLng, !cRadiusM : Int, !cColor : String, !cLabel : String }
+
+::LeafletMap = { !mapCenter : LatLng, !mapZoom : Int, !mapMarkers : [MapMarker], !mapLines : [MapLine], !mapCircles : [MapCircle], !mapSelectedId : String, !mapLastClick : E.Opt, !mapClickCount : Int }
+
+emptyMap center !zoom =
+  LeafletMap center zoom Nil Nil Nil "" E.None 0
+
+formatLatLng p =
+  T.concat [T.showFixed 4 (llLat p), ", ", T.showFixed 4 (llLng p)]
+
+// == JSON encoding ============================================================
+
+encodeLatLng p =
+  J.JObj (Cons (J.JField "lat" (J.JFloat (T.toF (llLat p)))) (Cons (J.JField "lng" (J.JFloat (T.toF (llLng p)))) Nil))
+
+encodeMarker m =
+  J.JObj (
+    Cons (J.JField "id" (J.JStr (mId m))) (
+    Cons (J.JField "lat" (J.JFloat (T.toF (llLat (mPos m))))) (
+    Cons (J.JField "lng" (J.JFloat (T.toF (llLng (mPos m))))) (
+    Cons (J.JField "label" (J.JStr (mLabel m))) (
+    Cons (J.JField "kind" (J.JStr (mKind m))) (
+    Cons (J.JField "info" (J.JStr (mInfo m))) Nil))))))
+
+encodeLine ln =
+  J.JObj (
+    Cons (J.JField "id" (J.JStr (lId ln))) (
+    Cons (J.JField "points" (J.JArr (L.map encodeLatLng (lPoints ln)))) (
+    Cons (J.JField "color" (J.JStr (lColor ln))) (
+    Cons (J.JField "label" (J.JStr (lLabel ln))) Nil))))
+
+encodeCircle c =
+  J.JObj (
+    Cons (J.JField "id" (J.JStr (cId c))) (
+    Cons (J.JField "lat" (J.JFloat (T.toF (llLat (cCenter c))))) (
+    Cons (J.JField "lng" (J.JFloat (T.toF (llLng (cCenter c))))) (
+    Cons (J.JField "radius" (J.JInt (cRadiusM c))) (
+    Cons (J.JField "color" (J.JStr (cColor c))) (
+    Cons (J.JField "label" (J.JStr (cLabel c))) Nil))))))
+
+encodeMap m =
+  let lc = case (mapLastClick m) (E.None -> J.JNull) (E.Some p -> encodeLatLng p) in
+  J.JObj (
+    Cons (J.JField "center" (encodeLatLng (mapCenter m))) (
+    Cons (J.JField "zoom" (J.JInt (mapZoom m))) (
+    Cons (J.JField "markers" (J.JArr (L.map encodeMarker (mapMarkers m)))) (
+    Cons (J.JField "lines" (J.JArr (L.map encodeLine (mapLines m)))) (
+    Cons (J.JField "circles" (J.JArr (L.map encodeCircle (mapCircles m)))) (
+    Cons (J.JField "selectedId" (J.JStr (mapSelectedId m))) (
+    Cons (J.JField "lastClick" lc) (
+    Cons (J.JField "clickCount" (J.JInt (mapClickCount m))) Nil))))))))
+
+// == Event handling ===========================================================
+
+jNumToFloat j =
+  case j
+    (J.JFloat f -> E.Ok f)
+    (J.JInt n -> E.Ok (itof n))
+    (_ -> E.Err "expected numeric coordinate")
+
+applyMapEvent jv curOpt =
+  let cur = case curOpt (E.Some m -> m) (E.None -> emptyMap (LatLng 52.7 4.7) 9) in
+  case (J.jGet "op" jv)
+    (J.JOk (J.JStr op) ->
+      if (T.equal op "select")
+        (case (J.jGet "id" jv)
+          (J.JOk (J.JStr idStr) ->
+            E.Ok (LeafletMap (mapCenter cur) (mapZoom cur) (mapMarkers cur) (mapLines cur) (mapCircles cur) idStr (mapLastClick cur) (mapClickCount cur)))
+          (_ -> E.Err "missing marker id"))
+      (if (T.equal op "click")
+        (case (J.jGet "lat" jv)
+          (J.JOk latJ ->
+            case (jNumToFloat latJ)
+              (E.Err msg -> E.Err msg)
+              (E.Ok la ->
+                case (J.jGet "lng" jv)
+                  (J.JOk lngJ ->
+                    case (jNumToFloat lngJ)
+                      (E.Err msg -> E.Err msg)
+                      (E.Ok lo ->
+                        E.Ok (LeafletMap (mapCenter cur) (mapZoom cur) (mapMarkers cur) (mapLines cur) (mapCircles cur) (mapSelectedId cur) (E.Some (LatLng la lo)) (mapClickCount cur + 1))))
+                  (_ -> E.Err "missing lng")))
+          (_ -> E.Err "missing lat"))
+      (if (T.equal op "move")
+        (case (J.jGet "lat" jv)
+          (J.JOk latJ ->
+            case (jNumToFloat latJ)
+              (E.Err msg -> E.Err msg)
+              (E.Ok la ->
+                case (J.jGet "lng" jv)
+                  (J.JOk lngJ ->
+                    case (jNumToFloat lngJ)
+                      (E.Err msg -> E.Err msg)
+                      (E.Ok lo ->
+                        let z = case (J.jGet "zoom" jv) (J.JOk (J.JInt zi) -> zi) (_ -> mapZoom cur) in
+                        E.Ok (LeafletMap (LatLng la lo) z (mapMarkers cur) (mapLines cur) (mapCircles cur) (mapSelectedId cur) (mapLastClick cur) (mapClickCount cur))))
+                  (_ -> E.Err "missing lng")))
+          (_ -> E.Err "missing lat"))
+      (E.Err "unknown map event"))))
+    (_ -> E.Err "expected map event object")
+
+// == Editor & gEditor hook ====================================================
+
+leafletEditor extraAttrs =
+  E.customStatefulWidget "leaflet" extraAttrs encodeMap applyMapEvent
+
+editor_LeafletMap purpose =
+  case purpose
+    (G.ViewValue -> leafletEditor (U.singleAttr "interactive" (J.JBool False)))
+    (G.EditValue -> leafletEditor U.noAttrs)

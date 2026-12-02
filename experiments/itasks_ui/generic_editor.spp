@@ -1,0 +1,562 @@
+// experiments/itasks_ui/generic_editor.spp -- iTasks-style generic editor with open overrides.
+module IGenEditor
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+
+::list = Nil | Cons !x xs
+
+::EditorPurpose = EditValue | ViewValue
+
+::Override = Override !typeName editorFn
+
+// == Naming & label helpers ===================================================
+
+lastSep s !i =
+  if (i < 1) (0 - 1)
+  (if ((strat i s == '_') /\ (strat (i + 1) s == '_')) i (lastSep s (i - 1)))
+
+modulePrefix name =
+  let idx = lastSep name (strlen name - 2) in
+  if (idx <= 0) "" (T.slice 0 (idx + 2) name)
+
+moduleBase name =
+  let idx = lastSep name (strlen name - 2) in
+  if (idx <= 0) name (T.slice (idx + 2) (strlen name - idx - 2) name)
+
+moduleHead name =
+  let idx = lastSep name (strlen name - 2) in
+  if (idx <= 0) "" (T.slice 0 idx name)
+
+stripModulePrefix name = stripDotPrefix (moduleBase name)
+
+lastDot s !i =
+  if (i < 0) (0 - 1)
+  (if (strat i s == '.') i (lastDot s (i - 1)))
+
+stripDotPrefix name =
+  let idx = lastDot name (strlen name - 1) in
+  if (idx < 0) name (T.slice (idx + 1) (strlen name - idx - 1) name)
+
+lowerC !c = if ((c >= 'A') /\ (c <= 'Z')) (c + 32) c
+
+upperC !c = if ((c >= 'a') /\ (c <= 'z')) (c - 32) c
+
+isUpperC !c = (c >= 'A') /\ (c <= 'Z')
+
+isLowerC !c = (c >= 'a') /\ (c <= 'z')
+
+lowerFirst s =
+  if (strlen s == 0) s
+  (T.append (T.fromChar (lowerC (strat 0 s))) (T.slice 1 (strlen s - 1) s))
+
+// "firstName" -> "First name", "postal_code" -> "Postal code", "Mod__Person" -> "Person"
+toLabelText rawName =
+  let base = stripModulePrefix rawName,
+      n = strlen base in
+  if (n == 0) ""
+  (T.fromChars (labelChars base 0 n False Nil))
+
+labelChars s !i !n !prevWasLower acc =
+  if (i >= n) (L.reverse acc)
+  (let c = strat i s in
+   if (c == '_')
+     (labelChars s (i + 1) n False (Cons ' ' acc))
+   (if (i == 0)
+     (labelChars s (i + 1) n (isLowerC c) (Cons (upperC c) acc))
+   (if (isUpperC c /\ prevWasLower)
+     (labelChars s (i + 1) n False (Cons (lowerC c) (Cons ' ' acc)))
+   (labelChars s (i + 1) n (isLowerC c) (Cons (lowerC c) acc)))))
+
+// == Module-aware shape resolution ============================================
+
+shapeOfValue v = upgradeShape (Sh.ofValue v)
+
+shapeOfName name = upgradeShape (Sh.ofName name)
+
+shapeOfCon con = upgradeShape (Sh.ofCon con)
+
+upgradeShape ty =
+  case ty
+    (Sh.TSum tn alts -> Sh.TSum tn (resolveSumAlts tn alts))
+    (_ -> ty)
+
+altsModTableName name =
+  let direct = T.append "__alts_" name,
+      dh = lookup direct in
+  if (typeId dh == 4) direct
+  (let idx = lastSep name (strlen name - 2) in
+   if (idx <= 0) direct
+   (T.concat [lowerFirst (T.slice 0 idx name), "____alts_", T.slice (idx + 2) (strlen name - idx - 2) name]))
+
+resolveSumAlts tn fallbackAlts =
+  let tname = altsModTableName tn,
+      h = lookup tname in
+  if (typeId h == 4)
+    (let modPfx = modulePrefix tn,
+         rawStr = Sh.dyn (applyDynamic h Nil) in
+     L.map (parseAltEntry modPfx) (T.split ';' rawStr))
+    fallbackAlts
+
+parseAltEntry modPfx s =
+  case (T.split ',' s)
+    (Nil -> Sh.Alt "" Nil)
+    (Cons c rest ->
+      let fullCon = if (T.isEmpty modPfx \/ T.contains "__" c) c (T.append modPfx c) in
+      Sh.Alt fullCon (parseAltFields modPfx rest))
+
+parseAltFields modPfx ws =
+  case ws
+    (Nil -> Nil)
+    (Cons fn r1 ->
+      case r1
+        (Nil -> Nil)
+        (Cons tyStr r2 ->
+          let fty = if (T.equal tyStr "?") (Sh.TUnknown "") (parseTyInMod modPfx tyStr) in
+          Cons (Sh.Field fn fty) (parseAltFields modPfx r2)))
+
+parseTyInMod modPfx tyStr =
+  let ty = Sh.parseTy tyStr in
+  case ty
+    (Sh.TUnknown n ->
+      if (T.isEmpty modPfx \/ T.contains "__" tyStr) ty
+      (upgradeShape (Sh.parseTy (T.append modPfx tyStr))))
+    (Sh.TList elem -> Sh.TList (upgradeListElem modPfx elem))
+    (_ -> upgradeShape ty)
+
+upgradeListElem modPfx elem =
+  case elem
+    (Sh.TUnknown n ->
+      if (T.isEmpty modPfx \/ T.contains "__" n) elem
+      (upgradeShape (Sh.ofName (T.append modPfx n))))
+    (_ -> upgradeShape elem)
+
+resolveFieldTy modPfx f =
+  let fty = Sh.fieldTy f in
+  case fty
+    (Sh.TUnknown n ->
+      if (T.isEmpty n \/ T.isEmpty modPfx \/ T.contains "__" n) fty
+      (upgradeShape (Sh.ofName (T.append modPfx n))))
+    (Sh.TList elem -> Sh.TList (upgradeListElem modPfx elem))
+    (_ -> upgradeShape fty)
+
+// == Open override resolution (local register > global editor_ hook) ==========
+
+findOverride name reg =
+  let base = stripModulePrefix name in
+  findOverrideIn name base reg
+
+findOverrideIn full base reg =
+  case reg
+    (Nil -> E.None)
+    (Cons ov rest ->
+      case ov
+        (Override tn fn ->
+          if (T.equal tn full \/ T.equal tn base) (E.Some fn) (findOverrideIn full base rest)))
+
+lookupEditorHook name =
+  let directName = T.append "editor_" name,
+      fn1 = lookup directName in
+  if (typeId fn1 == 4) (E.Some fn1)
+  (let mh = moduleHead name,
+       mb = moduleBase name,
+       modRes = if (T.isEmpty mh) E.None
+                (let modHookName = T.concat [lowerFirst mh, "__editor_", mb],
+                     fn2 = lookup modHookName in
+                 if (typeId fn2 == 4) (E.Some fn2)
+                 (let baseHookName = T.append "editor_" mb,
+                      fn3 = lookup baseHookName in
+                  if (typeId fn3 == 4) (E.Some fn3) E.None)) in
+   case modRes
+     (E.Some _ -> modRes)
+     (E.None ->
+       let dotBase = stripDotPrefix name in
+       if (T.equal dotBase name) E.None
+       (let fn4 = lookup (T.append "editor_" dotBase) in
+        if (typeId fn4 == 4) (E.Some fn4) E.None)))
+
+lookupOverrideOrHook reg name purpose =
+  case (findOverride name reg)
+    (E.Some fn -> E.Some (fn purpose))
+    (E.None ->
+      case (lookupEditorHook name)
+        (E.Some hookFn -> E.Some (hookFn purpose))
+        (E.None -> E.None))
+
+// == gEditor ==================================================================
+
+gEditor reg ty purpose =
+  case ty
+    (Sh.TInt ->
+      case purpose
+        (EditValue -> E.integerField)
+        (ViewValue -> E.textView T.showInt))
+    (Sh.TFloat ->
+      case purpose
+        (EditValue -> E.decimalField)
+        (ViewValue -> E.textView (\f -> ftoa f)))
+    (Sh.TStr ->
+      case purpose
+        (EditValue -> E.textField)
+        (ViewValue -> E.textView (\s -> s)))
+    (Sh.TChar ->
+      case purpose
+        (EditValue -> E.charField)
+        (ViewValue -> E.textView T.fromChar))
+    (Sh.TBool ->
+      case purpose
+        (EditValue -> E.checkBox)
+        (ViewValue -> E.textView (\b -> if b "True" "False")))
+    (Sh.TList elemTy ->
+      case purpose
+        (EditValue -> E.listEditor (gEditor reg elemTy EditValue))
+        (ViewValue -> viewListEditor (gEditor reg elemTy ViewValue)))
+    (Sh.TRec name fields ->
+      case (lookupOverrideOrHook reg name purpose)
+        (E.Some ed -> ed)
+        (E.None -> recordEditor reg name fields purpose))
+    (Sh.TSum name alts ->
+      case (lookupOverrideOrHook reg name purpose)
+        (E.Some ed -> ed)
+        (E.None -> sumEditor reg name alts purpose))
+    (Sh.TUnknown name ->
+      if (T.isEmpty name)
+        (E.textView (\v -> Sh.showAs ty v))
+        (case (lookupOverrideOrHook reg name purpose)
+          (E.Some ed -> ed)
+          (E.None -> E.textView (\v -> Sh.showAs ty v))))
+
+gEditorFor reg v purpose = gEditor reg (shapeOfValue v) purpose
+
+gEditorCon reg con purpose = gEditor reg (shapeOfCon con) purpose
+
+// Helpers for parametric types not yet tracked by preprocess/records.cfp
+optOf reg innerTy purpose =
+  case purpose
+    (EditValue ->
+      let innerEd = case innerTy (Sh.TBool -> E.optionalBoolDropdown) (_ -> gEditor reg innerTy EditValue) in
+      E.optionalEditor innerEd)
+    (ViewValue ->
+      E.textView (\opt -> case opt (E.None -> "(none)") (E.Some v -> Sh.showAs innerTy v)))
+
+pairOf reg tyA tyB purpose = E.pairEditor (gEditor reg tyA purpose) (gEditor reg tyB purpose)
+
+// == Read-only list view ======================================================
+
+viewListEditor itemEd =
+  E.Editor
+    (\initAttrs optXs vst ->
+      let xs = case optXs (E.None -> Nil) (E.Some ys -> ys),
+          !(res, vst1) = resetViewItems itemEd xs vst in
+      case res
+        (E.Err e -> (E.Err e, vst1))
+        (E.Ok pair ->
+          let !(uis, sts) = pair,
+              ui = U.UI U.UIList (U.addClass "list-view" initAttrs) uis,
+              st = E.CompoundState (Sh.dyn 0) sts,
+              wOpt = case optXs (E.None -> E.Some E.EmptyEditor) (E.Some ys -> E.Some (E.ValidEditor ys)) in
+          (E.Ok (E.ResetResult ui st wOpt), vst1)))
+    (\eid jv st vst -> (E.Ok E.None, vst))
+    (\optXs st vst ->
+      case st
+        (E.CompoundState _ sts ->
+          let xs = case optXs (E.None -> Nil) (E.Some ys -> ys),
+              !(res, vst1) = refreshViewItems itemEd xs sts 0 vst in
+          case res
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok pair ->
+              let !(cCh, newSts) = pair,
+                  ch = case cCh (Nil -> U.NoChange) (_ -> U.ChangeUI Nil cCh),
+                  st1 = E.CompoundState (Sh.dyn 0) newSts,
+                  wOpt = case optXs (E.None -> E.Some E.EmptyEditor) (E.Some ys -> E.Some (E.ValidEditor ys)) in
+              (E.Ok (E.EditResult ch st1 wOpt), vst1)))
+        (_ -> (E.Err "viewListEditor.onRefresh: unexpected state", vst)))
+    (\st -> E.Ok E.EmptyEditor)
+
+resetViewItems itemEd xs vst =
+  case xs
+    (Nil -> (E.Ok (Nil, Nil), vst))
+    (Cons x rest ->
+      let !(res1, vst1) = E.edOnReset itemEd U.noAttrs (E.Some x) vst in
+      case res1
+        (E.Err e -> (E.Err e, vst1))
+        (E.Ok rr ->
+          let !(res2, vst2) = resetViewItems itemEd rest vst1 in
+          case res2
+            (E.Err e -> (E.Err e, vst2))
+            (E.Ok pair ->
+              let !(uis, sts) = pair in
+              (E.Ok (Cons (E.rrUi rr) uis, Cons (E.rrState rr) sts), vst2))))
+
+refreshViewItems itemEd xs sts !idx vst =
+  case xs
+    (Nil -> (E.Ok (removeViewTail sts idx, Nil), vst))
+    (Cons x rest ->
+      case sts
+        (Nil ->
+          let !(res1, vst1) = E.edOnReset itemEd U.noAttrs (E.Some x) vst in
+          case res1
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok rr ->
+              let !(res2, vst2) = refreshViewItems itemEd rest Nil (idx + 1) vst1 in
+              case res2
+                (E.Err e -> (E.Err e, vst2))
+                (E.Ok pair ->
+                  let !(cs, stTail) = pair in
+                  (E.Ok (Cons (U.AtChild idx (U.InsertChild (E.rrUi rr))) cs, Cons (E.rrState rr) stTail), vst2))))
+        (Cons s sRest ->
+          let !(res1, vst1) = E.edOnRefresh itemEd (E.Some x) s vst in
+          case res1
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok er ->
+              let !(res2, vst2) = refreshViewItems itemEd rest sRest (idx + 1) vst1 in
+              case res2
+                (E.Err e -> (E.Err e, vst2))
+                (E.Ok pair ->
+                  let !(cs, stTail) = pair,
+                      cs2 = case (E.erChange er)
+                              (U.NoChange -> cs)
+                              (sub -> Cons (U.AtChild idx (U.ChangeChild sub)) cs) in
+                  (E.Ok (cs2, Cons (E.erState er) stTail), vst2)))))
+
+removeViewTail sts !idx =
+  case sts
+    (Nil -> Nil)
+    (Cons _ rest -> Cons (U.AtChild idx U.RemoveChild) (removeViewTail rest idx))
+
+// == Record editor (lazy field construction) ==================================
+
+recordEditor reg name fields purpose =
+  let modPfx = modulePrefix name in
+  compoundFieldsEditor reg name modPfx fields purpose
+
+// Shared between records and sum-type constructor field lists.
+// Constructs a value via `Sh.make (lookup conName) vals`.
+compoundFieldsEditor reg conName modPfx fields purpose =
+  E.Editor
+    (\initAttrs optVal vst ->
+      let eds = buildFieldEditors reg modPfx fields purpose 0,
+          optVals = extractFieldOpts optVal fields 0,
+          !(res, vst1) = resetFieldEditors eds optVals vst in
+      case res
+        (E.Err e -> (E.Err e, vst1))
+        (E.Ok pair ->
+          let !(uis, sts) = pair,
+              attrs = U.mergeAttrs (U.labelAttr (toLabelText conName)) (U.addClass "record" initAttrs),
+              ui = U.UI U.UIContainer attrs uis,
+              st = E.CompoundState (Sh.dyn 0) sts,
+              wOpt = E.resToOpt (combineCompoundWrite conName eds sts) in
+          (E.Ok (E.ResetResult ui st wOpt), vst1)))
+    (\targetEid jsonVal st vst ->
+      case st
+        (E.CompoundState _ sts ->
+          let eds = buildFieldEditors reg modPfx fields purpose 0,
+              !(res, vst1) = routeFieldEdit eds targetEid jsonVal sts 0 vst in
+          case res
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok E.None -> (E.Ok E.None, vst1))
+            (E.Ok (E.Some pair) ->
+              let !(ch, newSts) = pair,
+                  st1 = E.CompoundState (Sh.dyn 0) newSts,
+                  wOpt = E.resToOpt (combineCompoundWrite conName eds newSts) in
+              (E.Ok (E.Some (E.EditResult ch st1 wOpt)), vst1)))
+        (_ -> (E.Ok E.None, vst)))
+    (\optVal st vst ->
+      case st
+        (E.CompoundState _ sts ->
+          let eds = buildFieldEditors reg modPfx fields purpose 0,
+              optVals = extractFieldOpts optVal fields 0,
+              !(res, vst1) = refreshFieldEditors eds optVals sts 0 vst in
+          case res
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok pair ->
+              let !(cChanges, newSts) = pair,
+                  ch = case cChanges (Nil -> U.NoChange) (_ -> U.ChangeUI Nil cChanges),
+                  st1 = E.CompoundState (Sh.dyn 0) newSts,
+                  wOpt = E.resToOpt (combineCompoundWrite conName eds newSts) in
+              (E.Ok (E.EditResult ch st1 wOpt), vst1)))
+        (_ -> (E.Err "recordEditor.onRefresh: unexpected EditState", vst)))
+    (\st ->
+      case st
+        (E.CompoundState _ sts ->
+          let eds = buildFieldEditors reg modPfx fields purpose 0 in
+          combineCompoundWrite conName eds sts)
+        (_ -> E.Err "recordEditor.writeValue: unexpected EditState"))
+
+buildFieldEditors reg modPfx fields purpose !i =
+  case fields
+    (Nil -> Nil)
+    (Cons f rest ->
+      let fname = Sh.fieldName f,
+          lbl = if (T.isEmpty fname) (T.append "Field " (T.showInt i)) (toLabelText fname),
+          fty = resolveFieldTy modPfx f,
+          ed = E.withLabel lbl (gEditor reg fty purpose) in
+      Cons ed (buildFieldEditors reg modPfx rest purpose (i + 1)))
+
+extractFieldOpts optVal fields !i =
+  case fields
+    (Nil -> Nil)
+    (Cons _ rest ->
+      let vOpt = case optVal (E.None -> E.None) (E.Some v -> E.Some (getField v i)) in
+      Cons vOpt (extractFieldOpts optVal rest (i + 1)))
+
+resetFieldEditors eds optVals vst =
+  case eds
+    (Nil -> (E.Ok (Nil, Nil), vst))
+    (Cons ed edRest ->
+      case optVals
+        (Nil -> (E.Ok (Nil, Nil), vst))
+        (Cons o oRest ->
+          let !(res1, vst1) = E.edOnReset ed U.noAttrs o vst in
+          case res1
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok rr ->
+              let !(res2, vst2) = resetFieldEditors edRest oRest vst1 in
+              case res2
+                (E.Err e -> (E.Err e, vst2))
+                (E.Ok pair ->
+                  let !(uis, sts) = pair in
+                  (E.Ok (Cons (E.rrUi rr) uis, Cons (E.rrState rr) sts), vst2)))))
+
+routeFieldEdit eds !targetEid jsonVal sts !idx vst =
+  case eds
+    (Nil -> (E.Ok E.None, vst))
+    (Cons ed edRest ->
+      case sts
+        (Nil -> (E.Ok E.None, vst))
+        (Cons s sRest ->
+          let !(res1, vst1) = E.edOnEdit ed targetEid jsonVal s vst in
+          case res1
+            (E.Err e -> (E.Err e, vst1))
+            (E.Ok (E.Some er) ->
+              let ch = case (E.erChange er)
+                         (U.NoChange -> U.NoChange)
+                         (sub -> U.ChangeUI Nil (Cons (U.AtChild idx (U.ChangeChild sub)) Nil)) in
+              (E.Ok (E.Some (ch, Cons (E.erState er) sRest)), vst1))
+            (E.Ok E.None ->
+              let !(res2, vst2) = routeFieldEdit edRest targetEid jsonVal sRest (idx + 1) vst1 in
+              case res2
+                (E.Err e -> (E.Err e, vst2))
+                (E.Ok E.None -> (E.Ok E.None, vst2))
+                (E.Ok (E.Some pair) ->
+                  let !(ch, rest2) = pair in
+                  (E.Ok (E.Some (ch, Cons s rest2)), vst2)))))
+
+refreshFieldEditors eds optVals sts !idx vst =
+  case eds
+    (Nil -> (E.Ok (Nil, Nil), vst))
+    (Cons ed edRest ->
+      case optVals
+        (Nil -> (E.Ok (Nil, Nil), vst))
+        (Cons o oRest ->
+          case sts
+            (Nil -> (E.Ok (Nil, Nil), vst))
+            (Cons s sRest ->
+              let !(res1, vst1) = E.edOnRefresh ed o s vst in
+              case res1
+                (E.Err e -> (E.Err e, vst1))
+                (E.Ok er ->
+                  let !(res2, vst2) = refreshFieldEditors edRest oRest sRest (idx + 1) vst1 in
+                  case res2
+                    (E.Err e -> (E.Err e, vst2))
+                    (E.Ok pair ->
+                      let !(cs, stTail) = pair,
+                          cs2 = case (E.erChange er)
+                                  (U.NoChange -> cs)
+                                  (sub -> Cons (U.AtChild idx (U.ChangeChild sub)) cs) in
+                      (E.Ok (cs2, Cons (E.erState er) stTail), vst2))))))
+
+combineCompoundWrite conName eds sts = combineFieldsLoop conName eds sts Nil Nil
+
+combineFieldsLoop conName eds sts vals errs =
+  case eds
+    (Nil ->
+      case errs
+        (Nil ->
+          let conFn = lookup conName,
+              built = Sh.make conFn (L.reverse vals) in
+          E.Ok (E.ValidEditor built))
+        (_ -> E.Ok (E.InvalidEditor errs)))
+    (Cons ed edRest ->
+      case sts
+        (Nil -> E.Err "combineCompoundWrite: state length mismatch")
+        (Cons s sRest ->
+          case (E.edWriteValue ed s)
+            (E.Err e -> E.Err e)
+            (E.Ok (E.InvalidEditor es) -> combineFieldsLoop conName edRest sRest vals (L.append errs es))
+            (E.Ok E.EmptyEditor ->
+              case errs
+                (Nil -> combineCheckRestFieldErrs edRest sRest)
+                (_ -> combineFieldsLoop conName edRest sRest vals errs))
+            (E.Ok (E.ValidEditor v) -> combineFieldsLoop conName edRest sRest (Cons v vals) errs)))
+
+combineCheckRestFieldErrs eds sts =
+  case eds
+    (Nil -> E.Ok E.EmptyEditor)
+    (Cons ed edRest ->
+      case sts
+        (Nil -> E.Ok E.EmptyEditor)
+        (Cons s sRest ->
+          case (E.edWriteValue ed s)
+            (E.Err e -> E.Err e)
+            (E.Ok (E.InvalidEditor es) -> E.Ok (E.InvalidEditor es))
+            (_ -> combineCheckRestFieldErrs edRest sRest)))
+
+// == Sum type editor (pure enum + general ADT via chooseWithDropdown) =========
+
+sumEditor reg name alts purpose =
+  let resolvedAlts = resolveSumAlts name alts,
+      modPfx = modulePrefix name in
+  case purpose
+    (ViewValue -> E.textView (\v -> Sh.showAs (Sh.TSum name resolvedAlts) v))
+    (EditValue ->
+      if (allNullary resolvedAlts)
+        (enumEditor resolvedAlts)
+        (adtEditor reg name modPfx resolvedAlts))
+
+allNullary alts =
+  case alts
+    (Nil -> True)
+    (Cons a rest -> case (Sh.altFieldsOf a) (Nil -> allNullary rest) (_ -> False))
+
+findAltIdx con alts !i =
+  case alts
+    (Nil -> 0 - 1)
+    (Cons a rest -> if (T.equal (Sh.altName a) con) i (findAltIdx con rest (i + 1)))
+
+enumEditor alts =
+  let labels = L.map (\a -> stripModulePrefix (Sh.altName a)) alts in
+  E.mapEditorRead (\v -> findAltIdx (constrName v) alts 0)
+    (E.mapEditorWrite (\rep ->
+      case rep
+        (E.EmptyEditor -> E.EmptyEditor)
+        (E.InvalidEditor es -> E.InvalidEditor es)
+        (E.ValidEditor idx ->
+          let conName = Sh.altName (L.nth idx alts),
+              cVal = lookup conName in
+          E.ValidEditor cVal))
+      (E.dropdown labels))
+
+adtEditor reg name modPfx alts =
+  let labels = L.map (\a -> stripModulePrefix (Sh.altName a)) alts,
+      splitFn = (\v -> (findAltIdx (constrName v) alts 0, v)),
+      mkBranch = (\idx ->
+        let alt = L.nth idx alts,
+            conName = Sh.altName alt,
+            fs = Sh.altFieldsOf alt in
+        case fs
+          (Nil -> nullaryBranchEditor conName)
+          (_ -> compoundFieldsEditor reg conName modPfx fs EditValue)) in
+  E.withLabel (toLabelText name) (E.chooseWithDropdown labels splitFn mkBranch)
+
+nullaryBranchEditor conName =
+  E.Editor
+    (\initAttrs optR vst ->
+      let cVal = lookup conName in
+      (E.Ok (E.ResetResult (U.uic U.UIEmpty) (E.CompoundState (Sh.dyn 0) Nil) (E.Some (E.ValidEditor cVal))), vst))
+    (\eid jv st vst -> (E.Ok E.None, vst))
+    (\optR st vst -> (E.Ok (E.EditResult U.NoChange st (E.Some (E.ValidEditor (lookup conName)))), vst))
+    (\st -> E.Ok (E.ValidEditor (lookup conName)))

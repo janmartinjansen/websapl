@@ -1,0 +1,19 @@
+//%% [markdown]
+// # iTasks UI-generatie in Sapl+ (experiment)
+//
+// Dit experiment bouwt de vier lagen van **iTasks' UI-generatie** na in Sapl+,
+// volledig op de huidige JMVM-runtime zonder wijzigingen aan `gen1` of de VM:
+//
+// 1. **UI-definitie & diffs** (`experiments/itasks_ui/ui.spp`, `json.spp`): `UI`, ~27 `UIType`s inclusief `UICustom`, attributen en incrementele `UIChange` (`SetAttribute`/`DelAttribute`, `InsertChild`/`RemoveChild`/`MoveChild`/`ChangeChild`) met `diffUI`.
+// 2. **Editors & staat** (`experiments/itasks_ui/editor.spp`): `Editor` (`onReset`, `onEdit`, `onRefresh`, `writeValue`), losse `EditState` (ruwe getypte tekst, `touched`, foutstatus) en `EditorReport` (`EmptyEditor`, `ValidEditor`, `InvalidEditor`).
+// 3. **Generieke editor met diepe overrides** (`experiments/itasks_ui/generic_editor.spp`): `gEditor` met voorrang `lokaal register > globale editor_<Type>-haak > generieke afleiding`, geneste records, somtypen, lijsten en luie recursieve typen.
+// 4. **Layout-DSL & `LUI`-sessie** (`experiments/itasks_ui/layout.spp`): `LayoutRule` (`standardFormLayout`, `hideDisabledActions`, `arrangeHorizontal`, `arrangeWithTabs`) en incrementele `LayoutSession` (`stepLayout`).
+//
+// ## Live demopagina's
+//
+// - [**1. Editors, EditState & validatie**](notebook.html?nb=notebooks/itasks_ui/01_editors_en_validatie.spp&run=1) — behoud van ongeldige invoer, `validateReport`, en geneste `Order`/`Customer`/`Address`-records.
+// - [**2. Somtypen, lijsten & recursieve boom**](notebook.html?nb=notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp&run=1) — lokaal en gemoduleerd somtype (`SampleTypes.Shipping`), dynamische lijst-editor (toevoegen, verplaatsen, verwijderen) en luie `Tree`.
+// - [**3. Overrides (`gEditor{|Date|}`) & custom widgets**](notebook.html?nb=notebooks/itasks_ui/03_overrides_en_custom_widgets.spp&run=1) — automatische globale module-haak `editor_Date`, lokaal override-register met `pikaday`, plus `slider`, `checkGroup`, `optionalEditor`, `gridEditor` en `map-pin`.
+// - [**4. Layout-DSL, tabs & `UIChange`-inspector**](notebook.html?nb=notebooks/itasks_ui/04_layout_en_diff_inspector.spp&run=1) — `standardFormLayout`, `hideDisabledActions`, horizontale invoer, `UITabSet` en live `UIChange`-diffs.
+// - [**5. OpenStreetMap (Leaflet) & gekoppeld formulier**](notebook.html?nb=notebooks/itasks_ui/05_openstreetmap_en_formulier.spp&run=1) — `ILeaflet` (`UICustom "leaflet"`) en `ITask` (`Share`, `editShareLens`, `arrangeSplitHorizontal`): kaartklikken vullen direct het formulier en andersom.
+// - [**6. Mini-Incidone — volledig scherm (app-modus)**](notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&run=1&app=1) ([of open als notebook](notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&run=1)) — Kustwacht SAR-meldkamer met parallelle taken op één `Share`, split-screen layout, OpenStreetMap, tabbladen en modaal `<dialog>`-venster.

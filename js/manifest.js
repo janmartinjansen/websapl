@@ -42,7 +42,7 @@ window.WEBSAPL_TREE = [
         "path": "apps/app.html",
         "type": "file",
         "ext": ".html",
-        "size": 8690,
+        "size": 8702,
         "isBinary": false
       }
     ],
@@ -2057,7 +2057,7 @@ window.WEBSAPL_TREE = [
         "path": "docs/haskell_lite_guide.md",
         "type": "file",
         "ext": ".md",
-        "size": 18438,
+        "size": 18559,
         "isBinary": false
       },
       {
@@ -2264,6 +2264,94 @@ window.WEBSAPL_TREE = [
     "_expanded": false
   },
   {
+    "name": "experiments",
+    "path": "experiments",
+    "type": "directory",
+    "children": [
+      {
+        "name": "itasks_ui",
+        "path": "experiments/itasks_ui",
+        "type": "directory",
+        "children": [
+          {
+            "name": "editor.spp",
+            "path": "experiments/itasks_ui/editor.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 55569,
+            "isBinary": false
+          },
+          {
+            "name": "generic_editor.spp",
+            "path": "experiments/itasks_ui/generic_editor.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 20865,
+            "isBinary": false
+          },
+          {
+            "name": "itask.spp",
+            "path": "experiments/itasks_ui/itask.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 27154,
+            "isBinary": false
+          },
+          {
+            "name": "json.spp",
+            "path": "experiments/itasks_ui/json.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 9970,
+            "isBinary": false
+          },
+          {
+            "name": "layout.spp",
+            "path": "experiments/itasks_ui/layout.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 8232,
+            "isBinary": false
+          },
+          {
+            "name": "leaflet.spp",
+            "path": "experiments/itasks_ui/leaflet.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 5553,
+            "isBinary": false
+          },
+          {
+            "name": "sample_types.spp",
+            "path": "experiments/itasks_ui/sample_types.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 1441,
+            "isBinary": false
+          },
+          {
+            "name": "ui.spp",
+            "path": "experiments/itasks_ui/ui.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 11973,
+            "isBinary": false
+          },
+          {
+            "name": "web_cell.spp",
+            "path": "experiments/itasks_ui/web_cell.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 9698,
+            "isBinary": false
+          }
+        ],
+        "_expanded": false
+      }
+    ],
+    "_expanded": false
+  },
+  {
     "name": "factsheets",
     "path": "factsheets",
     "type": "directory",
@@ -2305,7 +2393,7 @@ window.WEBSAPL_TREE = [
         "path": "factsheets/haskell_lite.html",
         "type": "file",
         "ext": ".html",
-        "size": 32904,
+        "size": 33002,
         "isBinary": false
       },
       {
@@ -3129,7 +3217,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hnb_display.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 2837,
+        "size": 2870,
         "isBinary": false
       },
       {
@@ -3153,7 +3241,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hprelude.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 45939,
+        "size": 47411,
         "isBinary": false
       },
       {
@@ -3161,7 +3249,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1286144,
+        "size": 1286304,
         "isBinary": true
       }
     ],
@@ -3526,7 +3614,7 @@ window.WEBSAPL_TREE = [
             "path": "micro_haskell/hlite/hprelude.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 45939,
+            "size": 47411,
             "isBinary": false
           }
         ],
@@ -3623,6 +3711,70 @@ window.WEBSAPL_TREE = [
             "type": "file",
             "ext": ".csv",
             "size": 355,
+            "isBinary": false
+          }
+        ],
+        "_expanded": false
+      },
+      {
+        "name": "itasks_ui",
+        "path": "notebooks/itasks_ui",
+        "type": "directory",
+        "children": [
+          {
+            "name": "01_editors_en_validatie.spp",
+            "path": "notebooks/itasks_ui/01_editors_en_validatie.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 1825,
+            "isBinary": false
+          },
+          {
+            "name": "02_somtypen_lijsten_en_boom.spp",
+            "path": "notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2341,
+            "isBinary": false
+          },
+          {
+            "name": "03_overrides_en_custom_widgets.spp",
+            "path": "notebooks/itasks_ui/03_overrides_en_custom_widgets.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 3467,
+            "isBinary": false
+          },
+          {
+            "name": "04_layout_en_diff_inspector.spp",
+            "path": "notebooks/itasks_ui/04_layout_en_diff_inspector.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2329,
+            "isBinary": false
+          },
+          {
+            "name": "05_openstreetmap_en_formulier.spp",
+            "path": "notebooks/itasks_ui/05_openstreetmap_en_formulier.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 6003,
+            "isBinary": false
+          },
+          {
+            "name": "06_mini_incidone.spp",
+            "path": "notebooks/itasks_ui/06_mini_incidone.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 17601,
+            "isBinary": false
+          },
+          {
+            "name": "index.spp",
+            "path": "notebooks/itasks_ui/index.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2918,
             "isBinary": false
           }
         ],
@@ -3793,7 +3945,7 @@ window.WEBSAPL_TREE = [
         "path": "notebooks/haskell_libraries.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 5989,
+        "size": 6025,
         "isBinary": false
       },
       {
@@ -4675,7 +4827,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.adts.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 1949,
+                "size": 2014,
                 "isBinary": false
               },
               {
@@ -4691,7 +4843,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 206060,
+                "size": 209404,
                 "isBinary": true
               },
               {
@@ -4699,7 +4851,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 5167,
+                "size": 5182,
                 "isBinary": false
               },
               {
@@ -4707,7 +4859,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 196111,
+                "size": 201655,
                 "isBinary": false
               },
               {
@@ -4715,7 +4867,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 23054,
+                "size": 27140,
                 "isBinary": false
               },
               {
@@ -5540,7 +5692,7 @@ window.WEBSAPL_TREE = [
     "path": "notebook.html",
     "type": "file",
     "ext": ".html",
-    "size": 109544,
+    "size": 113555,
     "isBinary": false
   },
   {

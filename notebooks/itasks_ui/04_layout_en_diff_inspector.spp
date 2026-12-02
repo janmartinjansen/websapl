@@ -1,0 +1,43 @@
+//%% [markdown]
+// # 4. Layout-DSL, tabbladen en `UIChange`-inspector
+//
+// `ILayout` herschrijft de UI-boom met pure `LayoutRule`-combinatoren, terwijl `LayoutSession` (`stepLayout`) elke incrementele `UIChange` meevertaalt zodat `applyUIChange outCh laidOut == applyLayout rule newRaw` blijft gelden.
+//
+// Cel 1 gebruikt `hideDisabledActions` + `standardFormLayout`: pas zodra het formulier geldig is (vul `Onderwerp` en `Aantal` in) verschijnt **Opslaan** in de `UIButtonBar`; de altijd-uitgeschakelde knop **Verwijderen** blijft verborgen (`HideUI`).
+//%%
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::QuickNote = { !onderwerp : String, !aantal : Int, !spoed : Bool }
+
+::ProfielTab = { !voornaam : String, !achternaam : String }
+::AdresTab = { !straat : String, !plaats : String }
+::VoorkeurTab = { !thema : String, !meldingen : Bool }
+
+showNote q = T.concat [onderwerp q, " (", T.showInt (aantal q), if (spoed q) ", spoed" "", ")"]
+
+noteEditor = GE.gEditorCon Nil QuickNote GE.EditValue
+
+actsForm = [W.ActionSpec "Opslaan" W.ActOnValid, W.ActionSpec "Verwijderen" W.ActDisabled]
+//%%
+W.cellWithActions (Lay.SequenceLayouts [Lay.hideDisabledActions, Lay.standardFormLayout]) actsForm noteEditor showNote E.None
+//%% [markdown]
+// ## Cel 2: hetzelfde formulier, horizontaal met titel-paneel
+//
+// De `Editor` verandert niet; alleen de `LayoutRule` wordt vervangen door `arrangeHorizontal` + `frameWithTitle`.
+//%%
+W.cellWith (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.arrangeHorizontal, Lay.frameWithTitle "Snelle invoer"]) "Verstuur" noteEditor showNote E.None
+//%% [markdown]
+// ## Cel 3: `UITabSet` via `Lay.arrangeWithTabs`
+//
+// Wissel tussen de drie tabbladen (ook met pijltjestoetsen) en vul velden in: de actieve tab blijft bewaard tijdens live updates en elke tab rapporteert zijn eigen `Empty`/`Valid`/`Invalid`-status.
+//%%
+W.tabsCell [
+  W.TabSpec "Gegevens" (GE.gEditorCon Nil ProfielTab GE.EditValue) E.None,
+  W.TabSpec "Adres" (GE.gEditorCon Nil AdresTab GE.EditValue) E.None,
+  W.TabSpec "Voorkeuren" (GE.gEditorCon Nil VoorkeurTab GE.EditValue) (E.Some (VoorkeurTab "Donker" True))
+  ]

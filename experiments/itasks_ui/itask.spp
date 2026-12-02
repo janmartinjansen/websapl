@@ -1,0 +1,598 @@
+// experiments/itasks_ui/itask.spp -- TOP Task & Share engine coupled to IEditor and ILayout.
+module ITask
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/display.spp" as D
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/layout.spp" as Lay
+
+::list = Nil | Cons !x xs
+
+nl = T.fromChar (chr 10)
+
+// == Shares (Shared Data Sources) ==============================================
+
+::Share = Share !shName !shInit
+
+::ShareEntry = ShareEntry !seName !seVer !seVal
+
+mkShare name initVal = Share name (Sh.dyn initVal)
+
+shareName sh = case sh (Share n _ -> n)
+
+emptyStore = Nil
+
+findShareEntry name store =
+  case store
+    (Nil -> E.None)
+    (Cons e rest ->
+      case e
+        (ShareEntry n v val -> if (T.equal n name) (E.Some (v, val)) (findShareEntry name rest)))
+
+upsertShareEntry name !ver newDyn store =
+  case store
+    (Nil -> Cons (ShareEntry name ver newDyn) Nil)
+    (Cons e rest ->
+      case e
+        (ShareEntry n _ _ ->
+          if (T.equal n name)
+            (Cons (ShareEntry name ver newDyn) rest)
+            (Cons e (upsertShareEntry name ver newDyn rest))))
+
+shareVersion store sh =
+  let name = shareName sh in
+  case (findShareEntry name store)
+    (E.None -> 0)
+    (E.Some pair -> let !(v, _) = pair in v)
+
+shareRead store sh =
+  case sh
+    (Share name initDyn ->
+      case (findShareEntry name store)
+        (E.Some pair ->
+          let !(v, d) = pair in
+          (v, Sh.dyn d, store))
+        (E.None ->
+          let store1 = upsertShareEntry name 0 initDyn store in
+          (0, Sh.dyn initDyn, store1)))
+
+shareWrite store sh newVal =
+  case sh
+    (Share name _ ->
+      let !curVer = shareVersion store sh,
+          !nextVer = curVer + 1,
+          store1 = upsertShareEntry name nextVer (Sh.dyn newVal) store in
+      (nextVer, store1))
+
+shareModify store sh fn =
+  let !(_, curVal, store1) = shareRead store sh,
+      nextVal = fn curVal,
+      !(nextVer, store2) = shareWrite store1 sh nextVal in
+  (nextVal, nextVer, store2)
+
+// == Declarative TaskSpec ADT =================================================
+
+::StepOutcome = KeepTask | ResetTask | ReplaceTask newSpec
+
+::StepAction = StepAction !actLabel !actVariant enabledFn handlerFn
+
+::TaskSpec = TEmpty
+           | TEdit !edTitle !edEditor !edOptInit
+           | TView !vwTitle !vwEditor !vwVal
+           | TEditShare !seTitle !seShare seGetFn seSetFn !seEditor
+           | TViewShare !svTitle !svShare svGetFn !svEditor
+           | TWatchBy !wtShare wtKeyFn wtMkSpec
+           | TParallel tpSpecs
+           | TLayout !tlRule tlInner
+           | TStep tsInner tsActions
+           | TWindow !winTitle !winMode winCloseFn winInner
+
+// Builder helpers
+onAction label enabledFn handlerFn = StepAction label "default" enabledFn handlerFn
+
+onActionStyled label variant enabledFn handlerFn = StepAction label variant enabledFn handlerFn
+
+onAlways label handlerFn = StepAction label "default" (\_ _ -> True) handlerFn
+
+onAlwaysStyled label variant handlerFn = StepAction label variant (\_ _ -> True) handlerFn
+
+onValid label handlerFn = StepAction label "primary" (\vOpt _ -> case vOpt (E.Some _ -> True) (E.None -> False)) handlerFn
+
+onValidStyled label variant handlerFn = StepAction label variant (\vOpt _ -> case vOpt (E.Some _ -> True) (E.None -> False)) handlerFn
+
+editTask ed = TEdit "" ed E.None
+
+editTaskWith ttl ed optInit = TEdit ttl ed optInit
+
+viewTask ttl ed val = TView ttl ed val
+
+editShare ttl sh ed = TEditShare ttl sh (\v -> E.Some v) (\newV _ -> newV) ed
+
+editShareLens ttl sh getFn setFn ed = TEditShare ttl sh getFn setFn ed
+
+viewShare ttl sh ed = TViewShare ttl sh (\v -> E.Some v) ed
+
+viewShareLens ttl sh getFn ed = TViewShare ttl sh getFn ed
+
+watchBy sh keyFn mkSpec = TWatchBy sh keyFn mkSpec
+
+par2 a b = TParallel (Cons a (Cons b Nil))
+
+par3 a b c = TParallel (Cons a (Cons b (Cons c Nil)))
+
+parList specs = TParallel specs
+
+withLayout rule spec = TLayout rule spec
+
+withActions spec actions = TStep spec actions
+
+inModalWindow title closeFn spec = TWindow title "modal" closeFn spec
+
+inFloatingWindow title closeFn spec = TWindow title "floating" closeFn spec
+
+// == Runtime TaskInst =========================================================
+
+::TaskInst = EmptyInst !tiTid
+           | EditInst !tiTid !tiEd !tiSt !tiTitle
+           | ViewInst !tiTid !tiEd !tiSt !tiTitle
+           | ShareEditInst !tiTid !tiSh tiGet tiSet !tiEd !tiSt !tiVer !tiTitle
+           | ShareViewInst !tiTid !tiSh tiGet !tiEd !tiSt !tiVer !tiTitle
+           | WatchInst !tiTid !tiSh tiKeyFn tiMk !tiVer !tiKey !tiGen !tiChild
+           | ParallelInst !tiTid tiChildren
+           | LayoutInst !tiTid !tiRule !tiSess !tiChild
+           | StepInst !tiTid tsOrig tsActs tsEnableds !tsGen !tsChild
+           | WindowInst !tiTid !winTtl !winMd winClsFn !winChild
+
+wrapIfTitled title ui =
+  if (T.isEmpty title) ui
+    (U.UI U.UIPanel (U.mergeAttrs (U.titleAttr title) (U.addClass "compact" U.noAttrs)) (Cons ui Nil))
+
+wrapChangeIfTitled title ch =
+  if (T.isEmpty title) ch
+    (case ch
+      (U.NoChange -> U.NoChange)
+      (_ -> U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild ch)) Nil)))
+
+reportToOpt repRes =
+  case repRes
+    (E.Ok (E.ValidEditor v) -> E.Some (Sh.dyn v))
+    (_ -> E.None)
+
+instValueOpt inst =
+  case inst
+    (EmptyInst _ -> E.None)
+    (EditInst _ ed st _ -> reportToOpt (E.edWriteValue ed st))
+    (ViewInst _ ed st _ -> reportToOpt (E.edWriteValue ed st))
+    (ShareEditInst _ _ _ _ ed st _ _ -> reportToOpt (E.edWriteValue ed st))
+    (ShareViewInst _ _ _ ed st _ _ -> reportToOpt (E.edWriteValue ed st))
+    (WatchInst _ _ _ _ _ _ _ child -> instValueOpt child)
+    (LayoutInst _ _ _ child -> instValueOpt child)
+    (StepInst _ _ _ _ _ child -> instValueOpt child)
+    (WindowInst _ _ _ _ child -> instValueOpt child)
+    (ParallelInst _ _ -> E.None)
+
+childTid prefix !idx = T.concat [prefix, "/", T.showInt idx]
+
+watchChildTid prefix !gen = T.concat [prefix, "/w", T.showInt gen]
+
+stepChildTid prefix !gen = T.concat [prefix, "/s", T.showInt gen]
+
+buildActionUi tid act !en =
+  case act
+    (StepAction lbl variant _ _ ->
+      let base = U.mergeAttrs (U.labelAttr lbl) (U.mergeAttrs (U.enabledAttr en) (U.taskIdAttr tid)),
+          attrs = if (T.equal variant "default") base (U.mergeAttrs base (U.variantAttr variant)) in
+      U.uia U.UIAction attrs)
+
+evalActionEnableds acts valOpt store =
+  case acts
+    (Nil -> Nil)
+    (Cons a rest ->
+      case a
+        (StepAction _ _ enFn _ -> Cons (enFn valOpt store) (evalActionEnableds rest valOpt store)))
+
+buildActionUis tid acts ens =
+  case acts
+    (Nil -> Nil)
+    (Cons a aRest ->
+      case ens
+        (Nil -> Nil)
+        (Cons e eRest -> Cons (buildActionUi tid a e) (buildActionUis tid aRest eRest)))
+
+initTask tid spec store vst =
+  case spec
+    (TEmpty -> (EmptyInst tid, U.uic U.UIEmpty, store, vst))
+    (TEdit ttl ed optInit ->
+      let !(rr, vst1) = case (E.edOnReset ed U.noAttrs optInit vst)
+                          ((E.Ok r, v) -> (r, v))
+                          ((E.Err m, _) -> error m),
+          ui = wrapIfTitled ttl (E.rrUi rr) in
+      (EditInst tid ed (E.rrState rr) ttl, ui, store, vst1))
+    (TView ttl ed val ->
+      let !(rr, vst1) = case (E.edOnReset ed U.noAttrs (E.Some val) vst)
+                          ((E.Ok r, v) -> (r, v))
+                          ((E.Err m, _) -> error m),
+          ui = wrapIfTitled ttl (E.rrUi rr) in
+      (ViewInst tid ed (E.rrState rr) ttl, ui, store, vst1))
+    (TEditShare ttl sh getFn setFn ed ->
+      let !(ver, val, store1) = shareRead store sh,
+          !(rr, vst1) = case (E.edOnReset ed U.noAttrs (getFn val) vst)
+                          ((E.Ok r, v) -> (r, v))
+                          ((E.Err m, _) -> error m),
+          ui = wrapIfTitled ttl (E.rrUi rr) in
+      (ShareEditInst tid sh getFn setFn ed (E.rrState rr) ver ttl, ui, store1, vst1))
+    (TViewShare ttl sh getFn ed ->
+      let !(ver, val, store1) = shareRead store sh,
+          !(rr, vst1) = case (E.edOnReset ed U.noAttrs (getFn val) vst)
+                          ((E.Ok r, v) -> (r, v))
+                          ((E.Err m, _) -> error m),
+          ui = wrapIfTitled ttl (E.rrUi rr) in
+      (ShareViewInst tid sh getFn ed (E.rrState rr) ver ttl, ui, store1, vst1))
+    (TWatchBy sh keyFn mkSpec ->
+      let !(ver, val, store1) = shareRead store sh,
+          key = keyFn val,
+          subSpec = mkSpec val,
+          !(childInst, childUi, store2, vst1) = initTask (watchChildTid tid 0) subSpec store1 vst in
+      (WatchInst tid sh keyFn mkSpec ver key 0 childInst, childUi, store2, vst1))
+    (TParallel specs ->
+      let !(childInsts, childUis, store1, vst1) = initParallelChildren tid specs 0 store vst,
+          ui = U.UI U.UIContainer U.noAttrs childUis in
+      (ParallelInst tid childInsts, ui, store1, vst1))
+    (TLayout rule innerSpec ->
+      let !(childInst, childUi, store1, vst1) = initTask tid innerSpec store vst,
+          sess0 = Lay.initLayout rule childUi in
+      (LayoutInst tid rule sess0 childInst, Lay.sessionUI sess0, store1, vst1))
+    (TStep innerSpec actions ->
+      let !(childInst, childUi, store1, vst1) = initTask (stepChildTid tid 0) innerSpec store vst,
+          valOpt = instValueOpt childInst,
+          ens = evalActionEnableds actions valOpt store1,
+          actUis = buildActionUis tid actions ens,
+          ui = U.UI U.UIContainer (U.addClass "interact" U.noAttrs) (Cons childUi actUis) in
+      (StepInst tid innerSpec actions ens 0 childInst, ui, store1, vst1))
+    (TWindow ttl mode closeFn innerSpec ->
+      let !(childInst, childUi, store1, vst1) = initTask (childTid tid 0) innerSpec store vst,
+          attrs = U.mergeAttrs (U.titleAttr ttl) (U.mergeAttrs (U.windowModeAttr mode) (U.taskIdAttr tid)),
+          ui = U.UI U.UIWindow attrs (Cons childUi Nil) in
+      (WindowInst tid ttl mode closeFn childInst, ui, store1, vst1))
+
+initParallelChildren prefix specs !idx store vst =
+  case specs
+    (Nil -> (Nil, Nil, store, vst))
+    (Cons sp rest ->
+      let !(inst1, ui1, store1, vst1) = initTask (childTid prefix idx) sp store vst,
+          !(insts, uis, store2, vst2) = initParallelChildren prefix rest (idx + 1) store1 vst1 in
+      (Cons inst1 insts, Cons ui1 uis, store2, vst2))
+
+// == Edit routing =============================================================
+
+routeEdit !targetEid jv inst store vst =
+  case inst
+    (EmptyInst _ -> (False, U.NoChange, inst, store, vst))
+    (ViewInst _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (ShareViewInst _ _ _ _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (EditInst tid ed st ttl ->
+      let !(res, vst1) = E.edOnEdit ed targetEid jv st vst in
+      case res
+        (E.Ok (E.Some er) ->
+          let ch = wrapChangeIfTitled ttl (E.erChange er) in
+          (True, ch, EditInst tid ed (E.erState er) ttl, store, vst1))
+        (_ -> (False, U.NoChange, inst, store, vst1)))
+    (ShareEditInst tid sh getFn setFn ed st ver ttl ->
+      let !(res, vst1) = E.edOnEdit ed targetEid jv st vst in
+      case res
+        (E.Ok (E.Some er) ->
+          let newSt = E.erState er,
+              !(newVer, store2) = case (E.edWriteValue ed newSt)
+                                    (E.Ok (E.ValidEditor subVal) ->
+                                      let !(_, fullVal, store1) = shareRead store sh,
+                                          newFull = setFn subVal fullVal in
+                                      shareWrite store1 sh newFull)
+                                    (_ -> (ver, store)),
+              ch = wrapChangeIfTitled ttl (E.erChange er) in
+          (True, ch, ShareEditInst tid sh getFn setFn ed newSt newVer ttl, store2, vst1))
+        (_ -> (False, U.NoChange, inst, store, vst1)))
+    (WatchInst tid sh keyFn mkSpec ver key gen child ->
+      let !(hit, ch, child1, store1, vst1) = routeEdit targetEid jv child store vst in
+      if hit
+        (True, ch, WatchInst tid sh keyFn mkSpec ver key gen child1, store1, vst1)
+        (False, U.NoChange, inst, store1, vst1))
+    (ParallelInst tid children ->
+      let !(hit, ch, children1, store1, vst1) = routeEditChildren targetEid jv children 0 store vst in
+      if hit
+        (True, ch, ParallelInst tid children1, store1, vst1)
+        (False, U.NoChange, inst, store1, vst1))
+    (LayoutInst tid rule sess child ->
+      let !(hit, innerCh, child1, store1, vst1) = routeEdit targetEid jv child store vst in
+      if hit
+        (let !(outCh, sess1) = Lay.stepLayout innerCh sess in
+         (True, outCh, LayoutInst tid rule sess1 child1, store1, vst1))
+        (False, U.NoChange, inst, store1, vst1))
+    (StepInst tid origSpec acts ens gen child ->
+      let !(hit, innerCh, child1, store1, vst1) = routeEdit targetEid jv child store vst in
+      if hit
+        (let valOpt = instValueOpt child1,
+             newEns = evalActionEnableds acts valOpt store1,
+             actDiffs = diffActionEnableds ens newEns 1,
+             bodyPart = case innerCh (U.NoChange -> Nil) (_ -> Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil),
+             allParts = L.append bodyPart actDiffs,
+             outCh = case allParts (Nil -> U.NoChange) (_ -> U.ChangeUI Nil allParts) in
+         (True, outCh, StepInst tid origSpec acts newEns gen child1, store1, vst1))
+        (False, U.NoChange, inst, store1, vst1))
+    (WindowInst tid ttl mode closeFn child ->
+      let !(hit, innerCh, child1, store1, vst1) = routeEdit targetEid jv child store vst in
+      if hit
+        (let outCh = case innerCh (U.NoChange -> U.NoChange) (_ -> U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil)) in
+         (True, outCh, WindowInst tid ttl mode closeFn child1, store1, vst1))
+        (False, U.NoChange, inst, store1, vst1))
+
+routeEditChildren !targetEid jv children !idx store vst =
+  case children
+    (Nil -> (False, U.NoChange, Nil, store, vst))
+    (Cons c rest ->
+      let !(hit, subCh, c1, store1, vst1) = routeEdit targetEid jv c store vst in
+      if hit
+        (let ch = case subCh (U.NoChange -> U.NoChange) (_ -> U.ChangeUI Nil (Cons (U.AtChild idx (U.ChangeChild subCh)) Nil)) in
+         (True, ch, Cons c1 rest, store1, vst1))
+        (let !(hit2, ch2, rest2, store2, vst2) = routeEditChildren targetEid jv rest (idx + 1) store1 vst1 in
+         (hit2, ch2, Cons c rest2, store2, vst2)))
+
+diffActionEnableds oldEns newEns !idx =
+  case oldEns
+    (Nil -> Nil)
+    (Cons o oRest ->
+      case newEns
+        (Nil -> Nil)
+        (Cons n nRest ->
+          let tailDiff = diffActionEnableds oRest nRest (idx + 1) in
+          if (eqBool o n) tailDiff
+            (Cons (U.AtChild idx (U.ChangeChild (U.ChangeUI (Cons (U.SetAttribute "enabled" (J.JBool n)) Nil) Nil))) tailDiff)))
+
+eqBool a b = if a b (if b False True)
+
+// == Action routing ===========================================================
+
+findMatchingAction label actions =
+  case actions
+    (Nil -> E.None)
+    (Cons a rest ->
+      case a
+        (StepAction lbl _ _ _ -> if (T.equal lbl label) (E.Some a) (findMatchingAction label rest)))
+
+routeAction targetTid actLabel inst store vst =
+  case inst
+    (EmptyInst _ -> (False, U.NoChange, inst, store, vst))
+    (EditInst _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (ViewInst _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (ShareEditInst _ _ _ _ _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (ShareViewInst _ _ _ _ _ _ _ -> (False, U.NoChange, inst, store, vst))
+    (WatchInst tid sh keyFn mkSpec ver key gen child ->
+      let !(hit, ch, child1, store1, vst1) = routeAction targetTid actLabel child store vst in
+      if hit
+        (True, ch, WatchInst tid sh keyFn mkSpec ver key gen child1, store1, vst1)
+        (False, U.NoChange, inst, store1, vst1))
+    (ParallelInst tid children ->
+      let !(hit, ch, children1, store1, vst1) = routeActionChildren targetTid actLabel children 0 store vst in
+      if hit
+        (True, ch, ParallelInst tid children1, store1, vst1)
+        (False, U.NoChange, inst, store1, vst1))
+    (LayoutInst tid rule sess child ->
+      let !(hit, innerCh, child1, store1, vst1) = routeAction targetTid actLabel child store vst in
+      if hit
+        (let !(outCh, sess1) = Lay.stepLayout innerCh sess in
+         (True, outCh, LayoutInst tid rule sess1 child1, store1, vst1))
+        (False, U.NoChange, inst, store1, vst1))
+    (WindowInst tid ttl mode closeFn child ->
+      if (T.equal tid targetTid /\ T.equal actLabel "__close__")
+        (let store1 = closeFn store in
+         (True, U.NoChange, inst, store1, vst))
+        (let !(hit, innerCh, child1, store1, vst1) = routeAction targetTid actLabel child store vst in
+         if hit
+           (let outCh = case innerCh (U.NoChange -> U.NoChange) (_ -> U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil)) in
+            (True, outCh, WindowInst tid ttl mode closeFn child1, store1, vst1))
+           (False, U.NoChange, inst, store1, vst1)))
+    (StepInst tid origSpec acts ens gen child ->
+      if (T.equal tid targetTid)
+        (case (findMatchingAction actLabel acts)
+          (E.None -> (False, U.NoChange, inst, store, vst))
+          (E.Some act ->
+            case act
+              (StepAction _ _ enFn handlerFn ->
+                let valOpt = instValueOpt child in
+                if (enFn valOpt store == False)
+                  (True, U.NoChange, inst, store, vst)
+                  (let !(outcome, store1) = handlerFn valOpt store in
+                   case outcome
+                     (KeepTask ->
+                       let newEns = evalActionEnableds acts valOpt store1,
+                           actDiffs = diffActionEnableds ens newEns 1,
+                           outCh = case actDiffs (Nil -> U.NoChange) (_ -> U.ChangeUI Nil actDiffs) in
+                       (True, outCh, StepInst tid origSpec acts newEns gen child, store1, vst))
+                     (ResetTask ->
+                       let nextGen = gen + 1,
+                           !(child1, childUi1, store2, vst1) = initTask (stepChildTid tid nextGen) origSpec store1 vst,
+                           valOpt1 = instValueOpt child1,
+                           newEns = evalActionEnableds acts valOpt1 store2,
+                           actUis = buildActionUis tid acts newEns,
+                           fullUi = U.UI U.UIContainer (U.addClass "interact" U.noAttrs) (Cons childUi1 actUis) in
+                       (True, U.ReplaceUI fullUi, StepInst tid origSpec acts newEns nextGen child1, store2, vst1))
+                     (ReplaceTask newSpec ->
+                       let nextGen = gen + 1,
+                           !(newInst, newUi, store2, vst1) = initTask (stepChildTid tid nextGen) newSpec store1 vst in
+                       (True, U.ReplaceUI newUi, newInst, store2, vst1))))))
+        (let !(hit, innerCh, child1, store1, vst1) = routeAction targetTid actLabel child store vst in
+         if hit
+           (let valOpt = instValueOpt child1,
+                newEns = evalActionEnableds acts valOpt store1,
+                actDiffs = diffActionEnableds ens newEns 1,
+                bodyPart = case innerCh (U.NoChange -> Nil) (_ -> Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil),
+                allParts = L.append bodyPart actDiffs,
+                outCh = case allParts (Nil -> U.NoChange) (_ -> U.ChangeUI Nil allParts) in
+            (True, outCh, StepInst tid origSpec acts newEns gen child1, store1, vst1))
+           (False, U.NoChange, inst, store1, vst1)))
+
+routeActionChildren targetTid actLabel children !idx store vst =
+  case children
+    (Nil -> (False, U.NoChange, Nil, store, vst))
+    (Cons c rest ->
+      let !(hit, subCh, c1, store1, vst1) = routeAction targetTid actLabel c store vst in
+      if hit
+        (let ch = case subCh (U.NoChange -> U.NoChange) (_ -> U.ChangeUI Nil (Cons (U.AtChild idx (U.ChangeChild subCh)) Nil)) in
+         (True, ch, Cons c1 rest, store1, vst1))
+        (let !(hit2, ch2, rest2, store2, vst2) = routeActionChildren targetTid actLabel rest (idx + 1) store1 vst1 in
+         (hit2, ch2, Cons c rest2, store2, vst2)))
+
+// == Reactive share refresh ===================================================
+
+refreshTask inst store vst =
+  case inst
+    (EmptyInst _ -> (U.NoChange, inst, store, vst))
+    (EditInst _ _ _ _ -> (U.NoChange, inst, store, vst))
+    (ViewInst _ _ _ _ -> (U.NoChange, inst, store, vst))
+    (ShareEditInst tid sh getFn setFn ed st oldVer ttl ->
+      let !(curVer, val, store1) = shareRead store sh in
+      if (curVer == oldVer)
+        (U.NoChange, inst, store1, vst)
+        (let !(res, vst1) = E.edOnRefresh ed (getFn val) st vst in
+         case res
+           (E.Ok er ->
+             let ch = wrapChangeIfTitled ttl (E.erChange er) in
+             (ch, ShareEditInst tid sh getFn setFn ed (E.erState er) curVer ttl, store1, vst1))
+           (E.Err _ -> (U.NoChange, ShareEditInst tid sh getFn setFn ed st curVer ttl, store1, vst1))))
+    (ShareViewInst tid sh getFn ed st oldVer ttl ->
+      let !(curVer, val, store1) = shareRead store sh in
+      if (curVer == oldVer)
+        (U.NoChange, inst, store1, vst)
+        (let !(res, vst1) = E.edOnRefresh ed (getFn val) st vst in
+         case res
+           (E.Ok er ->
+             let ch = wrapChangeIfTitled ttl (E.erChange er) in
+             (ch, ShareViewInst tid sh getFn ed (E.erState er) curVer ttl, store1, vst1))
+           (E.Err _ -> (U.NoChange, ShareViewInst tid sh getFn ed st curVer ttl, store1, vst1))))
+    (WatchInst tid sh keyFn mkSpec oldVer oldKey gen child ->
+      let !(curVer, val, store1) = shareRead store sh,
+          newKey = if (curVer == oldVer) oldKey (keyFn val) in
+      if ((curVer != oldVer) /\ (T.equal oldKey newKey == False))
+        (let nextGen = gen + 1,
+             newSpec = mkSpec val,
+             !(child1, ui1, store2, vst1) = initTask (watchChildTid tid nextGen) newSpec store1 vst in
+         (U.ReplaceUI ui1, WatchInst tid sh keyFn mkSpec curVer newKey nextGen child1, store2, vst1))
+        (let !(ch, child1, store2, vst1) = refreshTask child store1 vst in
+         (ch, WatchInst tid sh keyFn mkSpec curVer oldKey gen child1, store2, vst1)))
+    (ParallelInst tid children ->
+      let !(childChanges, children1, store1, vst1) = refreshChildren children 0 store vst,
+          outCh = case childChanges (Nil -> U.NoChange) (_ -> U.ChangeUI Nil childChanges) in
+      (outCh, ParallelInst tid children1, store1, vst1))
+    (LayoutInst tid rule sess child ->
+      let !(innerCh, child1, store1, vst1) = refreshTask child store vst in
+      case innerCh
+        (U.NoChange -> (U.NoChange, LayoutInst tid rule sess child1, store1, vst1))
+        (_ ->
+          let !(outCh, sess1) = Lay.stepLayout innerCh sess in
+          (outCh, LayoutInst tid rule sess1 child1, store1, vst1)))
+    (StepInst tid origSpec acts oldEns gen child ->
+      let !(innerCh, child1, store1, vst1) = refreshTask child store vst,
+          valOpt = instValueOpt child1,
+          newEns = evalActionEnableds acts valOpt store1,
+          actDiffs = diffActionEnableds oldEns newEns 1,
+          bodyPart = case innerCh (U.NoChange -> Nil) (_ -> Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil),
+          allParts = L.append bodyPart actDiffs,
+          outCh = case allParts (Nil -> U.NoChange) (_ -> U.ChangeUI Nil allParts) in
+      (outCh, StepInst tid origSpec acts newEns gen child1, store1, vst1))
+    (WindowInst tid ttl mode closeFn child ->
+      let !(innerCh, child1, store1, vst1) = refreshTask child store vst,
+          outCh = case innerCh (U.NoChange -> U.NoChange) (_ -> U.ChangeUI Nil (Cons (U.AtChild 0 (U.ChangeChild innerCh)) Nil)) in
+      (outCh, WindowInst tid ttl mode closeFn child1, store1, vst1))
+
+refreshChildren children !idx store vst =
+  case children
+    (Nil -> (Nil, Nil, store, vst))
+    (Cons c rest ->
+      let !(subCh, c1, store1, vst1) = refreshTask c store vst,
+          !(restChanges, rest1, store2, vst2) = refreshChildren rest (idx + 1) store1 vst1,
+          changes = case subCh (U.NoChange -> restChanges) (_ -> Cons (U.AtChild idx (U.ChangeChild subCh)) restChanges) in
+      (changes, Cons c1 rest1, store2, vst2))
+
+// == Runtime Model, Event Loop & Notebook/App Bridge ==========================
+
+::AppModel = AppModel !amInst !amUi !amStore !amVst !amLastCh !amSteps
+
+initApp rootSpec =
+  let !(inst0, ui0, store0, vst0) = initTask "0" rootSpec emptyStore E.initVSt in
+  AppModel inst0 ui0 store0 vst0 U.NoChange 0
+
+appUI m = case m (AppModel _ ui _ _ _ _ -> ui)
+
+appLastChange m = case m (AppModel _ _ _ _ ch _ -> ch)
+
+appSteps m = case m (AppModel _ _ _ _ _ s -> s)
+
+appStore m = case m (AppModel _ _ st _ _ _ -> st)
+
+decodePayload payload =
+  case (J.decode payload)
+    (J.JOk j -> j)
+    (J.JErr _ -> J.JStr payload)
+
+mergeChange a b =
+  case b
+    (U.NoChange -> a)
+    (U.ReplaceUI u -> U.ReplaceUI u)
+    (U.ChangeUI bAs bCs ->
+      case a
+        (U.NoChange -> b)
+        (U.ReplaceUI u -> U.ReplaceUI (U.applyUIChange b u))
+        (U.ChangeUI aAs aCs -> U.ChangeUI (L.append aAs bAs) (L.append aCs bCs)))
+
+stabilizeRefresh !passes inst ui chAcc store vst =
+  if (passes <= 0) (inst, ui, chAcc, store, vst)
+  (let !(rCh, inst1, store1, vst1) = refreshTask inst store vst in
+   case rCh
+     (U.NoChange -> (inst1, ui, chAcc, store1, vst1))
+     (_ ->
+       let ui1 = U.applyUIChange rCh ui,
+           ch1 = mergeChange chAcc rCh in
+       stabilizeRefresh (passes - 1) inst1 ui1 ch1 store1 vst1))
+
+stepAppEvent field payload model =
+  case model
+    (AppModel inst ui store vst lastCh steps ->
+      let !(hit, ch1, inst1, store1, vst1) =
+            if (T.startsWith "!action:" field)
+              (let targetTid = T.slice 8 (strlen field - 8) field in
+               routeAction targetTid payload inst store vst)
+            (if (T.startsWith "!window-close:" field)
+              (let targetTid = T.slice 14 (strlen field - 14) field in
+               routeAction targetTid "__close__" inst store vst)
+              (let !eid = T.readInt field,
+                   jv = decodePayload payload in
+               routeEdit eid jv inst store vst)) in
+      if (hit == False) model
+      (let ui1 = U.applyUIChange ch1 ui,
+           !(inst2, ui2, mergedCh, store2, vst2) = stabilizeRefresh 3 inst1 ui1 ch1 store1 vst1 in
+       AppModel inst2 ui2 store2 vst2 mergedCh (steps + 1)))
+
+stepApp ev model =
+  case ev
+    (D.Input field payload -> stepAppEvent field payload model)
+    (_ -> model)
+
+viewApp !showInspector model =
+  case model
+    (AppModel _ ui _ _ lastCh steps ->
+      let diffStr = U.uiChangeJsonStr lastCh,
+          treeDisp = D.uiTree (T.concat [U.uiJsonStr ui, nl, diffStr]) in
+      if (showInspector == False) treeDisp
+        (let md = T.concat ["**Laatste `UIChange` (stap ", T.showInt steps, "):** `", diffStr, "`"] in
+         D.column (Cons treeDisp (Cons (D.markdown md) Nil))))
+
+appCell !showInspector rootSpec =
+  let initFn = (\_ -> initApp rootSpec),
+      m0 = initFn 0 in
+  D.interactive m0 stepApp (viewApp showInspector)
+
+notebookApp rootSpec = appCell True rootSpec
+
+fullscreenApp rootSpec = appCell False rootSpec

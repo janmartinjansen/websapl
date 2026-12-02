@@ -1,0 +1,379 @@
+// experiments/itasks_ui/ui.spp -- UI definition, attributes, UIChange, applyUIChange, diffUI.
+module IUi
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "experiments/itasks_ui/json.spp" as J
+
+::list = Nil | Cons !x xs
+
+::UIType = UIEmpty | UIAction | UIComponent
+         | UIContainer | UIPanel | UITabSet | UIWindow | UIToolBar | UIButtonBar | UIList | UIListItem
+         | UITextField | UITextArea | UIIntegerField | UIDecimalField | UICharField | UICheckBox | UISlider | UIButton | UILabel | UITextView | UIHtmlView | UIProgressBar
+         | UIDropdown | UICheckGroup | UIChoiceList | UIGrid
+         | UICustom !kind
+
+::UIAttr = UIAttr !key !val
+
+::UI = UI !uiType attrs children
+
+::UIAttributeChange = SetAttribute !key !val | DelAttribute !key
+
+::UIChildChange = ChangeChild !change | RemoveChild | InsertChild !ui | MoveChild !toIdx
+
+::IndexedChildChange = AtChild !idx !childChange
+
+::UIChange = NoChange | ReplaceUI !ui | ChangeUI attrChanges childChanges
+
+::AttrOpt = AttrNone | AttrSome !val
+
+::UISize = ExactPx !px | FlexWeight !w | WrapSize
+
+sizeToJson sz =
+  case sz
+    (ExactPx n -> J.JObj (Cons (J.JField "kind" (J.JStr "exact")) (Cons (J.JField "px" (J.JInt n)) Nil)))
+    (FlexWeight w -> J.JObj (Cons (J.JField "kind" (J.JStr "flex")) (Cons (J.JField "weight" (J.JInt w)) Nil)))
+    (WrapSize -> J.JObj (Cons (J.JField "kind" (J.JStr "wrap")) Nil))
+
+// == UIType helpers ===========================================================
+
+uiTypeName t =
+  case t
+    (UIEmpty -> "Empty")
+    (UIAction -> "Action")
+    (UIComponent -> "Component")
+    (UIContainer -> "Container")
+    (UIPanel -> "Panel")
+    (UITabSet -> "TabSet")
+    (UIWindow -> "Window")
+    (UIToolBar -> "ToolBar")
+    (UIButtonBar -> "ButtonBar")
+    (UIList -> "List")
+    (UIListItem -> "ListItem")
+    (UITextField -> "TextField")
+    (UITextArea -> "TextArea")
+    (UIIntegerField -> "IntegerField")
+    (UIDecimalField -> "DecimalField")
+    (UICharField -> "CharField")
+    (UICheckBox -> "CheckBox")
+    (UISlider -> "Slider")
+    (UIButton -> "Button")
+    (UILabel -> "Label")
+    (UITextView -> "TextView")
+    (UIHtmlView -> "HtmlView")
+    (UIProgressBar -> "ProgressBar")
+    (UIDropdown -> "Dropdown")
+    (UICheckGroup -> "CheckGroup")
+    (UIChoiceList -> "ChoiceList")
+    (UIGrid -> "Grid")
+    (UICustom k -> T.append "Custom:" k)
+
+uiTypeEq a b = T.equal (uiTypeName a) (uiTypeName b)
+
+// == Attribute helpers ========================================================
+
+attrKey a = case a (UIAttr k v -> k)
+
+attrVal a = case a (UIAttr k v -> v)
+
+noAttrs = Nil
+
+singleAttr k v = Cons (UIAttr k v) Nil
+
+getAttr k attrs =
+  case attrs
+    (Nil -> AttrNone)
+    (Cons a rest -> if (T.equal (attrKey a) k) (AttrSome (attrVal a)) (getAttr k rest))
+
+hasAttr k attrs =
+  case (getAttr k attrs)
+    (AttrSome _ -> True)
+    (AttrNone -> False)
+
+setAttr k v attrs =
+  case attrs
+    (Nil -> Cons (UIAttr k v) Nil)
+    (Cons a rest -> if (T.equal (attrKey a) k) (Cons (UIAttr k v) rest) (Cons a (setAttr k v rest)))
+
+delAttr k attrs =
+  case attrs
+    (Nil -> Nil)
+    (Cons a rest -> if (T.equal (attrKey a) k) (delAttr k rest) (Cons a (delAttr k rest)))
+
+mergeAttrs base over =
+  case over
+    (Nil -> base)
+    (Cons a rest -> mergeAttrs (setAttr (attrKey a) (attrVal a) base) rest)
+
+// Class list stored in attribute "class" as JArr of unique JStr
+getClasses attrs =
+  case (getAttr "class" attrs)
+    (AttrSome j -> case j (J.JArr items -> extractStrs items) (_ -> Nil))
+    (AttrNone -> Nil)
+
+extractStrs xs =
+  case xs
+    (Nil -> Nil)
+    (Cons j rest -> case j (J.JStr s -> Cons s (extractStrs rest)) (_ -> extractStrs rest))
+
+setClasses cs attrs =
+  case cs
+    (Nil -> delAttr "class" attrs)
+    (_ -> setAttr "class" (J.JArr (L.map (\s -> J.JStr s) cs)) attrs)
+
+hasStr s xs =
+  case xs
+    (Nil -> False)
+    (Cons x rest -> if (T.equal s x) True (hasStr s rest))
+
+addClass cls attrs =
+  let cs = getClasses attrs in
+  if (hasStr cls cs) attrs (setClasses (L.append cs (Cons cls Nil)) attrs)
+
+removeClass cls attrs =
+  let cs = L.filter (\c -> if (T.equal c cls) False True) (getClasses attrs) in
+  setClasses cs attrs
+
+hasClass cls attrs = hasStr cls (getClasses attrs)
+
+// Convenience attribute builders
+titleAttr s = singleAttr "title" (J.JStr s)
+
+labelAttr s = singleAttr "label" (J.JStr s)
+
+hintAttr s = singleAttr "hint" (J.JStr s)
+
+valueAttr v = singleAttr "value" v
+
+enabledAttr b = singleAttr "enabled" (J.JBool b)
+
+optionalAttr b = singleAttr "optional" (J.JBool b)
+
+errorAttr s = singleAttr "error" (J.JStr s)
+
+minAttr n = singleAttr "min" (J.JInt n)
+
+maxAttr n = singleAttr "max" (J.JInt n)
+
+multipleAttr b = singleAttr "multiple" (J.JBool b)
+
+optionsAttr opts = singleAttr "options" (J.JArr (L.map (\s -> J.JStr s) opts))
+
+editorIdAttr eid = singleAttr "editorId" (J.JInt eid)
+
+textAttr s = singleAttr "text" (J.JStr s)
+
+columnsAttr cols = singleAttr "columns" (J.JArr (L.map (\s -> J.JStr s) cols))
+
+rowsAttr rows = singleAttr "rows" (J.JArr (L.map (\r -> J.JArr (L.map (\c -> J.JStr c) r)) rows))
+
+sizesAttr sizes = singleAttr "sizes" (J.JArr (L.map sizeToJson sizes))
+
+widthAttr sz = singleAttr "width" (sizeToJson sz)
+
+heightAttr sz = singleAttr "height" (sizeToJson sz)
+
+windowModeAttr m = singleAttr "windowMode" (J.JStr m)
+
+taskIdAttr tid = singleAttr "taskId" (J.JStr tid)
+
+variantAttr v = singleAttr "variant" (J.JStr v)
+
+// == UI node constructors & accessors =========================================
+
+uic t = UI t Nil Nil
+
+uia t attrs = UI t attrs Nil
+
+uiTypeOf u = case u (UI t a c -> t)
+
+uiAttrsOf u = case u (UI t a c -> a)
+
+uiChildren u = case u (UI t a c -> c)
+
+uiWithAttrs attrs u = case u (UI t a c -> UI t attrs c)
+
+uiWithChildren cs u = case u (UI t a c -> UI t a cs)
+
+// == Structural equality ======================================================
+
+attrsEq a1 a2 = allAttrsIn a1 a2 /\ allAttrKeysIn a2 a1
+
+allAttrsIn a1 a2 =
+  case a1
+    (Nil -> True)
+    (Cons a rest ->
+      case (getAttr (attrKey a) a2)
+        (AttrSome v -> if (J.jEq (attrVal a) v) (allAttrsIn rest a2) False)
+        (AttrNone -> False))
+
+allAttrKeysIn a1 a2 =
+  case a1
+    (Nil -> True)
+    (Cons a rest -> if (hasAttr (attrKey a) a2) (allAttrKeysIn rest a2) False)
+
+uiEq u1 u2 =
+  case u1
+    (UI t1 a1 c1 -> case u2
+      (UI t2 a2 c2 -> uiTypeEq t1 t2 /\ attrsEq a1 a2 /\ uiListEq c1 c2))
+
+uiListEq xs ys =
+  case xs
+    (Nil -> case ys (Nil -> True) (_ -> False))
+    (Cons a as -> case ys (Nil -> False) (Cons b bs -> uiEq a b /\ uiListEq as bs))
+
+// == applyUIChange ============================================================
+
+applyUIChange ch u =
+  case ch
+    (NoChange -> u)
+    (ReplaceUI newUi -> newUi)
+    (ChangeUI aChanges cChanges ->
+      case u (UI t attrs children ->
+        UI t (applyAttrChanges aChanges attrs) (applyChildChanges cChanges children)))
+
+applyAttrChanges cs attrs =
+  case cs
+    (Nil -> attrs)
+    (Cons c rest -> applyAttrChanges rest (applyOneAttrChange c attrs))
+
+applyOneAttrChange c attrs =
+  case c
+    (SetAttribute k v -> setAttr k v attrs)
+    (DelAttribute k -> delAttr k attrs)
+
+applyChildChanges cs children =
+  case cs
+    (Nil -> children)
+    (Cons ic rest -> applyChildChanges rest (applyIndexedChild ic children))
+
+applyIndexedChild ic children =
+  case ic
+    (AtChild idx cc -> applyChildChangeAt idx cc children)
+
+applyChildChangeAt !idx cc children =
+  case cc
+    (ChangeChild subCh -> mapAt idx (\u -> applyUIChange subCh u) children)
+    (RemoveChild -> removeAt idx children)
+    (InsertChild newUi -> insertAt idx newUi children)
+    (MoveChild toIdx -> moveChild idx toIdx children)
+
+mapAt !idx f xs =
+  case xs
+    (Nil -> Nil)
+    (Cons y ys -> if (idx == 0) (Cons (f y) ys) (Cons y (mapAt (idx - 1) f ys)))
+
+removeAt !idx xs =
+  case xs
+    (Nil -> Nil)
+    (Cons y ys -> if (idx == 0) ys (Cons y (removeAt (idx - 1) ys)))
+
+insertAt !idx x xs =
+  if (idx <= 0) (Cons x xs)
+  (case xs
+    (Nil -> Cons x Nil)
+    (Cons y ys -> Cons y (insertAt (idx - 1) x ys)))
+
+moveChild !fromIdx !toIdx children =
+  let n = L.length children in
+  if ((fromIdx < 0) \/ (fromIdx >= n) \/ (fromIdx == toIdx)) children
+  (let el = L.nth fromIdx children,
+       without = removeAt fromIdx children in
+   insertAt toIdx el without)
+
+// == diffUI ===================================================================
+
+diffUI oldUi newUi =
+  case oldUi
+    (UI t1 a1 c1 -> case newUi
+      (UI t2 a2 c2 ->
+        if (uiTypeEq t1 t2)
+          (let aDiff = diffAttrs a1 a2,
+               cDiff = diffChildren c1 c2 0 in
+           case aDiff
+             (Nil -> case cDiff (Nil -> NoChange) (_ -> ChangeUI Nil cDiff))
+             (_ -> ChangeUI aDiff cDiff))
+          (ReplaceUI newUi)))
+
+diffAttrs oldAttrs newAttrs =
+  L.append (diffAttrsSet oldAttrs newAttrs) (diffAttrsDel oldAttrs newAttrs)
+
+diffAttrsSet oldAttrs newAttrs =
+  case newAttrs
+    (Nil -> Nil)
+    (Cons a rest ->
+      let k = attrKey a,
+          v = attrVal a,
+          tailDiff = diffAttrsSet oldAttrs rest in
+      case (getAttr k oldAttrs)
+        (AttrNone -> Cons (SetAttribute k v) tailDiff)
+        (AttrSome oldV -> if (J.jEq oldV v) tailDiff (Cons (SetAttribute k v) tailDiff)))
+
+diffAttrsDel oldAttrs newAttrs =
+  case oldAttrs
+    (Nil -> Nil)
+    (Cons a rest ->
+      let k = attrKey a,
+          tailDiff = diffAttrsDel rest newAttrs in
+      if (hasAttr k newAttrs) tailDiff (Cons (DelAttribute k) tailDiff))
+
+diffChildren oldCs newCs !idx =
+  case oldCs
+    (Nil -> diffInsertRest newCs idx)
+    (Cons o os -> case newCs
+      (Nil -> diffRemoveRest oldCs idx)
+      (Cons n ns ->
+        let sub = diffUI o n,
+            rest = diffChildren os ns (idx + 1) in
+        case sub
+          (NoChange -> rest)
+          (_ -> Cons (AtChild idx (ChangeChild sub)) rest)))
+
+diffInsertRest newCs !idx =
+  case newCs
+    (Nil -> Nil)
+    (Cons n ns -> Cons (AtChild idx (InsertChild n)) (diffInsertRest ns (idx + 1)))
+
+diffRemoveRest oldCs !idx =
+  case oldCs
+    (Nil -> Nil)
+    (Cons o os -> Cons (AtChild idx RemoveChild) (diffRemoveRest os idx))
+
+// == JSON serialization =======================================================
+
+attrsToJson attrs = J.JObj (L.map (\a -> J.JField (attrKey a) (attrVal a)) attrs)
+
+uiToJson u =
+  case u
+    (UI t attrs cs ->
+      let base = Cons (J.JField "type" (J.JStr (uiTypeName t)))
+                 (Cons (J.JField "attributes" (attrsToJson attrs)) Nil),
+          fs = case cs (Nil -> base) (_ -> L.append base (Cons (J.JField "children" (J.JArr (L.map uiToJson cs))) Nil)) in
+      J.JObj fs)
+
+attrChangeToJson c =
+  case c
+    (SetAttribute k v -> J.JObj (Cons (J.JField "type" (J.JStr "set")) (Cons (J.JField "name" (J.JStr k)) (Cons (J.JField "value" v) Nil))))
+    (DelAttribute k -> J.JObj (Cons (J.JField "type" (J.JStr "del")) (Cons (J.JField "name" (J.JStr k)) Nil)))
+
+childChangeToJson ic =
+  case ic
+    (AtChild idx cc ->
+      let base = Cons (J.JField "index" (J.JInt idx)) Nil in
+      case cc
+        (ChangeChild ch -> J.JObj (Cons (J.JField "type" (J.JStr "change")) (L.append base (Cons (J.JField "change" (uiChangeToJson ch)) Nil))))
+        (RemoveChild -> J.JObj (Cons (J.JField "type" (J.JStr "remove")) base))
+        (InsertChild ui -> J.JObj (Cons (J.JField "type" (J.JStr "insert")) (L.append base (Cons (J.JField "ui" (uiToJson ui)) Nil))))
+        (MoveChild toIdx -> J.JObj (Cons (J.JField "type" (J.JStr "move")) (L.append base (Cons (J.JField "newIndex" (J.JInt toIdx)) Nil)))))
+
+uiChangeToJson ch =
+  case ch
+    (NoChange -> J.JObj (Cons (J.JField "type" (J.JStr "none")) Nil))
+    (ReplaceUI ui -> J.JObj (Cons (J.JField "type" (J.JStr "replace")) (Cons (J.JField "ui" (uiToJson ui)) Nil)))
+    (ChangeUI as cs ->
+      J.JObj (Cons (J.JField "type" (J.JStr "change"))
+             (Cons (J.JField "attributes" (J.JArr (L.map attrChangeToJson as)))
+             (Cons (J.JField "children" (J.JArr (L.map childChangeToJson cs))) Nil))))
+
+uiJsonStr u = J.encode (uiToJson u)
+
+uiChangeJsonStr ch = J.encode (uiChangeToJson ch)

@@ -1,0 +1,401 @@
+//%% [markdown]
+// # 6. Mini-Incidone (Kustwacht SAR-meldkamer)
+//
+// Deze demo combineert alle bouwstenen tot een iTasks-stijl commandocentrum in één scherm:
+// parallelle taken gekoppeld via een gedeelde `Share` (`TEditShare`, `TViewShare`, `TWatchBy`, `TStep`, `TWindow`), `ILayout`-splitsing (`arrangeAppShell`, `arrangeWithHeader`, `arrangeSplitHorizontal`, `arrangeSplitVertical`, `arrangeWithTabs`), `dynamicGridEditor` en een live OpenStreetMap (`ILeaflet`).
+//
+// - [**Open in volledig scherm (app-modus)**](notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&run=1&app=1)
+//
+// Probeer achtereenvolgens: klik een incident in de lijst of op de kaart, pas rechts de titel of zoekstraal aan, wijs een reddingseenheid toe (**Eenheid toewijzen**), verplaats eenheden (**▶ Simuleer eenheden**) of maak via **+ Nieuwe melding** (eventueel na eerst op zee geklikt te hebben) een incident aan in het modale venster.
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/leaflet.spp" as Lf
+import "experiments/itasks_ui/itask.spp" as TK
+
+// == Domeinmodel (alle veldnamen uniek) ========================================
+
+::Incident = { !incId : String, !incTitle : String, !incDesc : String, !incPrio : Int, !incStatus : String, !incPos : Lf.LatLng, !incRadiusM : Int, !incVesselId : String }
+
+::Vessel = { !vesId : String, !vesName : String, !vesPos : Lf.LatLng, !vesStatus : String, !vesTargetInc : String }
+
+::NewIncDraft = { !nidTitle : String, !nidDesc : String, !nidPrio : Int, !nidLat : Float, !nidLng : Float, !nidRadius : Int }
+
+::SarState = { !sarIncs : [Incident], !sarVessels : [Vessel], !sarSelInc : String, !sarSelVes : String, !sarLog : [String], !sarModalOpen : Bool, !sarDraftClick : Lf.LatLng, !sarClickSeq : Int, !sarNextNum : Int }
+
+prioLabel !p = if (p == 0) "Laag" (if (p == 2) "Urgent" "Normaal")
+
+// == Initieel SAR-scenario (Noordzee) =========================================
+
+initIncidents =
+  [
+    Incident "INC-101" "Zeiljacht met motorpech" "Stuurboord roer vast bij Marsdiep, 3 opvarenden" 1 "Open" (Lf.LatLng 52.990 4.650) 1500 "",
+    Incident "INC-102" "Man overboord melding" "Vissersschip meldt drenkeling ten westen van IJmuiden" 2 "Urgent" (Lf.LatLng 52.470 4.380) 2400 "",
+    Incident "INC-103" "Container drijvend in vaargeul" "Deels onder water ten noordwesten van Scheveningen" 1 "Open" (Lf.LatLng 52.140 4.180) 1200 ""
+  ]
+
+initVessels =
+  [
+    Vessel "KNRM-1" "KNRM Koos van Messel" (Lf.LatLng 52.961 4.761) "Beschikbaar" "",
+    Vessel "KW-2" "Kustwacht Visarend" (Lf.LatLng 52.463 4.558) "Beschikbaar" "",
+    Vessel "SAR-3" "SAR Helikopter PH-NCG" (Lf.LatLng 52.915 4.781) "Beschikbaar" ""
+  ]
+
+initLog =
+  [
+    "14:02 [SYSTEEM] Kustwacht SAR-meldkamer gestart (Noordzee)",
+    "14:04 [INC-102] URGENT melding ontvangen nabij IJmuiden",
+    "14:05 [INC-101] Melding geregistreerd: Zeiljacht met motorpech"
+  ]
+
+sar0 =
+  SarState
+    initIncidents
+    initVessels
+    "INC-101"
+    "KNRM-1"
+    initLog
+    False
+    (Lf.LatLng 52.820 4.550)
+    0
+    104
+
+sarShare = TK.mkShare "mini_incidone" sar0
+
+// == Zuivere zoek- en updatehelpers ============================================
+
+findIncidentById idStr xs =
+  case xs
+    (Nil -> E.None)
+    (Cons it rest -> if (T.equal (incId it) idStr) (E.Some it) (findIncidentById idStr rest))
+
+findVesselById idStr xs =
+  case xs
+    (Nil -> E.None)
+    (Cons v rest -> if (T.equal (vesId v) idStr) (E.Some v) (findVesselById idStr rest))
+
+findAvailableVessel preferredId xs =
+  case (findVesselById preferredId xs)
+    (E.Some v -> if (T.equal (vesStatus v) "Beschikbaar") (E.Some v) (firstAvailable xs))
+    (E.None -> firstAvailable xs)
+
+firstAvailable xs =
+  case xs
+    (Nil -> E.None)
+    (Cons v rest -> if (T.equal (vesStatus v) "Beschikbaar") (E.Some v) (firstAvailable rest))
+
+mapIncById targetId fn xs =
+  L.map (\it -> if (T.equal (incId it) targetId) (fn it) it) xs
+
+mapVesById targetId fn xs =
+  L.map (\v -> if (T.equal (vesId v) targetId) (fn v) v) xs
+
+addLog msg s = SarState (sarIncs s) (sarVessels s) (sarSelInc s) (sarSelVes s) (Cons msg (sarLog s)) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s)
+
+countOpen incs =
+  L.length (L.filter (\it -> T.equal (incStatus it) "Afgesloten" == False) incs)
+
+countDeployed ves =
+  L.length (L.filter (\v -> T.equal (vesStatus v) "Ingezet") ves)
+
+// == 1. Bovenbalk (KPI-samenvatting + globale acties) =========================
+
+kpiText s =
+  T.concat [
+    "Mini-Incidone · Actief: ", T.showInt (countOpen (sarIncs s)),
+    " · Ingezet: ", T.showInt (countDeployed (sarVessels s)),
+    " · Geselecteerd: ", sarSelInc s
+  ]
+
+openModalAction _ store =
+  let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+        SarState (sarIncs s) (sarVessels s) (sarSelInc s) (sarSelVes s) (sarLog s) True (sarDraftClick s) (sarClickSeq s) (sarNextNum s)) in
+  (TK.KeepTask, store1)
+
+moveStep !a !b = a + (b - a) * 0.35
+
+moveVesselOnce incs v =
+  if (T.isEmpty (vesTargetInc v)) v
+  (case (findIncidentById (vesTargetInc v) incs)
+    (E.None -> v)
+    (E.Some target ->
+      let p0 = vesPos v,
+          p1 = incPos target,
+          nextPos = Lf.LatLng (moveStep (Lf.llLat p0) (Lf.llLat p1)) (moveStep (Lf.llLng p0) (Lf.llLng p1)) in
+      Vessel (vesId v) (vesName v) nextPos (vesStatus v) (vesTargetInc v)))
+
+simulateUnitsAction _ store =
+  let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+        let nDep = countDeployed (sarVessels s) in
+        if (nDep == 0)
+          (addLog "[SIM] Geen ingezette eenheden om te verplaatsen (wijs eerst een eenheid toe)" s)
+          (let moved = L.map (moveVesselOnce (sarIncs s)) (sarVessels s),
+               msg = T.concat ["[SIM] Positie bijgewerkt voor ", T.showInt nDep, " ingezette eenheid/eenheden"],
+               s1 = SarState (sarIncs s) moved (sarSelInc s) (sarSelVes s) (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s) in
+           addLog msg s1)) in
+  (TK.KeepTask, store1)
+
+headerBar =
+  TK.withLayout Lay.arrangeToolBar
+    (TK.withActions
+      (TK.viewShareLens "" sarShare (\s -> E.Some (kpiText s)) (E.labelView (\t -> t)))
+      [
+        TK.onAlwaysStyled "+ Nieuwe melding" "primary" openModalAction,
+        TK.onAlways "▶ Simuleer eenheden" simulateUnitsAction
+      ])
+
+// == 2. Linkerpaneel: dynamische incidentenlijst ==============================
+
+incGridEditor =
+  E.dynamicGridEditor
+    ["ID", "Melding", "Prio", "Status"]
+    (\it -> [incId it, incTitle it, prioLabel (incPrio it), incStatus it])
+    (\a b -> T.equal (incId a) (incId b))
+
+getIncGrid s = E.Some (sarIncs s, findIncidentById (sarSelInc s) (sarIncs s))
+
+setIncGrid it s = SarState (sarIncs s) (sarVessels s) (incId it) (sarSelVes s) (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s)
+
+incidentsPanel =
+  TK.withLayout (Lay.frameCompact "Incidenten")
+    (TK.editShareLens "" sarShare getIncGrid setIncGrid incGridEditor)
+
+// == 3. Midden-boven: OpenStreetMap afgeleid uit SarState =====================
+
+incKind it =
+  if (T.equal (incStatus it) "Afgesloten") "closed"
+  (if (incPrio it == 2) "urgent" "incident")
+
+vesKind v =
+  if (T.equal (vesStatus v) "Ingezet") "assigned" "vessel"
+
+incToMarker it =
+  Lf.MapMarker (incId it) (incPos it) (T.concat [incId it, ": ", incTitle it]) (incKind it) (T.concat [incStatus it, " · ", prioLabel (incPrio it)])
+
+vesToMarker v =
+  Lf.MapMarker (vesId v) (vesPos v) (vesName v) (vesKind v) (vesStatus v)
+
+incToCircle it =
+  let col = if (incPrio it == 2) "#ef4444" "#f59e0b" in
+  Lf.MapCircle (T.append "CIR-" (incId it)) (incPos it) (incRadiusM it) col (incTitle it)
+
+vesselRoute incs v =
+  if (T.isEmpty (vesTargetInc v)) Nil
+  (case (findIncidentById (vesTargetInc v) incs)
+    (E.None -> Nil)
+    (E.Some tgt ->
+      [Lf.MapLine (T.append "RT-" (vesId v)) [vesPos v, incPos tgt] "#38bdf8" (T.concat [vesName v, " → ", incId tgt])]))
+
+sarToMap s =
+  let incs = sarIncs s,
+      ves = sarVessels s,
+      markers = L.append (L.map incToMarker incs) (L.map vesToMarker ves),
+      openIncs = L.filter (\it -> T.equal (incStatus it) "Afgesloten" == False) incs,
+      circles = L.map incToCircle openIncs,
+      lines = L.concat (L.map (vesselRoute incs) ves) in
+  Lf.LeafletMap (Lf.LatLng 52.62 4.55) 8 markers lines circles (sarSelInc s) (E.Some (sarDraftClick s)) (sarClickSeq s)
+
+mapToSar newMap s =
+  let sel = Lf.mapSelectedId newMap,
+      nextInc = case (findIncidentById sel (sarIncs s)) (E.Some _ -> sel) (E.None -> sarSelInc s),
+      nextVes = case (findVesselById sel (sarVessels s)) (E.Some _ -> sel) (E.None -> sarSelVes s),
+      clkChanged = Lf.mapClickCount newMap != sarClickSeq s,
+      nextPos = if clkChanged (case (Lf.mapLastClick newMap) (E.Some p -> p) (E.None -> sarDraftClick s)) (sarDraftClick s),
+      nextSeq = Lf.mapClickCount newMap in
+  SarState (sarIncs s) (sarVessels s) nextInc nextVes (sarLog s) (sarModalOpen s) nextPos nextSeq (sarNextNum s)
+
+mapPanel =
+  TK.withLayout (Lay.frameCompact "Noordzee — OpenStreetMap (klik kaart voor locatie of marker om te selecteren)")
+    (TK.editShareLens "" sarShare (\s -> E.Some (sarToMap s)) mapToSar (Lf.leafletEditor U.noAttrs))
+
+// == 4. Midden-onder: Tabbladen Logboek & Eenheden ============================
+
+formatLogEntries xs =
+  case xs
+    (Nil -> "Nog geen meldingen.")
+    (_ -> T.join (T.fromChar (chr 10)) xs)
+
+logTab =
+  TK.viewShareLens "Logboek" sarShare (\s -> E.Some (formatLogEntries (sarLog s))) (E.textView (\t -> t))
+
+vesGridEditor =
+  E.dynamicGridEditor
+    ["ID", "Eenheid", "Status", "Doel"]
+    (\v -> [vesId v, vesName v, vesStatus v, if (T.isEmpty (vesTargetInc v)) "—" (vesTargetInc v)])
+    (\a b -> T.equal (vesId a) (vesId b))
+
+getVesGrid s = E.Some (sarVessels s, findVesselById (sarSelVes s) (sarVessels s))
+
+setVesGrid v s = SarState (sarIncs s) (sarVessels s) (sarSelInc s) (vesId v) (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s)
+
+vesselsTab =
+  TK.editShareLens "Eenheden" sarShare getVesGrid setVesGrid vesGridEditor
+
+bottomTabsPanel =
+  TK.withLayout Lay.arrangeWithTabs
+    (TK.par2 logTab vesselsTab)
+
+centerPane =
+  TK.withLayout (Lay.arrangeSplitVertical [U.FlexWeight 3, U.FlexWeight 2])
+    (TK.par2 mapPanel bottomTabsPanel)
+
+// == 5. Rechterpaneel: Detail-editor (TWatchBy op geselecteerde incidentId) ===
+
+detailEditor =
+  E.pairEditor
+    (E.pairEditor
+      (E.withLabel "Titel" E.textField)
+      (E.withLabel "Omschrijving" E.textArea))
+    (E.pairEditor
+      (E.withLabel "Prioriteit" (E.dropdown ["Laag", "Normaal", "Urgent"]))
+      (E.withLabel "Zoekstraal (m)" (E.slider 200 6000)))
+
+getDetail targetId s =
+  case (findIncidentById targetId (sarIncs s))
+    (E.None -> E.None)
+    (E.Some it -> E.Some ((incTitle it, incDesc it), (incPrio it, incRadiusM it)))
+
+setDetail targetId vals s =
+  let !((ttl, dsc), (pr, rad)) = vals,
+      nextIncs = mapIncById targetId (\it ->
+        Incident (incId it) ttl dsc pr (incStatus it) (incPos it) rad (incVesselId it)) (sarIncs s) in
+  SarState nextIncs (sarVessels s) (sarSelInc s) (sarSelVes s) (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s)
+
+canAssign targetId _ store =
+  let !(_, s, _) = TK.shareRead store sarShare in
+  case (findIncidentById targetId (sarIncs s))
+    (E.None -> False)
+    (E.Some it ->
+      if (T.equal (incStatus it) "Afgesloten") False
+      (case (findAvailableVessel (sarSelVes s) (sarVessels s))
+        (E.Some _ -> True)
+        (E.None -> False)))
+
+canClose targetId _ store =
+  let !(_, s, _) = TK.shareRead store sarShare in
+  case (findIncidentById targetId (sarIncs s))
+    (E.None -> False)
+    (E.Some it -> T.equal (incStatus it) "Afgesloten" == False)
+
+assignUnitAction targetId _ store =
+  let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+        case (findIncidentById targetId (sarIncs s))
+          (E.None -> s)
+          (E.Some it ->
+            case (findAvailableVessel (sarSelVes s) (sarVessels s))
+              (E.None -> s)
+              (E.Some ves ->
+                let vid = vesId ves,
+                    prevVid = incVesselId it,
+                    ves1 = if (T.isEmpty prevVid) (sarVessels s)
+                             (mapVesById prevVid (\v -> Vessel (vesId v) (vesName v) (vesPos v) "Beschikbaar" "") (sarVessels s)),
+                    ves2 = mapVesById vid (\v -> Vessel (vesId v) (vesName v) (vesPos v) "Ingezet" targetId) ves1,
+                    incs1 = mapIncById targetId (\x -> Incident (incId x) (incTitle x) (incDesc x) (incPrio x) "In behandeling" (incPos x) (incRadiusM x) vid) (sarIncs s),
+                    msg = T.concat ["[INZET] ", vesName ves, " toegewezen aan ", targetId],
+                    s1 = SarState incs1 ves2 (sarSelInc s) vid (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s) in
+                addLog msg s1))) in
+  (TK.KeepTask, store1)
+
+closeIncidentAction targetId _ store =
+  let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+        let ves1 = L.map (\v -> if (T.equal (vesTargetInc v) targetId) (Vessel (vesId v) (vesName v) (vesPos v) "Beschikbaar" "") v) (sarVessels s),
+            incs1 = mapIncById targetId (\x -> Incident (incId x) (incTitle x) (incDesc x) (incPrio x) "Afgesloten" (incPos x) (incRadiusM x) "") (sarIncs s),
+            msg = T.concat ["[SLUIT] ", targetId, " afgesloten; gekoppelde eenheden weer beschikbaar"],
+            s1 = SarState incs1 ves1 (sarSelInc s) (sarSelVes s) (sarLog s) (sarModalOpen s) (sarDraftClick s) (sarClickSeq s) (sarNextNum s) in
+        addLog msg s1) in
+  (TK.KeepTask, store1)
+
+metaFor tid s =
+  case (findIncidentById tid (sarIncs s))
+    (E.None -> "Geen incident geselecteerd")
+    (E.Some it ->
+      T.concat [
+        incId it, " · ", incStatus it,
+        " · ", Lf.formatLatLng (incPos it),
+        if (T.isEmpty (incVesselId it)) " · geen eenheid" (T.append " · eenheid: " (incVesselId it))
+      ])
+
+mkDetailSpec s =
+  let tid = sarSelInc s,
+      formAndActions =
+        TK.withLayout Lay.standardFormLayout
+          (TK.withActions
+            (TK.par2
+              (TK.viewShareLens "" sarShare (\cur -> E.Some (metaFor tid cur)) (E.labelView (\t -> t)))
+              (TK.editShareLens "" sarShare (getDetail tid) (setDetail tid) detailEditor))
+            [
+              TK.onActionStyled "Eenheid toewijzen" "primary" (canAssign tid) (assignUnitAction tid),
+              TK.onActionStyled "Sluit incident" "danger" (canClose tid) (closeIncidentAction tid)
+            ]) in
+  formAndActions
+
+detailPanel =
+  TK.withLayout (Lay.frameCompact "Incidentdetails")
+    (TK.watchBy sarShare (\s -> sarSelInc s) mkDetailSpec)
+
+// == 6. Modaal venster voor nieuwe melding (UIWindow / native <dialog>) ======
+
+newIncEditor =
+  E.mapEditorRead (\d -> (((nidTitle d, nidDesc d), nidPrio d), ((nidLat d, nidLng d), nidRadius d)))
+    (E.mapEditorValid (\p -> let !(((t, ds), pr), ((la, lo), rd)) = p in NewIncDraft t ds pr la lo rd)
+      (E.pairEditor
+        (E.pairEditor
+          (E.pairEditor
+            (E.withLabel "Titel" E.textField)
+            (E.withLabel "Omschrijving" E.textArea))
+          (E.withLabel "Prioriteit" (E.dropdown ["Laag", "Normaal", "Urgent"])))
+        (E.pairEditor
+          (E.pairEditor
+            (E.withLabel "Breedtegraad" E.decimalField)
+            (E.withLabel "Lengtegraad" E.decimalField))
+          (E.withLabel "Zoekstraal (m)" (E.slider 200 6000)))))
+
+closeModalStore store =
+  let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+        SarState (sarIncs s) (sarVessels s) (sarSelInc s) (sarSelVes s) (sarLog s) False (sarDraftClick s) (sarClickSeq s) (sarNextNum s)) in
+  store1
+
+createIncidentAction dOpt store =
+  case dOpt
+    (E.None -> (TK.KeepTask, store))
+    (E.Some d ->
+      let !(_, _, store1) = TK.shareModify store sarShare (\s ->
+            let idStr = T.append "INC-" (T.showInt (sarNextNum s)),
+                stStr = if (nidPrio d == 2) "Urgent" "Open",
+                inc = Incident idStr (nidTitle d) (nidDesc d) (nidPrio d) stStr (Lf.LatLng (nidLat d) (nidLng d)) (nidRadius d) "",
+                msg = T.concat ["[NIEUW] ", idStr, ": ", nidTitle d],
+                s1 = SarState (L.append (sarIncs s) [inc]) (sarVessels s) idStr (sarSelVes s) (sarLog s) False (sarDraftClick s) (sarClickSeq s) (sarNextNum s + 1) in
+            addLog msg s1) in
+      (TK.KeepTask, store1))
+
+cancelIncidentAction _ store = (TK.KeepTask, closeModalStore store)
+
+mkModalTask s =
+  if (sarModalOpen s == False) TK.TEmpty
+  (let p = sarDraftClick s,
+       initD = NewIncDraft "" "" 1 (Lf.llLat p) (Lf.llLng p) 1500 in
+   TK.inModalWindow "Nieuwe SAR-melding" closeModalStore
+     (TK.withLayout Lay.standardFormLayout
+       (TK.withActions
+         (TK.editTaskWith "" newIncEditor (E.Some initD))
+         [
+           TK.onValid "Aanmaken" createIncidentAction,
+           TK.onAlwaysStyled "Annuleren" "subtle" cancelIncidentAction
+         ])))
+
+modalLayer = TK.watchBy sarShare (\s -> if (sarModalOpen s) "open" "closed") mkModalTask
+
+// == Hoofdscherm ==============================================================
+
+mainSplit =
+  TK.withLayout (Lay.arrangeSplitHorizontal [U.ExactPx 300, U.FlexWeight 1, U.ExactPx 340])
+    (TK.par3 incidentsPanel centerPane detailPanel)
+
+sarRootSpec =
+  TK.withLayout (Lay.SequenceLayouts [Lay.arrangeAppShell, Lay.arrangeWithHeader 54])
+    (TK.par3 headerBar mainSplit modalLayer)
+//%%
+TK.fullscreenApp sarRootSpec
