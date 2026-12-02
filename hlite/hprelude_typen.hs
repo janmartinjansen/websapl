@@ -109,6 +109,16 @@ fromIntegralG x = fromInteger (toInteger x)
 realToFracG :: (Real a, Fractional b) => a -> b
 realToFracG x = fromRational (toRational x)
 
+-- Immutable vectors with lazy elements, for the library module Data.Array
+-- (micro_haskell/hlite/lib/Data/Array.hs, Haskell 98 section E, 1 December
+-- 2026). A Vec_ is a VM array (hprelude.spp); Vec_ itself is never built.
+data Vec_ a = Vec_
+vecFromList_ :: Int -> [a] -> Vec_ a
+vecIndex_ :: Vec_ a -> Int -> a
+vecToList_ :: Vec_ a -> [a]
+vecUpdate_ :: Vec_ a -> [(Int, a)] -> Vec_ a
+vecAccum_ :: (e -> a -> e) -> Vec_ e -> [(Int, a)] -> Vec_ e
+
 -- Ratio and Rational (Haskell 98 section C, report ch. 12, 1 December 2026).
 -- A Ratio is always reduced, with a positive denominator. MkRatio is the
 -- constructor (the report's :%); hprelude.spp makes literals (hp_ratLit)
@@ -434,6 +444,21 @@ chr :: Int -> Char
 isDigit, isUpper, isLower, isAlpha, isAlphaNum, isSpace :: Char -> Bool
 toUpper, toLower :: Char -> Char
 digitToInt :: Char -> Int
+
+-- Haskell 98's Char module (1 December 2026): digitToInt also for hex digits.
+intToDigit :: Int -> Char
+intToDigit i
+  | i >= 0 && i <= 9 = toEnum (fromEnum '0' + i)
+  | i >= 10 && i <= 15 = toEnum (fromEnum 'a' + i - 10)
+  | otherwise = error "Char.intToDigit: not a digit"
+
+isHexDigit, isOctDigit :: Char -> Bool
+isHexDigit c = isDigit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+isOctDigit c = c >= '0' && c <= '7'
+
+-- The shortest digits of a Double >= 0 and k with x = 0.ds * 10^k (GHC's
+-- floatToDigits 10), for the library module Numeric.
+floatToDigits10_ :: Double -> ([Int], Int)
 
 -- lijsten
 (++) :: [a] -> [a] -> [a]
@@ -1287,6 +1312,180 @@ userError s = IOError s
 
 ioError :: IOError -> IO a
 ioError (IOError s) = error ("user error (" ++ s ++ ")")
+
+-- catch (Haskell 98 Prelude): only IO errors (ioError, userError), as GHC's;
+-- any other error goes on (hprelude.spp, a catch-all try).
+catch :: IO a -> (IOError -> IO a) -> IO a
+
+-- The same under its name in System.IO.Error (GHC's Prelude has no catch).
+catchIOError :: IO a -> (IOError -> IO a) -> IO a
+catchIOError m h = catch m h
+
+-- Haskell 98's IO module (1 December 2026): the three standard handles.
+-- stderr writes to the same stream as stdout (the VM has one).
+data Handle = Handle_ Int
+data BufferMode = NoBuffering | LineBuffering | BlockBuffering (Maybe Int) deriving (Eq, Ord, Show)
+data IOMode = ReadMode | WriteMode | AppendMode | ReadWriteMode deriving (Eq, Ord, Show)
+
+stdin, stdout, stderr :: Handle
+stdin = Handle_ 0
+stdout = Handle_ 1
+stderr = Handle_ 2
+
+hPutStr :: Handle -> String -> IO ()
+hPutStr (Handle_ n) s = if n == 0 then ioError (userError "hPutStr: stdin is not writable") else putStr s
+
+hPutStrLn :: Handle -> String -> IO ()
+hPutStrLn h s = hPutStr h (s ++ "\n")
+
+hPutChar :: Handle -> Char -> IO ()
+hPutChar h c = hPutStr h [c]
+
+hPrint :: Show a => Handle -> a -> IO ()
+hPrint h x = hPutStrLn h (show x)
+
+hGetLine :: Handle -> IO String
+hGetLine (Handle_ n) = if n == 0 then getLine else ioError (userError "hGetLine: not stdin")
+
+hGetChar :: Handle -> IO Char
+hGetChar (Handle_ n) = if n == 0 then getChar else ioError (userError "hGetChar: not stdin")
+
+hGetContents :: Handle -> IO String
+hGetContents (Handle_ n) = if n == 0 then getContents else ioError (userError "hGetContents: not stdin")
+
+hIsEOF :: Handle -> IO Bool
+hIsEOF (Handle_ n) = if n == 0 then isEOF else return False
+
+hFlush, hClose :: Handle -> IO ()
+hFlush h = return ()
+hClose h = return ()
+
+hSetBuffering :: Handle -> BufferMode -> IO ()
+hSetBuffering h m = return ()
+
+-- Haskell 98's List, Maybe, Char and Monad modules: the names that were
+-- missing (1 December 2026).
+elemIndices :: Eq a => a -> [a] -> [Int]
+elemIndices x xs = findIndices (== x) xs
+
+findIndices :: (a -> Bool) -> [a] -> [Int]
+findIndices p xs = [i | (x, i) <- zip xs [0 ..], p x]
+
+nubBy :: (a -> a -> Bool) -> [a] -> [a]
+nubBy eq [] = []
+nubBy eq (x : xs) = x : nubBy eq (filter (\y -> not (eq x y)) xs)
+
+deleteBy :: (a -> a -> Bool) -> a -> [a] -> [a]
+deleteBy eq x [] = []
+deleteBy eq x (y : ys) = if eq x y then ys else y : deleteBy eq x ys
+
+unionBy :: (a -> a -> Bool) -> [a] -> [a] -> [a]
+unionBy eq xs ys = xs ++ foldl (flip (deleteBy eq)) (nubBy eq ys) xs
+
+intersectBy :: (a -> a -> Bool) -> [a] -> [a] -> [a]
+intersectBy eq xs ys = [x | x <- xs, any (eq x) ys]
+
+(\\) :: Eq a => [a] -> [a] -> [a]
+xs \\ ys = foldl (flip delete) xs ys
+
+mapAccumL :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
+mapAccumL f s [] = (s, [])
+mapAccumL f s (x : xs) = let (s', y) = f s x
+                             (s'', ys) = mapAccumL f s' xs
+                         in (s'', y : ys)
+
+mapAccumR :: (acc -> x -> (acc, y)) -> acc -> [x] -> (acc, [y])
+mapAccumR f s [] = (s, [])
+mapAccumR f s (x : xs) = let (s', ys) = mapAccumR f s xs
+                             (s'', y) = f s' x
+                         in (s'', y : ys)
+
+unfoldr :: (b -> Maybe (a, b)) -> b -> [a]
+unfoldr f b = case f b of
+  Nothing -> []
+  Just (a, b') -> a : unfoldr f b'
+
+genericLength :: Num i => [b] -> i
+genericLength xs = fromInteger (toInteger (length xs))
+
+genericTake, genericDrop :: Integral i => i -> [a] -> [a]
+genericTake n xs = take (fromIntegral n) xs
+genericDrop n xs = drop (fromIntegral n) xs
+
+genericSplitAt :: Integral i => i -> [b] -> ([b], [b])
+genericSplitAt n xs = splitAt (fromIntegral n) xs
+
+genericIndex :: Integral a => [b] -> a -> b
+genericIndex xs n = xs !! fromIntegral n
+
+genericReplicate :: Integral i => i -> a -> [a]
+genericReplicate n x = replicate (fromIntegral n) x
+
+zip4 :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
+zip4 (a : as) (b : bs) (c : cs) (d : ds) = (a, b, c, d) : zip4 as bs cs ds
+zip4 as bs cs ds = []
+
+zipWith4 :: (a -> b -> c -> d -> e) -> [a] -> [b] -> [c] -> [d] -> [e]
+zipWith4 f (a : as) (b : bs) (c : cs) (d : ds) = f a b c d : zipWith4 f as bs cs ds
+zipWith4 f as bs cs ds = []
+
+unzip4 :: [(a, b, c, d)] -> ([a], [b], [c], [d])
+unzip4 xs = (map (\(a, b, c, d) -> a) xs, map (\(a, b, c, d) -> b) xs, map (\(a, b, c, d) -> c) xs, map (\(a, b, c, d) -> d) xs)
+
+listToMaybe :: [a] -> Maybe a
+listToMaybe [] = Nothing
+listToMaybe (x : xs) = Just x
+
+maybeToList :: Maybe a -> [a]
+maybeToList Nothing = []
+maybeToList (Just x) = [x]
+
+isAscii, isControl, isPrint, isPunctuation :: Char -> Bool
+isAscii c = fromEnum c < 128
+isControl c = fromEnum c < 32 || fromEnum c == 127
+isPrint c = not (isControl c) && fromEnum c < 128 || fromEnum c >= 160
+isPunctuation c = c `elem` "!\"#%&'()*,-./:;?@[\\]_{}"
+
+class Monad m => MonadPlus m where
+  mzero :: m a
+  mplus :: m a -> m a -> m a
+
+instance MonadPlus Maybe where
+  mzero = Nothing
+  mplus Nothing ys = ys
+  mplus xs ys = xs
+
+instance MonadPlus [] where
+  mzero = []
+  mplus xs ys = xs ++ ys
+
+msum :: MonadPlus m => [m a] -> m a
+msum xs = foldr mplus mzero xs
+
+guard :: MonadPlus m => Bool -> m ()
+guard b = if b then return () else mzero
+
+ap :: Monad m => m (a -> b) -> m a -> m b
+ap mf mx = do { f <- mf; x <- mx; return (f x) }
+
+liftM :: Monad m => (a -> b) -> m a -> m b
+liftM f m = do { x <- m; return (f x) }
+
+liftM2 :: Monad m => (a -> b -> c) -> m a -> m b -> m c
+liftM2 f a b = do { x <- a; y <- b; return (f x y) }
+
+liftM3 :: Monad m => (a -> b -> c -> d) -> m a -> m b -> m c -> m d
+liftM3 f a b c = do { x <- a; y <- b; z <- c; return (f x y z) }
+
+foldM_ :: Monad m => (a -> b -> m a) -> a -> [b] -> m ()
+foldM_ f a xs = foldM f a xs >> return ()
+
+filterM :: Monad m => (a -> m Bool) -> [a] -> m [a]
+filterM p [] = return []
+filterM p (x : xs) = do { b <- p x; ys <- filterM p xs; return (if b then x : ys else ys) }
+
+mapAndUnzipM :: Monad m => (a -> m (b, c)) -> [a] -> m ([b], [c])
+mapAndUnzipM f xs = mapM f xs >>= return . unzip
 
 -- == Read (Haskell 98 report 6.3.3 and 8; 30 November 2026) ==
 

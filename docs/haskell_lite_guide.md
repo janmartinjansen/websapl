@@ -106,6 +106,18 @@ What works (all checked against GHC):
 - **Imports**: `Data.List`, `Data.Char`, `Data.Maybe`, `Control.Monad` and
   friends are accepted (their functions are always available);
   `Data.Map` and `Data.Set` are real modules with qualified names.
+  The report's libraries `Data.Array` (`Array`), `Data.Ix` (`Ix`),
+  `Data.Complex` (`Complex`) and `Numeric` are Haskell modules in
+  `micro_haskell/hlite/lib/`, read only when imported. `System.IO` has the
+  three handles (`hPutStrLn stdout`, `hGetLine stdin`, `hFlush`, ...) and
+  `catchIOError` (also `catch`) catches IO errors.
+- **Your own modules** (since 1 December 2026, with `hlite.sh`): `import A`
+  reads `A.hs` (`A.B`: `A/B.hs`) next to the main program; `qualified`,
+  `as`, `hiding`, import and export lists (also `T(..)` and `module M`)
+  work, and fixity declarations count across modules. The whole program is
+  compiled at once; a name that two modules define gets a hidden suffix in
+  the generated code. Two modules defining the same *operator* is not
+  supported (a clear message).
 
 A larger example, using a class, a record, a monad and a map:
 
@@ -369,9 +381,12 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   instance like `instance Functor Int` is rejected with a clear message);
   a failing pattern in a `do` of your own monad without `MonadFail` is a
   run-time error.
-- **Modules**: one module per program (in the notebook: all Haskell cells
-  together). Imports of the standard modules are accepted; your own modules
-  cannot be imported yet.
+- **Modules**: own modules work in whole programs (`hlite.sh`); a notebook
+  is one module (all Haskell cells together), and there an import of an own
+  module or a library module such as `Data.Array` is not possible yet. A
+  module is compiled together with the program, not separately.
+- **Floats**: `cosh` and `sinh` are computed from `exp` and can differ from
+  GHC's `Float` in the last digit.
 - **Notebook** (WebSapl, since 30 November 2026): Haskell cells run in the
   notebook's incremental session with the Sapl cells; a changed cell is
   translated again with the whole program, but only what changed is

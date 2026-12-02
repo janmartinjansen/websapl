@@ -210,7 +210,8 @@ bash micro_haskell/hlite/hlite.sh --spp Program.hs   # only the Sapl+ translatio
           <li><strong>Data types:</strong> <code>data</code> with <code>deriving (Eq, Ord, Show, Enum)</code>, records (create, update and match), <code>type</code> synonyms.</li>
           <li><strong>Type classes:</strong> the standard classes (<code>Eq</code>, <code>Ord</code>, <code>Show</code>, <code>Num</code>, <code>Integral</code>, <code>Fractional</code>, <code>Floating</code>, <code>RealFrac</code>, <code>Enum</code>, <code>Read</code>), your own classes with default methods and superclasses, your own instances (also <code>instance Show a =&gt; Show (Tree a)</code>), overloaded functions and operators.</li>
           <li><strong>Functor, Applicative, Monad:</strong> <code>do</code> in any monad — <code>Maybe</code>, lists, <code>Either e</code>, <code>IO</code> and your own; <code>fmap</code>, <code>&lt;$&gt;</code>, <code>&lt;*&gt;</code>, <code>&gt;&gt;=</code>, <code>mapM</code>, <code>forM_</code>, <code>when</code>, <code>foldM</code>, <code>replicateM</code>, <code>traverse</code>, … (over lists).</li>
-          <li><strong>Imports:</strong> <code>Data.List</code>, <code>Data.Char</code>, <code>Data.Maybe</code>, <code>Control.Monad</code> and friends are accepted (their functions are always available); <code>Data.Map</code> and <code>Data.Set</code> are real modules with qualified names.</li>
+          <li><strong>Imports:</strong> <code>Data.List</code>, <code>Data.Char</code>, <code>Data.Maybe</code>, <code>Control.Monad</code> and friends are accepted (their functions are always available); <code>Data.Map</code> and <code>Data.Set</code> are real modules with qualified names. <code>Data.Array</code>, <code>Data.Ix</code>, <code>Data.Complex</code> and <code>Numeric</code> are library modules written in Haskell; <code>System.IO</code> has the three handles and <code>catchIOError</code>.</li>
+          <li><strong>Your own modules</strong> (in whole programs): <code>import A</code> reads <code>A.hs</code> next to the program; <code>qualified</code>, <code>as</code>, <code>hiding</code>, import and export lists, and fixity across modules. The whole program is compiled at once.</li>
         </ul>
         <p>A larger example, with a class, a record, a monad and a map:</p>
       </div>
@@ -410,7 +411,7 @@ form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]  -- i
         <dt>Classes</dt>
         <dd>Single-parameter classes only. There is no kind inference: an instance like <code>instance Functor Int</code> is rejected with a clear message. A failing pattern in a <code>do</code> of your own monad without <code>MonadFail</code> is a run-time error.</dd>
         <dt>Modules</dt>
-        <dd>One module per program (in the notebook: all Haskell cells together). Imports of the standard modules are accepted; your own modules cannot be imported yet.</dd>
+        <dd>Own modules work in whole programs; a notebook is one module, without own or library modules for now. Two modules may not define the same operator.</dd>
         <dt>Notebook</dt>
         <dd>Haskell cells run in the notebook's incremental session: a changed cell is translated again with the whole program, but only what changed is compiled and run again. A form shows named fields, not a record of your own type as <code>D.form</code> does in a Sapl cell.</dd>
       </dl>

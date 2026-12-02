@@ -25,6 +25,9 @@
 ::HT_Map_ = H_MTip_ | H_MBin_ !n !k v !l !r
 ::HT_Set_ = H_MSet_ !m
 ::HT_IOError = H_IOError x
+::HT_Handle = H_Handle_ n
+::HT_BufferMode = H_NoBuffering | H_LineBuffering | H_BlockBuffering x
+::HT_IOMode = H_ReadMode | H_WriteMode | H_AppendMode | H_ReadWriteMode
 
 // show van een Map of Set als argument van een constructor: tussen haakjes.
 hp_showPar d s r = if (d > 10) (Cons '(' (op_pp s (Cons ')' r))) (op_pp s r)
@@ -196,7 +199,7 @@ h_isAlphaNum c = h_isAlpha c \/ h_isDigit c
 h_isSpace !c = hp_eqI c ' ' \/ (c >= 9 /\ c <= 13)
 h_toUpper c = if (h_isLower c) (chr (ord c - 32)) c
 h_toLower c = if (h_isUpper c) (chr (ord c + 32)) c
-h_digitToInt c = ord c - 48
+h_digitToInt !c = if (c >= 'a' /\ c <= 'f') (ord c - 87) (if (c >= 'A' /\ c <= 'F') (ord c - 55) (if (c >= '0' /\ c <= '9') (ord c - 48) (error "Char.digitToInt: not a digit")))
 
 // == Lijsten ======================================================================
 
@@ -544,6 +547,7 @@ hs_D d x r = let y = hp_toF x in
   (if (y < 0.0 \/ hp_isNegZero y)
      (if (d > 6) (Cons '(' (Cons '-' (hp_showPosD (0.0 - y) (Cons ')' r)))) (Cons '-' (hp_showPosD (0.0 - y) r)))
      (hp_showPosD y r))))
+h_floatToDigits10_ !y = if (hp_eqD y 0.0) (Cons 0 Nil, 0) (let (f, e) = hp_decode y 0 in hp_floatToDigits f e (hp_estK y))
 hp_isNegZero !y = if (hp_eqD y 0.0) (eqnum (hp_fcls (1.0 / y)) 2) False
 
 // y eindig en >= 0.
@@ -699,6 +703,8 @@ h_nbDisplayMark d = let !a = writeMArray hp_dispReg 0 d in hp_unpack hp_dispMark
 
 ::HT_Big = HP_Big !s m
 ::HT_Ratio = H_MkRatio n d
+::HT_Vec_ = H_Vec_
+::HT_Lazy = HP_Lazy x
 
 hp_isSm !x = eqnum (typeId x) 1
 
@@ -890,4 +896,33 @@ hp_smallBits !x !k = if (eqnum x 0) k (hp_smallBits (x / 2) (k + 1))
 
 // A Double literal with more than 18 digits or a large exponent (naarspp.spp).
 hp_litD ds !e = hp_ratToD (hp_ratLit ds e)
+
+// == Vectors for Data.Array (Haskell 98 section E, 1 December 2026) ==============
+// A VM array of HP_Lazy cells: an element is only computed when it is read
+// (an array may refer to itself, as in dynamic programming). vecUpdate_ and
+// vecAccum_ copy (Haskell's // is O(n) too); accum is strict in each result,
+// as GHC's accumArray.
+h_vecFromList_ !n xs = hp_vecFill (newMArray n (HP_Lazy (error "(Array.!): undefined array element"))) 0 n xs
+hp_vecFill !a !i !n xs = if (i >= n) a (case xs (Nil -> a) (Cons x rest -> let !w = writeMArray a i (HP_Lazy x) in hp_vecFill a (i + 1) n rest))
+h_vecIndex_ !a !i = case (readMArray a i) (HP_Lazy x -> x)
+h_vecToList_ !a = hp_vecList a 0 (sizeMArray a)
+hp_vecList a !i !n = if (i >= n) Nil (Cons (h_vecIndex_ a i) (hp_vecList a (i + 1) n))
+hp_vecCopy !a = let !n = sizeMArray a in hp_vecCopyN a (newMArray n 0) 0 n
+hp_vecCopyN !a !b !i !n = if (i >= n) b (let !w = writeMArray b i (readMArray a i) in hp_vecCopyN a b (i + 1) n)
+h_vecUpdate_ !a ps = hp_vecSet (hp_vecCopy a) ps
+hp_vecSet !b Nil = b
+hp_vecSet !b (Cons (i, x) rest) = let !w = writeMArray b i (HP_Lazy x) in hp_vecSet b rest
+h_vecAccum_ f !a ps = hp_vecAcc f (hp_vecCopy a) ps
+hp_vecAcc f !b Nil = b
+// The old cell is read before the slot is written (a lazy read afterwards
+// would see the new value: an endless list for accum (flip (:))).
+hp_vecAcc f !b (Cons (i, x) rest) = case (readMArray b i) (HP_Lazy v -> let !y = f v x in let !w = writeMArray b i (HP_Lazy y) in hp_vecAcc f b rest)
+
+// == catch (Haskell 98, 1 December 2026) ==========================================
+// Only an IO error (its message starts with "user error ("), as GHC's catch;
+// another error goes on.
+h_catch m h w = try (hp_catchRun m w) (hp_catchH h w)
+hp_catchRun m w = case (m w) (HIORes a -> HIORes a)
+hp_catchH h w msg = if (hp_isUserErr msg) (h (H_IOError (hp_unpack (strslice msg 12 (strlen msg - 1)))) w) (error msg)
+hp_isUserErr msg = strlen msg >= 13 /\ strslice msg 0 12 == "user error ("
 
