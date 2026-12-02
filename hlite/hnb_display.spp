@@ -30,7 +30,7 @@ hnb_event ev =
     (D.Key k -> H_Key (hp_unpack k))
     (D.Tick ms -> H_Tick ms)
     (D.Input f s -> H_Input (hp_unpack f) (hp_unpack s))
-    (_ -> H_Key Nil)
+    (_ -> H_Key HP_Nil)
 
 hnb_toD d =
   case d
@@ -44,13 +44,13 @@ hnb_toD d =
     (H_DForm rows -> D.DFields "Form" (hnb_rows rows))
     (H_DInteractive ms h -> D.DText "an interactive display inside a view is not shown")
 
-hnb_toDs ds = case ds (Nil -> Nil) (Cons d rest -> Cons (hnb_toD d) (hnb_toDs rest))
+hnb_toDs ds = case ds (HP_Nil -> Nil) (HP_Cons d rest -> Cons (hnb_toD d) (hnb_toDs rest))
 
-hnb_packs ss = case ss (Nil -> Nil) (Cons s rest -> Cons (hp_pack s) (hnb_packs rest))
+hnb_packs ss = case ss (HP_Nil -> Nil) (HP_Cons s rest -> Cons (hp_pack s) (hnb_packs rest))
 
-hnb_rows rs = case rs (Nil -> Nil) (Cons r rest -> Cons (hnb_packs r) (hnb_rows rest))
+hnb_rows rs = case rs (HP_Nil -> Nil) (HP_Cons r rest -> Cons (hnb_packs r) (hnb_rows rest))
 
-hnb_shapes gs = case gs (Nil -> Nil) (Cons g rest -> Cons (hnb_shape g) (hnb_shapes rest))
+hnb_shapes gs = case gs (HP_Nil -> Nil) (HP_Cons g rest -> Cons (hnb_shape g) (hnb_shapes rest))
 
 hnb_shape g =
   case g
@@ -61,6 +61,6 @@ hnb_shape g =
     (H_GEllipse c p q -> G.GraphEllipse c (hnb_pt p) (hnb_pt q))
     (H_GDisc c p q -> G.GraphDisc c (hnb_pt p) (hnb_pt q))
 
-hnb_pts ps = case ps (Nil -> Nil) (Cons p rest -> Cons (hnb_pt p) (hnb_pts rest))
+hnb_pts ps = case ps (HP_Nil -> Nil) (HP_Cons p rest -> Cons (hnb_pt p) (hnb_pts rest))
 
 hnb_pt (x, y) = G.Pt x y

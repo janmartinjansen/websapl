@@ -4,14 +4,17 @@
 // Namen zoals de vertaling ze maakt: een functie x heet h_x, een constructor
 // C heet H_C, een operator heet op_ met een letter per teken (zie opCode in
 // naarspp.spp: + p, - m, * s, / d, < l, > g, = e, ! x, . o, $ a, & n, | v,
-// ^ c, : k). Lijsten zijn Nil/Cons met een luie kop (zoals in Haskell); Bool
+// ^ c, : k). Lijsten zijn HP_Nil/HP_Cons met een luie kop (zoals in Haskell); Bool
 // is die van Sapl (een Int: show True geeft dus 1, tot H1 de typen kent).
 //
 // IO a is een functie van een wereldtoken naar HIORes a: de doos zorgt dat
 // het effect gebeurt als de actie wordt uitgevoerd, zonder de waarde zelf uit
 // te rekenen.
 
-::list = Nil | Cons x xs
+// Haskell's list: lazy in both fields, and its own constructors, so that it
+// stays lazy in a notebook session next to Sapl's head-strict list
+// (2 December 2026).
+::HT_List = HP_Nil | HP_Cons x xs
 ::HUnit = HUnit
 ::HIORes = HIORes v
 ::HT_Maybe = H_Nothing | H_Just x
@@ -30,7 +33,7 @@
 ::HT_IOMode = H_ReadMode | H_WriteMode | H_AppendMode | H_ReadWriteMode
 
 // show van een Map of Set als argument van een constructor: tussen haakjes.
-hp_showPar d s r = if (d > 10) (Cons '(' (op_pp s (Cons ')' r))) (op_pp s r)
+hp_showPar d s r = if (d > 10) (HP_Cons '(' (op_pp s (HP_Cons ')' r))) (op_pp s r)
 
 // == IO ===========================================================================
 
@@ -48,16 +51,16 @@ h_putStrLn s w = hp_writeChars s <#> writeChar 1 10 <#> hp_lastOut 10 <#> HIORes
 h_print x w = h_putStrLn (h_show x) w
 h_putChar c w = writeChar 1 c <#> hp_lastOut c <#> HIORes HUnit
 
-hp_writeChars Nil = 0
-hp_writeChars (Cons c cs) = writeChar 1 c <#> hp_writeChars cs
+hp_writeChars HP_Nil = 0
+hp_writeChars (HP_Cons c cs) = writeChar 1 c <#> hp_writeChars cs
 
-h_mapM_ f Nil w = HIORes HUnit
-h_mapM_ f (Cons x xs) w = case (f x w) (HIORes a -> h_mapM_ f xs w)
+h_mapM_ f HP_Nil w = HIORes HUnit
+h_mapM_ f (HP_Cons x xs) w = case (f x w) (HIORes a -> h_mapM_ f xs w)
 h_forM_ xs f w = h_mapM_ f xs w
-h_mapM f Nil w = HIORes Nil
-h_mapM f (Cons x xs) w = case (f x w) (HIORes a -> case (h_mapM f xs w) (HIORes as -> HIORes (Cons a as)))
-h_sequence_ Nil w = HIORes HUnit
-h_sequence_ (Cons m ms) w = case (m w) (HIORes a -> h_sequence_ ms w)
+h_mapM f HP_Nil w = HIORes HP_Nil
+h_mapM f (HP_Cons x xs) w = case (f x w) (HIORes a -> case (h_mapM f xs w) (HIORes as -> HIORes (HP_Cons a as)))
+h_sequence_ HP_Nil w = HIORes HUnit
+h_sequence_ (HP_Cons m ms) w = case (m w) (HIORes a -> h_sequence_ ms w)
 h_when c m w = if c (m w) (HIORes HUnit)
 h_unless c m w = if c (HIORes HUnit) (m w)
 
@@ -90,9 +93,9 @@ hp_endLine c = if (c == 0 \/ c == 10) 0 (writeChar 1 10 <#> 0)
 
 hp_lastOut c = writeMArray hp_inBuf 2 c <#> 0
 
-hp_lastOf Nil = 0
-hp_lastOf (Cons c Nil) = c
-hp_lastOf (Cons c cs) = hp_lastOf cs
+hp_lastOf HP_Nil = 0
+hp_lastOf (HP_Cons c HP_Nil) = c
+hp_lastOf (HP_Cons c cs) = hp_lastOf cs
 
 hp_inText = let t = readMArray hp_inBuf 0 in if (typeId t == 3) t (hp_inLoad (readFile "/dev/stdin"))
 
@@ -159,7 +162,7 @@ op_ee a b = a == b
 op_de a b = a != b
 op_nn a b = if a b False
 op_vv a b = if a True b
-op_k a b = Cons a b
+op_k a b = HP_Cons a b
 
 h_quot a b = a / b
 h_rem a b = a % b
@@ -203,165 +206,165 @@ h_digitToInt !c = if (c >= 'a' /\ c <= 'f') (ord c - 87) (if (c >= 'A' /\ c <= '
 
 // == Lijsten ======================================================================
 
-op_pp Nil ys = ys
-op_pp (Cons x xs) ys = Cons x (op_pp xs ys)
-h_map f Nil = Nil
-h_map f (Cons x xs) = Cons (f x) (h_map f xs)
-h_filter p Nil = Nil
-h_filter p (Cons x xs) = if (p x) (Cons x (h_filter p xs)) (h_filter p xs)
-h_foldr f z Nil = z
-h_foldr f z (Cons x xs) = f x (h_foldr f z xs)
-h_foldl f z Nil = z
-h_foldl f z (Cons x xs) = h_foldl f (f z x) xs
-hp_foldl_q f !z Nil = z
-hp_foldl_q f !z (Cons x xs) = hp_foldl_q f (f z x) xs
-h_foldr1 f (Cons x Nil) = x
-h_foldr1 f (Cons x xs) = f x (h_foldr1 f xs)
-h_foldl1 f (Cons x xs) = h_foldl f x xs
+op_pp HP_Nil ys = ys
+op_pp (HP_Cons x xs) ys = HP_Cons x (op_pp xs ys)
+h_map f HP_Nil = HP_Nil
+h_map f (HP_Cons x xs) = HP_Cons (f x) (h_map f xs)
+h_filter p HP_Nil = HP_Nil
+h_filter p (HP_Cons x xs) = if (p x) (HP_Cons x (h_filter p xs)) (h_filter p xs)
+h_foldr f z HP_Nil = z
+h_foldr f z (HP_Cons x xs) = f x (h_foldr f z xs)
+h_foldl f z HP_Nil = z
+h_foldl f z (HP_Cons x xs) = h_foldl f (f z x) xs
+hp_foldl_q f !z HP_Nil = z
+hp_foldl_q f !z (HP_Cons x xs) = hp_foldl_q f (f z x) xs
+h_foldr1 f (HP_Cons x HP_Nil) = x
+h_foldr1 f (HP_Cons x xs) = f x (h_foldr1 f xs)
+h_foldl1 f (HP_Cons x xs) = h_foldl f x xs
 h_sum xs = hp_sumA 0 xs
-hp_sumA !a Nil = a
-hp_sumA !a (Cons x xs) = hp_sumA (a + x) xs
+hp_sumA !a HP_Nil = a
+hp_sumA !a (HP_Cons x xs) = hp_sumA (a + x) xs
 h_product xs = hp_prodA 1 xs
-hp_prodA !a Nil = a
-hp_prodA !a (Cons x xs) = hp_prodA (a * x) xs
+hp_prodA !a HP_Nil = a
+hp_prodA !a (HP_Cons x xs) = hp_prodA (a * x) xs
 h_length xs = hp_lenA 0 xs
-hp_lenA !a Nil = a
-hp_lenA !a (Cons x xs) = hp_lenA (a + 1) xs
-h_concat Nil = Nil
-h_concat (Cons xs xss) = op_pp xs (h_concat xss)
-hp_concatMap f Nil = Nil
-hp_concatMap f (Cons x xs) = op_pp (f x) (hp_concatMap f xs)
-h_take !n xs = if (n <= 0) Nil (case xs (Nil -> Nil) (Cons y ys -> Cons y (h_take (n - 1) ys)))
-h_drop !n xs = if (n <= 0) xs (case xs (Nil -> Nil) (Cons y ys -> h_drop (n - 1) ys))
+hp_lenA !a HP_Nil = a
+hp_lenA !a (HP_Cons x xs) = hp_lenA (a + 1) xs
+h_concat HP_Nil = HP_Nil
+h_concat (HP_Cons xs xss) = op_pp xs (h_concat xss)
+hp_concatMap f HP_Nil = HP_Nil
+hp_concatMap f (HP_Cons x xs) = op_pp (f x) (hp_concatMap f xs)
+h_take !n xs = if (n <= 0) HP_Nil (case xs (HP_Nil -> HP_Nil) (HP_Cons y ys -> HP_Cons y (h_take (n - 1) ys)))
+h_drop !n xs = if (n <= 0) xs (case xs (HP_Nil -> HP_Nil) (HP_Cons y ys -> h_drop (n - 1) ys))
 h_splitAt n xs = (h_take n xs, h_drop n xs)
-h_head (Cons x xs) = x
-h_head Nil = error "Prelude.head: empty list"
-h_tail (Cons x xs) = xs
-h_tail Nil = error "Prelude.tail: empty list"
-h_last (Cons x Nil) = x
-h_last (Cons x xs) = h_last xs
-h_init (Cons x Nil) = Nil
-h_init (Cons x xs) = Cons x (h_init xs)
-h_null Nil = True
+h_head (HP_Cons x xs) = x
+h_head HP_Nil = error "Prelude.head: empty list"
+h_tail (HP_Cons x xs) = xs
+h_tail HP_Nil = error "Prelude.tail: empty list"
+h_last (HP_Cons x HP_Nil) = x
+h_last (HP_Cons x xs) = h_last xs
+h_init (HP_Cons x HP_Nil) = HP_Nil
+h_init (HP_Cons x xs) = HP_Cons x (h_init xs)
+h_null HP_Nil = True
 h_null xs = False
-h_reverse xs = hp_revA xs Nil
-hp_revA Nil acc = acc
-hp_revA (Cons x xs) acc = hp_revA xs (Cons x acc)
-h_zip (Cons a as) (Cons b bs) = Cons (a, b) (h_zip as bs)
-h_zip as bs = Nil
-h_zip3 (Cons a as) (Cons b bs) (Cons c cs) = Cons (a, b, c) (h_zip3 as bs cs)
-h_zip3 as bs cs = Nil
-h_zipWith f (Cons a as) (Cons b bs) = Cons (f a b) (h_zipWith f as bs)
-h_zipWith f as bs = Nil
-h_unzip Nil = (Nil, Nil)
-h_unzip (Cons (a, b) rest) = let (as, bs) = h_unzip rest in (Cons a as, Cons b bs)
-h_replicate !n x = if (n <= 0) Nil (Cons x (h_replicate (n - 1) x))
-h_iterate f x = Cons x (h_iterate f (f x))
-h_repeat x = let xs = Cons x xs in xs
+h_reverse xs = hp_revA xs HP_Nil
+hp_revA HP_Nil acc = acc
+hp_revA (HP_Cons x xs) acc = hp_revA xs (HP_Cons x acc)
+h_zip (HP_Cons a as) (HP_Cons b bs) = HP_Cons (a, b) (h_zip as bs)
+h_zip as bs = HP_Nil
+h_zip3 (HP_Cons a as) (HP_Cons b bs) (HP_Cons c cs) = HP_Cons (a, b, c) (h_zip3 as bs cs)
+h_zip3 as bs cs = HP_Nil
+h_zipWith f (HP_Cons a as) (HP_Cons b bs) = HP_Cons (f a b) (h_zipWith f as bs)
+h_zipWith f as bs = HP_Nil
+h_unzip HP_Nil = (HP_Nil, HP_Nil)
+h_unzip (HP_Cons (a, b) rest) = let (as, bs) = h_unzip rest in (HP_Cons a as, HP_Cons b bs)
+h_replicate !n x = if (n <= 0) HP_Nil (HP_Cons x (h_replicate (n - 1) x))
+h_iterate f x = HP_Cons x (h_iterate f (f x))
+h_repeat x = let xs = HP_Cons x xs in xs
 h_cycle xs = let ys = op_pp xs ys in ys
-h_takeWhile p Nil = Nil
-h_takeWhile p (Cons x xs) = if (p x) (Cons x (h_takeWhile p xs)) Nil
-h_dropWhile p Nil = Nil
-h_dropWhile p (Cons x xs) = if (p x) (h_dropWhile p xs) (Cons x xs)
-h_span p Nil = (Nil, Nil)
-h_span p (Cons x xs) = if (p x) (let (ys, zs) = h_span p xs in (Cons x ys, zs)) (Nil, Cons x xs)
+h_takeWhile p HP_Nil = HP_Nil
+h_takeWhile p (HP_Cons x xs) = if (p x) (HP_Cons x (h_takeWhile p xs)) HP_Nil
+h_dropWhile p HP_Nil = HP_Nil
+h_dropWhile p (HP_Cons x xs) = if (p x) (h_dropWhile p xs) (HP_Cons x xs)
+h_span p HP_Nil = (HP_Nil, HP_Nil)
+h_span p (HP_Cons x xs) = if (p x) (let (ys, zs) = h_span p xs in (HP_Cons x ys, zs)) (HP_Nil, HP_Cons x xs)
 h_break p xs = h_span (\ x -> h_not (p x)) xs
-h_and Nil = True
-h_and (Cons x xs) = if x (h_and xs) False
-h_or Nil = False
-h_or (Cons x xs) = if x True (h_or xs)
-h_any p Nil = False
-h_any p (Cons x xs) = if (p x) True (h_any p xs)
-h_all p Nil = True
-h_all p (Cons x xs) = if (p x) (h_all p xs) False
-op_xx (Cons x xs) !n = if (eqnum n 0) x (op_xx xs (n - 1))
-op_xx Nil n = error "Prelude.!!: index too large"
-hp_enumFrom !a = Cons a (hp_enumFrom (a + 1))
-hp_enumFromTo !a !b = if (a > b) Nil (Cons a (hp_enumFromTo (a + 1) b))
-hp_enumFromThen !a !b = Cons a (hp_enumFromThen b (2 * b - a))
+h_and HP_Nil = True
+h_and (HP_Cons x xs) = if x (h_and xs) False
+h_or HP_Nil = False
+h_or (HP_Cons x xs) = if x True (h_or xs)
+h_any p HP_Nil = False
+h_any p (HP_Cons x xs) = if (p x) True (h_any p xs)
+h_all p HP_Nil = True
+h_all p (HP_Cons x xs) = if (p x) (h_all p xs) False
+op_xx (HP_Cons x xs) !n = if (eqnum n 0) x (op_xx xs (n - 1))
+op_xx HP_Nil n = error "Prelude.!!: index too large"
+hp_enumFrom !a = HP_Cons a (hp_enumFrom (a + 1))
+hp_enumFromTo !a !b = if (a > b) HP_Nil (HP_Cons a (hp_enumFromTo (a + 1) b))
+hp_enumFromThen !a !b = HP_Cons a (hp_enumFromThen b (2 * b - a))
 hp_enumFromThenTo !a !b !c = let d = b - a in if (d >= 0) (hp_eftUp a d c) (hp_eftDown a d c)
-hp_eftUp !a !d !c = if (a > c) Nil (Cons a (hp_eftUp (a + d) d c))
-hp_eftDown !a !d !c = if (a < c) Nil (Cons a (hp_eftDown (a + d) d c))
-h_lines Nil = Nil
-h_lines s = let (l, rest) = h_break (\ c -> hp_eqI c '\n') s in Cons l (case rest (Nil -> Nil) (Cons c r -> h_lines r))
-h_unlines Nil = Nil
-h_unlines (Cons l ls) = op_pp l (Cons '\n' (h_unlines ls))
-h_words s = case (h_dropWhile h_isSpace s) (Nil -> Nil) (Cons c cs -> let (w, rest) = h_break h_isSpace (Cons c cs) in Cons w (h_words rest))
-h_unwords Nil = Nil
-h_unwords (Cons w Nil) = w
-h_unwords (Cons w ws) = op_pp w (Cons ' ' (h_unwords ws))
+hp_eftUp !a !d !c = if (a > c) HP_Nil (HP_Cons a (hp_eftUp (a + d) d c))
+hp_eftDown !a !d !c = if (a < c) HP_Nil (HP_Cons a (hp_eftDown (a + d) d c))
+h_lines HP_Nil = HP_Nil
+h_lines s = let (l, rest) = h_break (\ c -> hp_eqI c '\n') s in HP_Cons l (case rest (HP_Nil -> HP_Nil) (HP_Cons c r -> h_lines r))
+h_unlines HP_Nil = HP_Nil
+h_unlines (HP_Cons l ls) = op_pp l (HP_Cons '\n' (h_unlines ls))
+h_words s = case (h_dropWhile h_isSpace s) (HP_Nil -> HP_Nil) (HP_Cons c cs -> let (w, rest) = h_break h_isSpace (HP_Cons c cs) in HP_Cons w (h_words rest))
+h_unwords HP_Nil = HP_Nil
+h_unwords (HP_Cons w HP_Nil) = w
+h_unwords (HP_Cons w ws) = op_pp w (HP_Cons ' ' (h_unwords ws))
 
 // == Strings van Sapl =============================================================
 
 // Een gepakte string (een literal) als lijst van tekens, en terug.
 hp_unpack s = hp_unpackF s 0 (strlen s)
-hp_unpackF s !i !n = if (i >= n) Nil (Cons (strat i s) (hp_unpackF s (i + 1) n))
+hp_unpackF s !i !n = if (i >= n) HP_Nil (HP_Cons (strat i s) (hp_unpackF s (i + 1) n))
 hp_pack cs = hp_fill cs 0 (strcreate (h_length cs))
-hp_fill Nil !i t = t
-hp_fill (Cons c cs) !i t = hp_fill cs (i + 1) (update (chr c) i t)
+hp_fill HP_Nil !i t = t
+hp_fill (HP_Cons c cs) !i t = hp_fill cs (i + 1) (update (chr c) i t)
 
 // == show (dynamisch, tot H2 de typen kent) =======================================
 
 // De tekst van een waarde, zoals Haskells show: getallen, tekens, strings
 // (een lijst van tekens), lijsten, tupels en constructors. Het aantal velden van een
 // constructor komt via reflectie (hp_conArity: lookup + funcArity).
-h_show x = hp_showsP 0 x Nil
+h_show x = hp_showsP 0 x HP_Nil
 
 hp_showsP d x r
   | typeId x == 1 = hp_showInt d x r
-  | typeId x == (0 - 1) = Cons 39 (hp_showCh 39 x (Cons 39 r))
+  | typeId x == (0 - 1) = HP_Cons 39 (hp_showCh 39 x (HP_Cons 39 r))
   | typeId x == 4 = op_pp (hp_unpack "<function>") r
-  | typeId x == 3 = Cons '"' (hp_showStrB (hp_unpack x) (Cons '"' r))
+  | typeId x == 3 = HP_Cons '"' (hp_showStrB (hp_unpack x) (HP_Cons '"' r))
   | otherwise = hp_showCon d x (constrName x) r
 
 // Negative: the digits of n itself (0 - n overflows for the smallest Int, and
 // n < 0 is False for it, see Integer below, so the sign is tested on n / 4).
-hp_showInt d !n r = if (n / 4 < 0 \/ n < 0) (if (d > 6) (Cons '(' (Cons '-' (hp_digitsN n (Cons ')' r)))) (Cons '-' (hp_digitsN n r))) (hp_digits n r)
-hp_digitsN !n r = if (n > (0 - 10)) (Cons (chr (48 - n)) r) (hp_digitsN (n / 10) (Cons (chr (48 - n % 10)) r))
-hp_digits !n r = if (n < 10) (Cons (chr (n + 48)) r) (hp_digits (n / 10) (Cons (chr (n % 10 + 48)) r))
+hp_showInt d !n r = if (n / 4 < 0 \/ n < 0) (if (d > 6) (HP_Cons '(' (HP_Cons '-' (hp_digitsN n (HP_Cons ')' r)))) (HP_Cons '-' (hp_digitsN n r))) (hp_digits n r)
+hp_digitsN !n r = if (n > (0 - 10)) (HP_Cons (chr (48 - n)) r) (hp_digitsN (n / 10) (HP_Cons (chr (48 - n % 10)) r))
+hp_digits !n r = if (n < 10) (HP_Cons (chr (n + 48)) r) (hp_digits (n / 10) (HP_Cons (chr (n % 10 + 48)) r))
 
 hp_showCon d x n r
   | n == "HP_Big" = hp_showInteger d x r
-  | n == "Nil" = Cons '[' (Cons ']' r)
-  | n == "Cons" = if (typeId (getField x 0) == (0 - 1)) (Cons '"' (hp_showStrB x (Cons '"' r))) (Cons '[' (hp_showsP 0 (getField x 0) (hp_showRest (getField x 1) (Cons ']' r))))
-  | n == "HUnit" = Cons '(' (Cons ')' r)
-  | n == "__Tuple2" = Cons '(' (hp_showFields x 0 2 (Cons ')' r))
-  | n == "__Tuple3" = Cons '(' (hp_showFields x 0 3 (Cons ')' r))
-  | n == "__Tuple4" = Cons '(' (hp_showFields x 0 4 (Cons ')' r))
-  | n == "__Tuple5" = Cons '(' (hp_showFields x 0 5 (Cons ')' r))
+  | n == "HP_Nil" = HP_Cons '[' (HP_Cons ']' r)
+  | n == "HP_Cons" = if (typeId (getField x 0) == (0 - 1)) (HP_Cons '"' (hp_showStrB x (HP_Cons '"' r))) (HP_Cons '[' (hp_showsP 0 (getField x 0) (hp_showRest (getField x 1) (HP_Cons ']' r))))
+  | n == "HUnit" = HP_Cons '(' (HP_Cons ')' r)
+  | n == "__Tuple2" = HP_Cons '(' (hp_showFields x 0 2 (HP_Cons ')' r))
+  | n == "__Tuple3" = HP_Cons '(' (hp_showFields x 0 3 (HP_Cons ')' r))
+  | n == "__Tuple4" = HP_Cons '(' (hp_showFields x 0 4 (HP_Cons ')' r))
+  | n == "__Tuple5" = HP_Cons '(' (hp_showFields x 0 5 (HP_Cons ')' r))
   | otherwise = hp_showUser d x n (hp_conArity n) r
 
-hp_showRest Nil r = r
-hp_showRest (Cons y ys) r = Cons ',' (hp_showsP 0 y (hp_showRest ys r))
+hp_showRest HP_Nil r = r
+hp_showRest (HP_Cons y ys) r = HP_Cons ',' (hp_showsP 0 y (hp_showRest ys r))
 
-hp_showFields x !i !n r = if (i >= n) r (hp_showsP 0 (getField x i) (if (i + 1 < n) (Cons ',' (hp_showFields x (i + 1) n r)) r))
+hp_showFields x !i !n r = if (i >= n) r (hp_showsP 0 (getField x i) (if (i + 1 < n) (HP_Cons ',' (hp_showFields x (i + 1) n r)) r))
 
 hp_showUser d x n !k r = let nm = hp_unpack (strslice n 2 (strlen n)) in
   if (k == 0) (op_pp nm r)
-  (if (d > 10) (Cons '(' (op_pp nm (hp_showArgs x 0 k (Cons ')' r)))) (op_pp nm (hp_showArgs x 0 k r)))
-hp_showArgs x !i !k r = if (i >= k) r (Cons ' ' (hp_showsP 11 (getField x i) (hp_showArgs x (i + 1) k r)))
+  (if (d > 10) (HP_Cons '(' (op_pp nm (hp_showArgs x 0 k (HP_Cons ')' r)))) (op_pp nm (hp_showArgs x 0 k r)))
+hp_showArgs x !i !k r = if (i >= k) r (HP_Cons ' ' (hp_showsP 11 (getField x i) (hp_showArgs x (i + 1) k r)))
 
-hp_showStrB Nil r = r
-hp_showStrB (Cons c cs) r = hp_showCh '"' c (hp_showStrB cs r)
+hp_showStrB HP_Nil r = r
+hp_showStrB (HP_Cons c cs) r = hp_showCh '"' c (hp_showStrB cs r)
 
 // Een teken in een string (q = ") of tussen ' (q = ').
 hp_showCh q c r
-  | c == q = Cons '\\' (Cons c r)
-  | c == '\\' = Cons '\\' (Cons '\\' r)
-  | c == '\n' = Cons '\\' (Cons 'n' r)
-  | c == '\t' = Cons '\\' (Cons 't' r)
-  | c >= 32 /\ c < 127 = Cons c r
-  | otherwise = Cons '\\' (hp_digits (ord c) r)
+  | c == q = HP_Cons '\\' (HP_Cons c r)
+  | c == '\\' = HP_Cons '\\' (HP_Cons '\\' r)
+  | c == '\n' = HP_Cons '\\' (HP_Cons 'n' r)
+  | c == '\t' = HP_Cons '\\' (HP_Cons 't' r)
+  | c >= 32 /\ c < 127 = HP_Cons c r
+  | otherwise = HP_Cons '\\' (hp_digits (ord c) r)
 
 hp_conArity n = let c = lookup n in if (typeId c == 4) (funcArity c) 0
 
 // Namen die een programma ook zelf kan gebruiken (de vertaling gebruikt de
 // hp_-versie, die een programma niet kan overschrijven).
 h_concatMap f xs = hp_concatMap f xs
-hp_map f Nil = Nil
-hp_map f (Cons x xs) = Cons (f x) (hp_map f xs)
-hp_filter p Nil = Nil
-hp_filter p (Cons x xs) = if (p x) (Cons x (hp_filter p xs)) (hp_filter p xs)
+hp_map f HP_Nil = HP_Nil
+hp_map f (HP_Cons x xs) = HP_Cons (f x) (hp_map f xs)
+hp_filter p HP_Nil = HP_Nil
+hp_filter p (HP_Cons x xs) = if (p x) (HP_Cons x (hp_filter p xs)) (hp_filter p xs)
 h_enumFrom a = hp_enumFrom a
 h_enumFromTo a b = hp_enumFromTo a b
 h_enumFromThen a b = hp_enumFromThen a b
@@ -377,21 +380,21 @@ hp_not2 f a b = if (f a b) False True
 hq_U a b = True
 
 // show en print met een show-functie f d x r voor het type.
-hp_showWith f x = f 0 x Nil
-hp_printWith f x w = h_putStrLn (f 0 x Nil) w
+hp_showWith f x = f 0 x HP_Nil
+hp_printWith f x w = h_putStrLn (f 0 x HP_Nil) w
 
-hs_C d c r = Cons 39 (hp_showCh 39 c (Cons 39 r))
+hs_C d c r = HP_Cons 39 (hp_showCh 39 c (HP_Cons 39 r))
 hs_B d b r = if b (op_pp (hp_unpack "True") r) (op_pp (hp_unpack "False") r)
-hs_U d u r = Cons '(' (Cons ')' r)
-hs_S d cs r = Cons '"' (hp_showStrB cs (Cons '"' r))
-hp_showListD f d Nil r = Cons '[' (Cons ']' r)
-hp_showListD f d (Cons x xs) r = Cons '[' (f 0 x (hp_showListRest f xs (Cons ']' r)))
-hp_showListRest f Nil r = r
-hp_showListRest f (Cons x xs) r = Cons ',' (f 0 x (hp_showListRest f xs r))
-hp_showT2 f1 f2 d (a1, a2) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ')' r))))
-hp_showT3 f1 f2 f3 d (a1, a2, a3) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ',' (f3 0 a3 (Cons ')' r))))))
-hp_showT4 f1 f2 f3 f4 d (a1, a2, a3, a4) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ',' (f3 0 a3 (Cons ',' (f4 0 a4 (Cons ')' r))))))))
-hp_showT5 f1 f2 f3 f4 f5 d (a1, a2, a3, a4, a5) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ',' (f3 0 a3 (Cons ',' (f4 0 a4 (Cons ',' (f5 0 a5 (Cons ')' r))))))))))
+hs_U d u r = HP_Cons '(' (HP_Cons ')' r)
+hs_S d cs r = HP_Cons '"' (hp_showStrB cs (HP_Cons '"' r))
+hp_showListD f d HP_Nil r = HP_Cons '[' (HP_Cons ']' r)
+hp_showListD f d (HP_Cons x xs) r = HP_Cons '[' (f 0 x (hp_showListRest f xs (HP_Cons ']' r)))
+hp_showListRest f HP_Nil r = r
+hp_showListRest f (HP_Cons x xs) r = HP_Cons ',' (f 0 x (hp_showListRest f xs r))
+hp_showT2 f1 f2 d (a1, a2) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ')' r))))
+hp_showT3 f1 f2 f3 d (a1, a2, a3) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ')' r))))))
+hp_showT4 f1 f2 f3 f4 d (a1, a2, a3, a4) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ')' r))))))))
+hp_showT5 f1 f2 f3 f4 f5 d (a1, a2, a3, a4, a5) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ')' r))))))))))
 
 // == Ord en Enum per type (H2b): c is een vergelijking (-1, 0, 1) ==================
 
@@ -421,8 +424,8 @@ hp_maxChar = chr 1114111
 // The ShowS helpers of Haskell 98 (shows is copied per type from
 // hprelude_typen.hs).
 h_showString s r = op_pp s r
-h_showChar c r = Cons c r
-h_showParen b p r = if b (Cons '(' (p (Cons ')' r))) (p r)
+h_showChar c r = HP_Cons c r
+h_showParen b p r = if b (HP_Cons '(' (p (HP_Cons ')' r))) (p r)
 
 hp_succBy fi ti x = ti (fi x + 1)
 hp_predBy fi ti x = ti (fi x - 1)
@@ -456,11 +459,11 @@ hp_negD !x = x * (0.0 - 1.0)
 hp_neD !a !b = if (hp_eqD a b) False True
 hp_signumD !x = if (x > 0.0) 1.0 (if (x < 0.0) (0.0 - 1.0) x)
 hp_sumD xs = hp_sumDA 0.0 xs
-hp_sumDA !a Nil = a
-hp_sumDA !a (Cons x xs) = hp_sumDA (a + x) xs
+hp_sumDA !a HP_Nil = a
+hp_sumDA !a (HP_Cons x xs) = hp_sumDA (a + x) xs
 hp_productD xs = hp_prodDA 1.0 xs
-hp_prodDA !a Nil = a
-hp_prodDA !a (Cons x xs) = hp_prodDA (a * x) xs
+hp_prodDA !a HP_Nil = a
+hp_prodDA !a (HP_Cons x xs) = hp_prodDA (a * x) xs
 hp_powD !a !n = if (n <= 0) 1.0 (a * hp_powD a (n - 1))
 hp_truncD !x = ftoi x
 hp_floorD !x = let f = ftoi x in if (itof f > x) (f - 1) f
@@ -469,11 +472,11 @@ hp_ceilD !x = let f = ftoi x in if (itof f < x) (f + 1) f
 hp_roundD !x = let f = hp_floorD x in hp_roundR f (x - itof f)
 hp_roundR !f !r = if (r > 0.5) (f + 1) (if (r < 0.5) f (if (eqnum (f % 2) 0) f (f + 1)))
 // [a .. b] op Double gaat door tot b + 1/2 (zoals Haskell).
-hp_enumFromToD !a !b = if (a > b + 0.5) Nil (Cons a (hp_enumFromToD (a + 1.0) b))
+hp_enumFromToD !a !b = if (a > b + 0.5) HP_Nil (HP_Cons a (hp_enumFromToD (a + 1.0) b))
 hp_enumFromThenToD !a !b !c = let d = b - a in if (d >= 0.0) (hp_eftUpD a d (c + d / 2.0)) (hp_eftDownD a d (c + d / 2.0))
-hp_eftUpD !a !d !m = if (a > m) Nil (Cons a (hp_eftUpD (a + d) d m))
-hp_eftDownD !a !d !m = if (a < m) Nil (Cons a (hp_eftDownD (a + d) d m))
-hp_enumFromD !a = Cons a (hp_enumFromD (a + 1.0))
+hp_eftUpD !a !d !m = if (a > m) HP_Nil (HP_Cons a (hp_eftUpD (a + d) d m))
+hp_eftDownD !a !d !m = if (a < m) HP_Nil (HP_Cons a (hp_eftDownD (a + d) d m))
+hp_enumFromD !a = HP_Cons a (hp_enumFromD (a + 1.0))
 
 // De methoden van Fractional, Floating en RealFrac (alleen Double).
 op_d a b = a / b
@@ -545,9 +548,9 @@ hs_D d x r = let y = hp_toF x in
   (if (eqnum (hp_fcls y) 1) (op_pp (hp_unpack "Infinity") r)
   (if (eqnum (hp_fcls y) 2) (if (d > 6) (op_pp (hp_unpack "(-Infinity)") r) (op_pp (hp_unpack "-Infinity") r))
   (if (y < 0.0 \/ hp_isNegZero y)
-     (if (d > 6) (Cons '(' (Cons '-' (hp_showPosD (0.0 - y) (Cons ')' r)))) (Cons '-' (hp_showPosD (0.0 - y) r)))
+     (if (d > 6) (HP_Cons '(' (HP_Cons '-' (hp_showPosD (0.0 - y) (HP_Cons ')' r)))) (HP_Cons '-' (hp_showPosD (0.0 - y) r)))
      (hp_showPosD y r))))
-h_floatToDigits10_ !y = if (hp_eqD y 0.0) (Cons 0 Nil, 0) (let (f, e) = hp_decode y 0 in hp_floatToDigits f e (hp_estK y))
+h_floatToDigits10_ !y = if (hp_eqD y 0.0) (HP_Cons 0 HP_Nil, 0) (let (f, e) = hp_decode y 0 in hp_floatToDigits f e (hp_estK y))
 hp_isNegZero !y = if (hp_eqD y 0.0) (eqnum (hp_fcls (1.0 / y)) 2) False
 
 // y eindig en >= 0.
@@ -573,8 +576,8 @@ hp_floatToDigits !f !e !k0 = let m23 = eqnum f 8388608 in
        (hp_ftd2 (hp_bN (f * 4)) (hp_bMulS (hp_bPow2 (1 - e)) 2) (hp_bN 2) (hp_bN 1) k0))
 
 hp_ftd2 r s mUp mDn k0 = let k = hp_fixK r s mUp k0 in
-  if (k >= 0) (hp_gen Nil r (hp_bMul10k s k) mUp mDn, k)
-  (hp_gen Nil (hp_bMul10k r (0 - k)) s (hp_bMul10k mUp (0 - k)) (hp_bMul10k mDn (0 - k)), k)
+  if (k >= 0) (hp_gen HP_Nil r (hp_bMul10k s k) mUp mDn, k)
+  (hp_gen HP_Nil (hp_bMul10k r (0 - k)) s (hp_bMul10k mUp (0 - k)) (hp_bMul10k mDn (0 - k)), k)
 
 // De kleinste k >= k0 met r + mUp <= s * 10^k.
 hp_fixK r s mUp !k = if (k >= 0)
@@ -585,55 +588,55 @@ hp_fixK r s mUp !k = if (k >= 0)
 hp_gen ds r s mUp mDn = let (dn, r2) = hp_bQR10 (hp_bMulS r 10) s 0, mUp2 = hp_bMulS mUp 10, mDn2 = hp_bMulS mDn 10 in
   hp_gen2 ds dn r2 s mUp2 mDn2 (hp_bCmp r2 mDn2 < 0) (hp_bCmp (hp_bAdd r2 mUp2) s > 0)
 hp_gen2 ds !dn r2 s mUp2 mDn2 lo hi
-  | lo /\ h_not hi = h_reverse (Cons dn ds)
-  | hi /\ h_not lo = h_reverse (Cons (dn + 1) ds)
-  | lo /\ hi = if (hp_bCmp (hp_bMulS r2 2) s < 0) (h_reverse (Cons dn ds)) (h_reverse (Cons (dn + 1) ds))
-  | otherwise = hp_gen (Cons dn ds) r2 s mUp2 mDn2
+  | lo /\ h_not hi = h_reverse (HP_Cons dn ds)
+  | hi /\ h_not lo = h_reverse (HP_Cons (dn + 1) ds)
+  | lo /\ hi = if (hp_bCmp (hp_bMulS r2 2) s < 0) (h_reverse (HP_Cons dn ds)) (h_reverse (HP_Cons (dn + 1) ds))
+  | otherwise = hp_gen (HP_Cons dn ds) r2 s mUp2 mDn2
 
 // Opmaak zoals GHC (FFGeneric): vast tussen 0.1 en 10^7, anders met e.
 hp_fmtD ds !e r = if (e < 0 \/ e > 7) (hp_fmtExp ds e r) (hp_fmtFix ds e r)
-hp_fmtExp (Cons d Nil) !e r = Cons (hp_dig d) (Cons '.' (Cons '0' (Cons 'e' (hp_showInt 0 (e - 1) r))))
-hp_fmtExp (Cons d ds) !e r = Cons (hp_dig d) (Cons '.' (hp_digs ds (Cons 'e' (hp_showInt 0 (e - 1) r))))
-hp_fmtFix ds !e r = if (e <= 0) (Cons '0' (Cons '.' (hp_zeros (0 - e) (hp_digs ds r)))) (hp_fmtInt ds e r)
-hp_fmtInt ds !e r = if (e <= 0) (Cons '.' (if (h_null ds) (Cons '0' r) (hp_digs ds r)))
-  (case ds (Nil -> Cons '0' (hp_fmtInt Nil (e - 1) r)) (Cons d rest -> Cons (hp_dig d) (hp_fmtInt rest (e - 1) r)))
+hp_fmtExp (HP_Cons d HP_Nil) !e r = HP_Cons (hp_dig d) (HP_Cons '.' (HP_Cons '0' (HP_Cons 'e' (hp_showInt 0 (e - 1) r))))
+hp_fmtExp (HP_Cons d ds) !e r = HP_Cons (hp_dig d) (HP_Cons '.' (hp_digs ds (HP_Cons 'e' (hp_showInt 0 (e - 1) r))))
+hp_fmtFix ds !e r = if (e <= 0) (HP_Cons '0' (HP_Cons '.' (hp_zeros (0 - e) (hp_digs ds r)))) (hp_fmtInt ds e r)
+hp_fmtInt ds !e r = if (e <= 0) (HP_Cons '.' (if (h_null ds) (HP_Cons '0' r) (hp_digs ds r)))
+  (case ds (HP_Nil -> HP_Cons '0' (hp_fmtInt HP_Nil (e - 1) r)) (HP_Cons d rest -> HP_Cons (hp_dig d) (hp_fmtInt rest (e - 1) r)))
 hp_dig !d = chr (d + 48)
-hp_digs Nil r = r
-hp_digs (Cons d ds) r = Cons (hp_dig d) (hp_digs ds r)
-hp_zeros !n r = if (n <= 0) r (Cons '0' (hp_zeros (n - 1) r))
+hp_digs HP_Nil r = r
+hp_digs (HP_Cons d ds) r = HP_Cons (hp_dig d) (hp_digs ds r)
+hp_zeros !n r = if (n <= 0) r (HP_Cons '0' (hp_zeros (n - 1) r))
 
 // == Grote natuurlijke getallen (voor show op Double) ================================
-// Een lijst van limbs (basis 10000), de minst significante eerst; 0 is Nil.
+// Een lijst van limbs (basis 10000), de minst significante eerst; 0 is HP_Nil.
 
-hp_bN !n = if (n <= 0) Nil (Cons (n % 10000) (hp_bN (n / 10000)))
+hp_bN !n = if (n <= 0) HP_Nil (HP_Cons (n % 10000) (hp_bN (n / 10000)))
 hp_bMulS a !k = hp_bMulC a k 0
-hp_bMulC Nil !k !c = hp_bN c
-hp_bMulC (Cons x xs) !k !c = let t = x * k + c in Cons (t % 10000) (hp_bMulC xs k (t / 10000))
+hp_bMulC HP_Nil !k !c = hp_bN c
+hp_bMulC (HP_Cons x xs) !k !c = let t = x * k + c in HP_Cons (t % 10000) (hp_bMulC xs k (t / 10000))
 hp_bAdd a b = hp_bAddC a b 0
-hp_bAddC Nil Nil !c = hp_bN c
-hp_bAddC Nil (Cons y ys) !c = hp_bAddC (Cons 0 Nil) (Cons y ys) c
-hp_bAddC (Cons x xs) Nil !c = hp_bAddC (Cons x xs) (Cons 0 Nil) c
-hp_bAddC (Cons x xs) (Cons y ys) !c = let t = x + y + c in Cons (t % 10000) (hp_bAddC xs ys (t / 10000))
+hp_bAddC HP_Nil HP_Nil !c = hp_bN c
+hp_bAddC HP_Nil (HP_Cons y ys) !c = hp_bAddC (HP_Cons 0 HP_Nil) (HP_Cons y ys) c
+hp_bAddC (HP_Cons x xs) HP_Nil !c = hp_bAddC (HP_Cons x xs) (HP_Cons 0 HP_Nil) c
+hp_bAddC (HP_Cons x xs) (HP_Cons y ys) !c = let t = x + y + c in HP_Cons (t % 10000) (hp_bAddC xs ys (t / 10000))
 // a - b met a >= b.
 hp_bSub a b = hp_bNorm (hp_bSubC a b 0)
-hp_bSubC Nil b !c = Nil
-hp_bSubC (Cons x xs) Nil !c = let t = x - c in if (t < 0) (Cons (t + 10000) (hp_bSubC xs Nil 1)) (Cons t (hp_bSubC xs Nil 0))
-hp_bSubC (Cons x xs) (Cons y ys) !c = let t = x - y - c in if (t < 0) (Cons (t + 10000) (hp_bSubC xs ys 1)) (Cons t (hp_bSubC xs ys 0))
+hp_bSubC HP_Nil b !c = HP_Nil
+hp_bSubC (HP_Cons x xs) HP_Nil !c = let t = x - c in if (t < 0) (HP_Cons (t + 10000) (hp_bSubC xs HP_Nil 1)) (HP_Cons t (hp_bSubC xs HP_Nil 0))
+hp_bSubC (HP_Cons x xs) (HP_Cons y ys) !c = let t = x - y - c in if (t < 0) (HP_Cons (t + 10000) (hp_bSubC xs ys 1)) (HP_Cons t (hp_bSubC xs ys 0))
 hp_bNorm xs = h_reverse (hp_dropZ (h_reverse xs))
-hp_dropZ Nil = Nil
-hp_dropZ (Cons x xs) = if (eqnum x 0) (hp_dropZ xs) (Cons x xs)
+hp_dropZ HP_Nil = HP_Nil
+hp_dropZ (HP_Cons x xs) = if (eqnum x 0) (hp_dropZ xs) (HP_Cons x xs)
 // -1, 0, 1
 hp_bCmp a b = let la = h_length a, lb = h_length b in
   if (la < lb) (0 - 1) (if (la > lb) 1 (hp_bCmpR (h_reverse a) (h_reverse b)))
-hp_bCmpR Nil Nil = 0
-hp_bCmpR (Cons x xs) (Cons y ys) = if (x < y) (0 - 1) (if (x > y) 1 (hp_bCmpR xs ys))
+hp_bCmpR HP_Nil HP_Nil = 0
+hp_bCmpR (HP_Cons x xs) (HP_Cons y ys) = if (x < y) (0 - 1) (if (x > y) 1 (hp_bCmpR xs ys))
 hp_bPow2 !e = if (e <= 0) (hp_bN 1) (hp_bMulS (hp_bPow2 (e - 1)) 2)
 hp_bMul10k a !k = if (k <= 0) a (hp_bMul10k (hp_bMulS a 10) (k - 1))
 // (q, r) van a / s met q < 10.
 hp_bQR10 a s !q = if (hp_bCmp a s >= 0) (hp_bQR10 (hp_bSub a s) s (q + 1)) (q, a)
 
-hp_showT6 f1 f2 f3 f4 f5 f6 d (a1, a2, a3, a4, a5, a6) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ',' (f3 0 a3 (Cons ',' (f4 0 a4 (Cons ',' (f5 0 a5 (Cons ',' (f6 0 a6 (Cons ')' r))))))))))))
-hp_showT7 f1 f2 f3 f4 f5 f6 f7 d (a1, a2, a3, a4, a5, a6, a7) r = Cons '(' (f1 0 a1 (Cons ',' (f2 0 a2 (Cons ',' (f3 0 a3 (Cons ',' (f4 0 a4 (Cons ',' (f5 0 a5 (Cons ',' (f6 0 a6 (Cons ',' (f7 0 a7 (Cons ')' r))))))))))))))
+hp_showT6 f1 f2 f3 f4 f5 f6 d (a1, a2, a3, a4, a5, a6) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ',' (f6 0 a6 (HP_Cons ')' r))))))))))))
+hp_showT7 f1 f2 f3 f4 f5 f6 f7 d (a1, a2, a3, a4, a5, a6, a7) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ',' (f6 0 a6 (HP_Cons ',' (f7 0 a7 (HP_Cons ')' r))))))))))))))
 
 // == read (Int en Double) ==========================================================
 
@@ -643,36 +646,36 @@ hp_readInt s = hp_readIntS (hp_dropSp (hp_unparen s))
 
 // read accepts parentheses around a number (" ( 7 ) "), as Haskell 98.
 hp_unparen s = hp_unparen1 (hp_dropSp s)
-hp_unparen1 (Cons '(' cs) = hp_unparenEnd (hp_dropSp (h_reverse cs))
+hp_unparen1 (HP_Cons '(' cs) = hp_unparenEnd (hp_dropSp (h_reverse cs))
 hp_unparen1 cs = cs
-hp_unparenEnd (Cons ')' rs) = hp_unparen (h_reverse rs)
-hp_unparenEnd rs = Cons '(' (h_reverse rs)
-hp_readIntS (Cons '-' cs) = 0 - hp_readNat cs
+hp_unparenEnd (HP_Cons ')' rs) = hp_unparen (h_reverse rs)
+hp_unparenEnd rs = HP_Cons '(' (h_reverse rs)
+hp_readIntS (HP_Cons '-' cs) = 0 - hp_readNat cs
 hp_readIntS cs = hp_readNat cs
 hp_readNat cs = hp_readDig cs 0 0
-hp_readDig Nil !n !k = if (k > 0) n (error "Prelude.read: no parse")
-hp_readDig (Cons c cs) !n !k = if (h_isDigit c) (hp_readDig cs (n * 10 + (ord c - 48)) (k + 1))
-  (if (h_null (hp_dropSp (Cons c cs)) /\ k > 0) n (error "Prelude.read: no parse"))
-hp_dropSp Nil = Nil
-hp_dropSp (Cons c cs) = if (h_isSpace c) (hp_dropSp cs) (Cons c cs)
+hp_readDig HP_Nil !n !k = if (k > 0) n (error "Prelude.read: no parse")
+hp_readDig (HP_Cons c cs) !n !k = if (h_isDigit c) (hp_readDig cs (n * 10 + (ord c - 48)) (k + 1))
+  (if (h_null (hp_dropSp (HP_Cons c cs)) /\ k > 0) n (error "Prelude.read: no parse"))
+hp_dropSp HP_Nil = HP_Nil
+hp_dropSp (HP_Cons c cs) = if (h_isSpace c) (hp_dropSp cs) (HP_Cons c cs)
 
 // read op Double: [-]cijfers[.cijfers][e[-]cijfers].
 hp_readD s = hp_readDS (hp_dropSp (hp_unparen s))
-hp_readDS (Cons '-' cs) = hp_negD (hp_readDPos cs)
+hp_readDS (HP_Cons '-' cs) = hp_negD (hp_readDPos cs)
 hp_readDS cs = hp_readDPos cs
 hp_readDPos cs = let (m, k, r1) = hp_rdDigs cs 0 0 in
   if (k <= 0) (error "Prelude.read: no parse")
   (let (m2, f, r2) = hp_rdFrac r1 m in let (e, r3) = hp_rdExp r2 in
    if (h_null (hp_dropSp r3)) (hp_scale10 (itof m2) (e - f)) (error "Prelude.read: no parse"))
-hp_rdDigs Nil !m !k = (m, k, Nil)
-hp_rdDigs (Cons c cs) !m !k = if (h_isDigit c) (hp_rdDigs cs (m * 10 + (ord c - 48)) (k + 1)) (m, k, Cons c cs)
-hp_rdFrac (Cons '.' cs) !m = let (m2, k, r) = hp_rdDigs cs m 0 in (m2, k, r)
+hp_rdDigs HP_Nil !m !k = (m, k, HP_Nil)
+hp_rdDigs (HP_Cons c cs) !m !k = if (h_isDigit c) (hp_rdDigs cs (m * 10 + (ord c - 48)) (k + 1)) (m, k, HP_Cons c cs)
+hp_rdFrac (HP_Cons '.' cs) !m = let (m2, k, r) = hp_rdDigs cs m 0 in (m2, k, r)
 hp_rdFrac cs !m = (m, 0, cs)
-hp_rdExp (Cons 'e' cs) = hp_rdExpS cs
-hp_rdExp (Cons 'E' cs) = hp_rdExpS cs
+hp_rdExp (HP_Cons 'e' cs) = hp_rdExpS cs
+hp_rdExp (HP_Cons 'E' cs) = hp_rdExpS cs
 hp_rdExp cs = (0, cs)
-hp_rdExpS (Cons '-' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (0 - e, r)
-hp_rdExpS (Cons '+' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (e, r)
+hp_rdExpS (HP_Cons '-' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (0 - e, r)
+hp_rdExpS (HP_Cons '+' cs) = let (e, k, r) = hp_rdDigs cs 0 0 in (e, r)
 hp_rdExpS cs = let (e, k, r) = hp_rdDigs cs 0 0 in (e, r)
 hp_scale10 !x !e = if (e > 0) (hp_scale10 (x * 10.0) (e - 1)) (if (e < 0) (hp_scale10 (x / 10.0) (e + 1)) x)
 
@@ -724,7 +727,7 @@ hp_iBigOf !x = (HP_Big (if (x / 4 < 0 \/ x < 0) (0 - 1) 1) (hp_iLimbs x))
 // The limbs of the magnitude of an Int (also of the smallest Int: the
 // remainders are taken on the negative number).
 hp_iLimbs !n = if (n / 4 < 0 \/ n < 0) (hp_negLimbs n) (hp_bN n)
-hp_negLimbs !n = if (eqnum n 0) Nil (Cons (0 - (n % 10000)) (hp_negLimbs (n / 10000)))
+hp_negLimbs !n = if (eqnum n 0) HP_Nil (HP_Cons (0 - (n % 10000)) (hp_negLimbs (n / 10000)))
 
 hp_iSg !x = if (hp_isSm x) (if (x < 0) (0 - 1) 1) (hp_bigSg x)
 hp_bigSg (HP_Big s m) = s
@@ -735,8 +738,8 @@ hp_bigMg (HP_Big s m) = m
 hp_iMk !s mag = hp_iMkN s (hp_bNorm mag)
 hp_iMkN !s m = if (hp_bCmp m hp_limMag <= 0) (hp_iSmall s m) (HP_Big s m)
 hp_iSmall !s m = let v = hp_limbsNeg (h_reverse m) 0 in if (s < 0) v (0 - v)
-hp_limbsNeg Nil !a = a
-hp_limbsNeg (Cons l ls) !a = hp_limbsNeg ls (a * 10000 - l)
+hp_limbsNeg HP_Nil !a = a
+hp_limbsNeg (HP_Cons l ls) !a = hp_limbsNeg ls (a * 10000 - l)
 
 hp_half !a = a < 1073741824 /\ a > (0 - 1073741824)
 
@@ -752,8 +755,8 @@ hp_iNeg !a = if (hp_isSm a) (0 - a) (HP_Big (0 - hp_bigSg a) (hp_bigMg a))
 hp_iMul !a !b = if (eqnum (typeId a) 1 /\ eqnum (typeId b) 1 /\ a < 1073741824 /\ a > (0 - 1073741824) /\ b < 1073741824 /\ b > (0 - 1073741824))
   (let !r = a * b in if (r <= hp_iLim /\ r >= hp_iLimN) r (hp_iBigOf r)) (hp_iMulB a b)
 hp_iMulB a b = hp_iMk (hp_iSg a * hp_iSg b) (hp_bMulL (hp_iMg a) (hp_iMg b))
-hp_bMulL Nil b = Nil
-hp_bMulL (Cons x xs) b = hp_bAdd (hp_bMulS b x) (Cons 0 (hp_bMulL xs b))
+hp_bMulL HP_Nil b = HP_Nil
+hp_bMulL (HP_Cons x xs) b = hp_bAdd (hp_bMulS b x) (HP_Cons 0 (hp_bMulL xs b))
 
 hp_iAbs !a = if (hp_iLt a 0) (hp_iNeg a) a
 hp_iSignum !a = if (hp_isSm a) (h_signum a) (hp_bigSg a)
@@ -787,16 +790,16 @@ hp_iDMB a b = let (q, r) = hp_iQRB a b in
 
 // Long division of magnitudes (b not zero): (quotient, remainder). Each limb
 // of the quotient by binary search over 0..9999.
-hp_bQR a b = hp_bQRL (h_reverse a) b Nil Nil
-hp_bQRL Nil b q r = (hp_bNorm q, r)
-hp_bQRL (Cons l ls) b q r = let r1 = hp_bNorm (Cons l r) in let !d = hp_bDigit b r1 0 9999 in
-  hp_bQRL ls b (Cons d q) (hp_bSub r1 (hp_bMulS b d))
+hp_bQR a b = hp_bQRL (h_reverse a) b HP_Nil HP_Nil
+hp_bQRL HP_Nil b q r = (hp_bNorm q, r)
+hp_bQRL (HP_Cons l ls) b q r = let r1 = hp_bNorm (HP_Cons l r) in let !d = hp_bDigit b r1 0 9999 in
+  hp_bQRL ls b (HP_Cons d q) (hp_bSub r1 (hp_bMulS b d))
 hp_bDigit b r !lo !hi = if (lo >= hi) lo
   (let mid = (lo + hi + 1) / 2 in if (hp_bCmp (hp_bMulS b mid) r <= 0) (hp_bDigit b r mid hi) (hp_bDigit b r lo (mid - 1)))
 
 hp_iEven !x = if (hp_isSm x) (h_even x) (hp_limbEven (hp_bigMg x))
 hp_iOdd x = if (hp_iEven x) False True
-hp_limbEven (Cons l ls) = eqnum (l % 2) 0
+hp_limbEven (HP_Cons l ls) = eqnum (l % 2) 0
 
 hp_iGcd a b = hp_iGcdA (hp_iAbs a) (hp_iAbs b)
 hp_iGcdA !a !b = if (hp_iEq b 0) a (hp_iGcdA b (hp_iRem a b))
@@ -808,20 +811,20 @@ hp_iPowA a !n acc = if (eqnum n 0) acc (if (eqnum n 1) (hp_iMul acc a)
   (if (eqnum (n % 2) 0) (hp_iPowA (hp_iMul a a) (n / 2) acc) (hp_iPowA (hp_iMul a a) (n / 2) (hp_iMul acc a))))
 
 hp_iSum xs = hp_iSumA 0 xs
-hp_iSumA !a Nil = a
-hp_iSumA !a (Cons x xs) = hp_iSumA (hp_iAdd a x) xs
+hp_iSumA !a HP_Nil = a
+hp_iSumA !a (HP_Cons x xs) = hp_iSumA (hp_iAdd a x) xs
 hp_iProduct xs = hp_iProdA 1 xs
-hp_iProdA !a Nil = a
-hp_iProdA !a (Cons x xs) = hp_iProdA (hp_iMul a x) xs
+hp_iProdA !a HP_Nil = a
+hp_iProdA !a (HP_Cons x xs) = hp_iProdA (hp_iMul a x) xs
 hp_iSubtract a b = hp_iSub b a
 
 // Conversions. Integer to Int wraps around, as in GHC.
 hp_iToInt !x = if (hp_isSm x) x (let v = hp_limbsWrap (h_reverse (hp_bigMg x)) 0 in if (hp_bigSg x < 0) (0 - v) v)
-hp_limbsWrap Nil !a = a
-hp_limbsWrap (Cons l ls) !a = hp_limbsWrap ls (a * 10000 + l)
+hp_limbsWrap HP_Nil !a = a
+hp_limbsWrap (HP_Cons l ls) !a = hp_limbsWrap ls (a * 10000 + l)
 hp_iToD !x = if (hp_isSm x) (itof x) (let v = hp_limbsD (h_reverse (hp_bigMg x)) 0.0 in if (hp_bigSg x < 0) (0.0 - v) v)
-hp_limbsD Nil !a = a
-hp_limbsD (Cons l ls) !a = hp_limbsD ls (a * 10000.0 + itof l)
+hp_limbsD HP_Nil !a = a
+hp_limbsD (HP_Cons l ls) !a = hp_limbsD ls (a * 10000.0 + itof l)
 
 // A Double to an Integer (truncate, floor, ceiling, round). A float of 10^18
 // or more is a whole number already: halve it (exact) until it fits.
@@ -840,33 +843,33 @@ hp_roundI !x = if (hp_dSmall x) (hp_iFromInt (hp_roundD x)) (hp_dToI x)
 hp_iLit cs = hp_iDigs cs 0
 h_integerLit cs = hp_iDigs cs 0
 hp_iLitNeg cs = hp_iNeg (hp_iDigs cs 0)
-hp_iDigs Nil acc = acc
-hp_iDigs (Cons c cs) acc = hp_iDigs cs (hp_iAdd (hp_iMul acc 10) (ord c - 48))
+hp_iDigs HP_Nil acc = acc
+hp_iDigs (HP_Cons c cs) acc = hp_iDigs cs (hp_iAdd (hp_iMul acc 10) (ord c - 48))
 
 hp_readInteger s = hp_rdIS (hp_dropSp (hp_unparen s))
-hp_rdIS (Cons '-' cs) = hp_iNeg (hp_rdINat cs)
+hp_rdIS (HP_Cons '-' cs) = hp_iNeg (hp_rdINat cs)
 hp_rdIS cs = hp_rdINat cs
 hp_rdINat cs = let (ds, rest) = h_span h_isDigit cs in
   if (h_null ds \/ h_not (h_null (hp_dropSp rest))) (error "Prelude.read: no parse") (hp_iDigs ds 0)
 
 hp_showInteger d !x r = if (hp_isSm x) (hp_showInt d x r) (hp_showBig d (hp_bigSg x) (hp_bigMg x) r)
-hp_showBig d !s m r = if (s < 0) (if (d > 6) (Cons '(' (Cons '-' (hp_bDigits m (Cons ')' r)))) (Cons '-' (hp_bDigits m r))) (hp_bDigits m r)
+hp_showBig d !s m r = if (s < 0) (if (d > 6) (HP_Cons '(' (HP_Cons '-' (hp_bDigits m (HP_Cons ')' r)))) (HP_Cons '-' (hp_bDigits m r))) (hp_bDigits m r)
 hp_bDigits m r = hp_bDigR (h_reverse m) r
-hp_bDigR (Cons l ls) r = hp_digits l (hp_bDig4s ls r)
-hp_bDig4s Nil r = r
-hp_bDig4s (Cons l ls) r = hp_pad4 l (hp_bDig4s ls r)
-hp_pad4 !l r = Cons (hp_dig (l / 1000)) (Cons (hp_dig ((l / 100) % 10)) (Cons (hp_dig ((l / 10) % 10)) (Cons (hp_dig (l % 10)) r)))
+hp_bDigR (HP_Cons l ls) r = hp_digits l (hp_bDig4s ls r)
+hp_bDig4s HP_Nil r = r
+hp_bDig4s (HP_Cons l ls) r = hp_pad4 l (hp_bDig4s ls r)
+hp_pad4 !l r = HP_Cons (hp_dig (l / 1000)) (HP_Cons (hp_dig ((l / 100) % 10)) (HP_Cons (hp_dig ((l / 10) % 10)) (HP_Cons (hp_dig (l % 10)) r)))
 
 // Enum
 hp_iSucc x = hp_iAdd x 1
 hp_iPred x = hp_iSub x 1
-hp_iEnumFrom !a = Cons a (hp_iEnumFrom (hp_iAdd a 1))
-hp_iEnumFromTo !a !b = if (hp_iGt a b) Nil (Cons a (hp_iEnumFromTo (hp_iAdd a 1) b))
+hp_iEnumFrom !a = HP_Cons a (hp_iEnumFrom (hp_iAdd a 1))
+hp_iEnumFromTo !a !b = if (hp_iGt a b) HP_Nil (HP_Cons a (hp_iEnumFromTo (hp_iAdd a 1) b))
 hp_iEnumFromThen !a !b = hp_iEFT a (hp_iSub b a)
-hp_iEFT !a d = Cons a (hp_iEFT (hp_iAdd a d) d)
+hp_iEFT !a d = HP_Cons a (hp_iEFT (hp_iAdd a d) d)
 hp_iEnumFromThenTo !a !b !c = let d = hp_iSub b a in if (hp_iGe d 0) (hp_iUp a d c) (hp_iDown a d c)
-hp_iUp !a d c = if (hp_iGt a c) Nil (Cons a (hp_iUp (hp_iAdd a d) d c))
-hp_iDown !a d c = if (hp_iLt a c) Nil (Cons a (hp_iDown (hp_iAdd a d) d c))
+hp_iUp !a d c = if (hp_iGt a c) HP_Nil (HP_Cons a (hp_iUp (hp_iAdd a d) d c))
+hp_iDown !a d c = if (hp_iLt a c) HP_Nil (HP_Cons a (hp_iDown (hp_iAdd a d) d c))
 
 // == Rational (Haskell 98 section C, 1 December 2026) ==============================
 // Ratio is Haskell in hprelude_typen.hs; here only literals and Double.
@@ -903,20 +906,20 @@ hp_litD ds !e = hp_ratToD (hp_ratLit ds e)
 // vecAccum_ copy (Haskell's // is O(n) too); accum is strict in each result,
 // as GHC's accumArray.
 h_vecFromList_ !n xs = hp_vecFill (newMArray n (HP_Lazy (error "(Array.!): undefined array element"))) 0 n xs
-hp_vecFill !a !i !n xs = if (i >= n) a (case xs (Nil -> a) (Cons x rest -> let !w = writeMArray a i (HP_Lazy x) in hp_vecFill a (i + 1) n rest))
+hp_vecFill !a !i !n xs = if (i >= n) a (case xs (HP_Nil -> a) (HP_Cons x rest -> let !w = writeMArray a i (HP_Lazy x) in hp_vecFill a (i + 1) n rest))
 h_vecIndex_ !a !i = case (readMArray a i) (HP_Lazy x -> x)
 h_vecToList_ !a = hp_vecList a 0 (sizeMArray a)
-hp_vecList a !i !n = if (i >= n) Nil (Cons (h_vecIndex_ a i) (hp_vecList a (i + 1) n))
+hp_vecList a !i !n = if (i >= n) HP_Nil (HP_Cons (h_vecIndex_ a i) (hp_vecList a (i + 1) n))
 hp_vecCopy !a = let !n = sizeMArray a in hp_vecCopyN a (newMArray n 0) 0 n
 hp_vecCopyN !a !b !i !n = if (i >= n) b (let !w = writeMArray b i (readMArray a i) in hp_vecCopyN a b (i + 1) n)
 h_vecUpdate_ !a ps = hp_vecSet (hp_vecCopy a) ps
-hp_vecSet !b Nil = b
-hp_vecSet !b (Cons (i, x) rest) = let !w = writeMArray b i (HP_Lazy x) in hp_vecSet b rest
+hp_vecSet !b HP_Nil = b
+hp_vecSet !b (HP_Cons (i, x) rest) = let !w = writeMArray b i (HP_Lazy x) in hp_vecSet b rest
 h_vecAccum_ f !a ps = hp_vecAcc f (hp_vecCopy a) ps
-hp_vecAcc f !b Nil = b
+hp_vecAcc f !b HP_Nil = b
 // The old cell is read before the slot is written (a lazy read afterwards
 // would see the new value: an endless list for accum (flip (:))).
-hp_vecAcc f !b (Cons (i, x) rest) = case (readMArray b i) (HP_Lazy v -> let !y = f v x in let !w = writeMArray b i (HP_Lazy y) in hp_vecAcc f b rest)
+hp_vecAcc f !b (HP_Cons (i, x) rest) = case (readMArray b i) (HP_Lazy v -> let !y = f v x in let !w = writeMArray b i (HP_Lazy y) in hp_vecAcc f b rest)
 
 // == The clock and global slots (2 December 2026) =================================
 // sysClock_ and localOffset_ call the VM's sysClock (syscall 9); see
