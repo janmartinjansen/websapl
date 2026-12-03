@@ -106,7 +106,8 @@ What works (all checked against GHC):
 - **Imports**: `Data.List`, `Data.Char`, `Data.Maybe`, `Control.Monad` and
   friends are accepted (their functions are always available);
   `Data.Map` and `Data.Set` are real modules with qualified names.
-  The report's libraries `Data.Array` (`Array`), `Data.Ix` (`Ix`),
+  The report's libraries `Data.Array` (`Array`), `Data.Ix` (`Ix`, also
+  `deriving Ix` for enumerations and one-constructor types),
   `Data.Complex` (`Complex`), `Numeric`, `System.Time` (`Time`),
   `System.Locale` (`Locale`), `System.CPUTime` (`CPUTime`) and
   `System.Random` (`Random`) are Haskell modules in
@@ -352,7 +353,9 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
   `Integer` has arbitrary precision (since 1 December 2026), and numbers
   without a signature default to it, as in Haskell 98: `product [1..25]` is
   exact. That is slower than `Int` (a recursive `fib` without a signature
-  runs about 3× slower), so give hot code an `Int` signature.
+  runs about 3× slower), so give hot code an `Int` signature, or write
+  `default (Int, Double)` at the top of the module (the report's `default`
+  declaration; `default ()` turns defaulting off).
   `Rational` (`Data.Ratio`: `%`, `numerator`, `denominator`), your own
   `Num` and `Fractional` instances, `toRational`/`fromRational` and
   `realToFrac` work too.

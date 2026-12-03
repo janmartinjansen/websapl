@@ -2057,7 +2057,7 @@ window.WEBSAPL_TREE = [
         "path": "docs/haskell_lite_guide.md",
         "type": "file",
         "ext": ".md",
-        "size": 18559,
+        "size": 18759,
         "isBinary": false
       },
       {
@@ -2393,7 +2393,7 @@ window.WEBSAPL_TREE = [
         "path": "factsheets/haskell_lite.html",
         "type": "file",
         "ext": ".html",
-        "size": 33002,
+        "size": 33079,
         "isBinary": false
       },
       {
@@ -3139,7 +3139,7 @@ window.WEBSAPL_TREE = [
                 "path": "hlite/lib/System/Time.hs",
                 "type": "file",
                 "ext": ".hs",
-                "size": 9306,
+                "size": 8896,
                 "isBinary": false
               }
             ],
@@ -3225,7 +3225,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hprelude_typen.hs",
         "type": "file",
         "ext": ".hs",
-        "size": 56889,
+        "size": 60051,
         "isBinary": false
       },
       {
@@ -3233,7 +3233,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hprelude_typen.pack",
         "type": "file",
         "ext": ".pack",
-        "size": 785633,
+        "size": 836730,
         "isBinary": false
       },
       {
@@ -3241,7 +3241,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hprelude.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 47411,
+        "size": 48745,
         "isBinary": false
       },
       {
@@ -3249,7 +3249,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1286304,
+        "size": 1335128,
         "isBinary": true
       }
     ],
@@ -3614,7 +3614,7 @@ window.WEBSAPL_TREE = [
             "path": "micro_haskell/hlite/hprelude.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 47411,
+            "size": 48745,
             "isBinary": false
           }
         ],
@@ -4835,7 +4835,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 16062,
+                "size": 16212,
                 "isBinary": false
               },
               {
@@ -4843,7 +4843,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 209404,
+                "size": 213724,
                 "isBinary": true
               },
               {
@@ -4851,7 +4851,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 5182,
+                "size": 5241,
                 "isBinary": false
               },
               {
@@ -4859,7 +4859,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 201655,
+                "size": 205328,
                 "isBinary": false
               },
               {
@@ -4867,7 +4867,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 27140,
+                "size": 27474,
                 "isBinary": false
               },
               {

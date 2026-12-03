@@ -348,13 +348,35 @@ hp_showStrB HP_Nil r = r
 hp_showStrB (HP_Cons c cs) r = hp_showCh '"' c (hp_showStrB cs r)
 
 // Een teken in een string (q = ") of tussen ' (q = ').
+// As showLitChar (hprelude_typen.hs) and GHC (2 December 2026): \a ... \r, the
+// names of the other control characters (\SOH, \DEL), a number above 127,
+// and \& when the next character would continue the escape (\SO before H, a
+// number before a digit).
 hp_showCh q c r
   | c == q = HP_Cons '\\' (HP_Cons c r)
   | c == '\\' = HP_Cons '\\' (HP_Cons '\\' r)
-  | c == '\n' = HP_Cons '\\' (HP_Cons 'n' r)
-  | c == '\t' = HP_Cons '\\' (HP_Cons 't' r)
   | c >= 32 /\ c < 127 = HP_Cons c r
-  | otherwise = HP_Cons '\\' (hp_digits (ord c) r)
+  | c == 7 = HP_Cons '\\' (HP_Cons 'a' r)
+  | c == 8 = HP_Cons '\\' (HP_Cons 'b' r)
+  | c == 9 = HP_Cons '\\' (HP_Cons 't' r)
+  | c == 10 = HP_Cons '\\' (HP_Cons 'n' r)
+  | c == 11 = HP_Cons '\\' (HP_Cons 'v' r)
+  | c == 12 = HP_Cons '\\' (HP_Cons 'f' r)
+  | c == 13 = HP_Cons '\\' (HP_Cons 'r' r)
+  | c == 14 = HP_Cons '\\' (HP_Cons 'S' (HP_Cons 'O' (hp_protect 'H' r)))
+  | c == 127 = HP_Cons '\\' (HP_Cons 'D' (HP_Cons 'E' (HP_Cons 'L' r)))
+  | c < 32 = HP_Cons '\\' (hp_cpy (hp_ctlName c) r)
+  | otherwise = HP_Cons '\\' (hp_digits (ord c) (hp_protect 'd' r))
+
+// \& before r when r starts with h ('d': with a digit).
+hp_protect h r = case r (HP_Cons x rest -> if (if (h == 'd') (x >= '0' /\ x <= '9') (x == h)) (HP_Cons '\\' (HP_Cons '&' r)) r) (HP_Nil -> r)
+
+hp_cpy s r = hp_cpyN s 0 (strlen s) r
+hp_cpyN s !i !n r = if (i >= n) r (HP_Cons (strat i s) (hp_cpyN s (i + 1) n r))
+
+hp_ctlName !c = hp_ctlNames c "NUL SOH STX ETX EOT ENQ ACK BEL BS  HT  LF  VT  FF  CR  SO  SI  DLE DC1 DC2 DC3 DC4 NAK SYN ETB CAN EM  SUB ESC FS  GS  RS  US  "
+hp_ctlNames !c t = hp_trimSp (strslice t (c * 4) (c * 4 + 3))
+hp_trimSp w = if (strlen w > 0 /\ strat (strlen w - 1) w == ' ') (hp_trimSp (strslice w 0 (strlen w - 1))) w
 
 hp_conArity n = let c = lookup n in if (typeId c == 4) (funcArity c) 0
 

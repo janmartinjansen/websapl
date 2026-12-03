@@ -1608,16 +1608,104 @@ readsChar d r = readParen False (\s -> [(c, t) | (tok, t) <- lex s, length tok >
 readsString :: Int -> ReadS String
 readsString d r = readParen False (\s -> [(unescape (init (tail tok)), t) | (tok, t) <- lex s, length tok >= 2, head tok == '"']) r
 
+-- The text between the quotes of a char or string literal, with every escape
+-- of report 2.6 (via readLitChar); \& is empty.
 unescape :: String -> String
 unescape [] = []
-unescape (c : s) = if c == '\\' then unescape1 s else c : unescape s
+unescape ('\\' : '&' : s) = unescape s
+unescape s = case readLitChar s of
+  ((c, t) : _) -> c : unescape t
+  [] -> head s : unescape (tail s)
 
-unescape1 :: String -> String
-unescape1 [] = []
-unescape1 (c : s)
-  | c == 'n' = '\n' : unescape s
-  | c == 't' = '\t' : unescape s
-  | otherwise = c : unescape s
+-- == Char escapes (Haskell 98 report ch. 12, module Char; 2 December 2026) ==
+-- After the report's code; showLitChar is also what show uses for Char and
+-- String (hp_showCh in hprelude.spp).
+
+asciiTab_ :: [String]
+asciiTab_ = ["NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL",
+             "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI",
+             "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB",
+             "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US", "SP"]
+
+-- The mnemonics with their codes; SOH before SO, so the longest one is found.
+mnemonics_ :: [(Int, String)]
+mnemonics_ = (127, "DEL") : zip [0 ..] asciiTab_
+
+showLitChar :: Char -> ShowS
+showLitChar c s
+  | n > 127 = '\\' : protectEsc_ isDigit (shows n) s
+  | n == 127 = '\\' : 'D' : 'E' : 'L' : s
+  | c == '\\' = '\\' : '\\' : s
+  | n >= 32 = c : s
+  | n == 7 = '\\' : 'a' : s
+  | n == 8 = '\\' : 'b' : s
+  | n == 9 = '\\' : 't' : s
+  | n == 10 = '\\' : 'n' : s
+  | n == 11 = '\\' : 'v' : s
+  | n == 12 = '\\' : 'f' : s
+  | n == 13 = '\\' : 'r' : s
+  | n == 14 = '\\' : protectEsc_ (== 'H') (showString "SO") s
+  | otherwise = '\\' : (asciiTab_ !! n) ++ s
+  where n = ord c
+
+-- \& after an escape when the next character would continue it.
+protectEsc_ :: (Char -> Bool) -> ShowS -> ShowS
+protectEsc_ p f s = f (cont s)
+  where cont (c : t) = if p c then '\\' : '&' : c : t else c : t
+        cont [] = []
+
+lexLitChar :: ReadS String
+lexLitChar ('\\' : s) = [('\\' : t, u) | (t, u) <- lexEsc_ s]
+lexLitChar (c : s) = [([c], s)]
+lexLitChar [] = []
+
+lexEsc_ :: ReadS String
+lexEsc_ (c : s)
+  | c `elem` "abfnrtv\\\"'" = [([c], s)]
+  | c == '^' = case s of
+      (d : t) -> if d >= '@' && d <= '_' then [(['^', d], t)] else []
+      [] -> []
+  | c == 'o' = [let (ds, t) = span isOctDigit s in ('o' : ds, t)]
+  | c == 'x' = [let (ds, t) = span isHexDigit s in ('x' : ds, t)]
+  | isDigit c = [span isDigit (c : s)]
+  | isUpper c = take 1 [(m, t) | (_, m) <- mnemonics_, Just t <- [stripMne_ m (c : s)]]
+  | otherwise = []
+lexEsc_ [] = []
+
+readLitChar :: ReadS Char
+readLitChar ('\\' : s) = readEsc_ s
+readLitChar (c : s) = [(c, s)]
+readLitChar [] = []
+
+readEsc_ :: ReadS Char
+readEsc_ (c : s)
+  | c == 'a' = [(chr 7, s)]
+  | c == 'b' = [(chr 8, s)]
+  | c == 'f' = [(chr 12, s)]
+  | c == 'n' = [(chr 10, s)]
+  | c == 'r' = [(chr 13, s)]
+  | c == 't' = [(chr 9, s)]
+  | c == 'v' = [(chr 11, s)]
+  | c == '\\' || c == '"' || c == '\'' = [(c, s)]
+  | c == '^' = case s of
+      (d : t) -> if d >= '@' && d <= '_' then [(chr (ord d - 64), t)] else []
+      [] -> []
+  | c == 'o' = escNum_ 8 isOctDigit s
+  | c == 'x' = escNum_ 16 isHexDigit s
+  | isDigit c = escNum_ 10 isDigit (c : s)
+  | isUpper c = take 1 [(chr k, t) | (k, m) <- mnemonics_, Just t <- [stripMne_ m (c : s)]]
+  | otherwise = []
+readEsc_ [] = []
+
+escNum_ :: Int -> (Char -> Bool) -> ReadS Char
+escNum_ b p s = case span p s of
+  ([], _) -> []
+  (ds, t) -> [(chr (foldl (\n d -> n * b + digitToInt d) 0 ds), t)]
+
+stripMne_ :: String -> String -> Maybe String
+stripMne_ [] t = Just t
+stripMne_ (m : ms) (c : t) = if m == c then stripMne_ ms t else Nothing
+stripMne_ _ [] = Nothing
 
 readsUnit :: Int -> ReadS ()
 readsUnit d r = readParen False (\s -> [((), u) | (p, t) <- lex s, p == "(", (q, u) <- lex t, q == ")"]) r

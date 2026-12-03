@@ -20,24 +20,10 @@ instance Show ClockTime where
 
 data Month = January | February | March | April | May | June | July | August
            | September | October | November | December
-           deriving (Eq, Ord, Enum, Bounded, Read, Show)
+           deriving (Eq, Ord, Enum, Bounded, Ix, Read, Show)
 
 data Day = Sunday | Monday | Tuesday | Wednesday | Thursday | Friday | Saturday
-         deriving (Eq, Ord, Enum, Bounded, Read, Show)
-
-instance Ix Month where
-  range (a, b) = [a .. b]
-  index (a, b) c
-    | a <= c && c <= b = fromEnum c - fromEnum a
-    | otherwise = error "Ix.index: index out of range"
-  inRange (a, b) c = a <= c && c <= b
-
-instance Ix Day where
-  range (a, b) = [a .. b]
-  index (a, b) c
-    | a <= c && c <= b = fromEnum c - fromEnum a
-    | otherwise = error "Ix.index: index out of range"
-  inRange (a, b) c = a <= c && c <= b
+         deriving (Eq, Ord, Enum, Bounded, Ix, Read, Show)
 
 data CalendarTime = CalendarTime {
     ctYear :: Int,
