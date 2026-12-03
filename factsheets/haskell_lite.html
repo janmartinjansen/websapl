@@ -386,8 +386,8 @@ form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]  -- i
     <section class="prose" id="testing">
       <h2>How it is tested</h2>
       <ul>
-        <li><strong>Running programs:</strong> 91 programs — the twelve benchmarks, programs for each feature, type classes, <code>Double</code>, <code>Data.List</code>, <code>Data.Map</code>, monads, records — run with Haskell lite and compiled with GHC (<code>ghc -O</code>). The output must be identical; 90 of 91 are. The one difference is an <code>Int</code> overflow (62 bits, see below).</li>
-        <li><strong>Types:</strong> for 128 programs, the types Haskell lite infers are written back into the source as type signatures with their contexts. GHC must accept them (with <code>-Wredundant-constraints</code>) and give the same output. Programs with type errors must be rejected.</li>
+        <li><strong>Running programs:</strong> 118 programs — the twelve benchmarks, programs for each feature, type classes, <code>Double</code>, <code>Data.List</code>, <code>Data.Map</code>, monads, records, and the Haskell 98 suite (<code>h98/</code>, including multi-module programs) — run with Haskell lite and compiled with GHC (<code>ghc -O</code>, or expected output for <code>Time</code>/<code>Random</code>). 117 of 118 match; the one difference is a 62-bit <code>Int</code> overflow (see below).</li>
+        <li><strong>Types:</strong> for 129 programs, the types Haskell lite infers are written back into the source as type signatures with their contexts. GHC must accept them (with <code>-Wredundant-constraints</code>) and give the same output. Programs with type errors must be rejected.</li>
         <li><strong>Parsing:</strong> for 57 programs the parse tree, printed back as Haskell with explicit braces and parentheses, is compared with the parse of MicroHs, before and after fixity resolution.</li>
         <li><strong>Notebook:</strong> browser tests in headless Chrome, for WebSapl and for the Workbench.</li>
       </ul>
@@ -411,7 +411,7 @@ form [("size", IntField 3), ("colour", ChoiceField ["red", "blue"] "red")]  -- i
         <dt>Classes</dt>
         <dd>Single-parameter classes only. There is no kind inference: an instance like <code>instance Functor Int</code> is rejected with a clear message. A failing pattern in a <code>do</code> of your own monad without <code>MonadFail</code> is a run-time error.</dd>
         <dt>Modules</dt>
-        <dd>Own modules work in whole programs; a notebook is one module, without own or library modules for now. Two modules may not define the same operator.</dd>
+        <dd>Own modules work in whole programs; a notebook is module <code>Main</code> (all Haskell cells together) and can import the library modules (<code>Data.Array</code>, <code>Numeric</code>, <code>System.Time</code>, <code>System.Random</code>, …), without own module files. Two modules may not define the same operator.</dd>
         <dt>Notebook</dt>
         <dd>Haskell cells run in the notebook's incremental session: a changed cell is translated again with the whole program, but only what changed is compiled and run again. A form shows named fields, not a record of your own type as <code>D.form</code> does in a Sapl cell.</dd>
       </dl>

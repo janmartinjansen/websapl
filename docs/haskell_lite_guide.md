@@ -330,12 +330,13 @@ operations takes 0.30 s, GHC with `-O` 0.10 s.
 
 ## How it is tested
 
-- **Running programs** (`toets_hlite.sh`): 91 programs — the twelve
+- **Running programs** (`toets_hlite.sh`): 118 programs — the twelve
   benchmarks, programs for each feature, type classes, `Double`,
-  `Data.List`, `Data.Map`, monads, records — are run with Haskell lite and
-  compiled with GHC (`ghc -O`); the output must be identical. 90 of 91 are;
-  the one difference is an `Int` overflow (62 bits, see below).
-- **Types** (`toets_typen.sh`, 128 programs): the types Haskell lite infers
+  `Data.List`, `Data.Map`, monads, records, the Haskell 98 suite (`h98/`,
+  including multi-module programs) — are run with Haskell lite and
+  compiled with GHC (`ghc -O`, or expected output for `Time`/`Random`);
+  117 of 118 match (the one difference is a 62-bit `Int` overflow).
+- **Types** (`toets_typen.sh`, 129 programs): the types Haskell lite infers
   are written back into the source as type signatures, with their
   contexts; GHC must accept them (with `-Wredundant-constraints`) and give
   the same output. Programs with type errors must be rejected.
