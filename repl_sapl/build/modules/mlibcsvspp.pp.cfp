@@ -2,96 +2,93 @@
 ::Csv__Value = Csv__VInt !x0 | Csv__VFloat !x0 | Csv__VStr !x0 | Csv__VBool !x0 | Csv__VEmpty
 ::Csv__Table = Csv__Table !x0 !x1 !x2
 start = 0
-csv__read __pat_mlibcsvspp_0 = csv__parse (readFile __pat_mlibcsvspp_0)
-csv__parse __pat_mlibcsvspp_1 = csv__parseWith ',' __pat_mlibcsvspp_1
-csv__parseWith __pat_mlibcsvspp_2 __pat_mlibcsvspp_3 = csv__rowsFrom __pat_mlibcsvspp_2 __pat_mlibcsvspp_3 0 (strlen __pat_mlibcsvspp_3)
-csv__rowsFrom __pat_mlibcsvspp_4 __pat_mlibcsvspp_5 !__pat_mlibcsvspp_6 !__pat_mlibcsvspp_7 = if (__pat_mlibcsvspp_6 >= __pat_mlibcsvspp_7) Nil (csv__rowNext __pat_mlibcsvspp_4 __pat_mlibcsvspp_5 __pat_mlibcsvspp_7 (csv__fieldsFrom __pat_mlibcsvspp_4 __pat_mlibcsvspp_5 __pat_mlibcsvspp_6 __pat_mlibcsvspp_7))
-csv__rowNext __pat_mlibcsvspp_8 __pat_mlibcsvspp_9 __pat_mlibcsvspp_10 __pat_mlibcsvspp_11 = case __pat_mlibcsvspp_11 (__Tuple2 __pat_mlibcsvspp_12 __pat_mlibcsvspp_13 -> if (csv__isBlankRow __pat_mlibcsvspp_12) (csv__rowsFrom __pat_mlibcsvspp_8 __pat_mlibcsvspp_9 __pat_mlibcsvspp_13 __pat_mlibcsvspp_10) (Cons __pat_mlibcsvspp_12 (csv__rowsFrom __pat_mlibcsvspp_8 __pat_mlibcsvspp_9 __pat_mlibcsvspp_13 __pat_mlibcsvspp_10)))
-csv__isBlankRow __pat_mlibcsvspp_14 = case __pat_mlibcsvspp_14 (Cons f rest -> case rest (Nil -> text__isEmpty f) (_ -> 0)) (Nil -> 1)
-csv__fieldsFrom __pat_mlibcsvspp_15 __pat_mlibcsvspp_16 !__pat_mlibcsvspp_17 !__pat_mlibcsvspp_18 = if (__pat_mlibcsvspp_17 >= __pat_mlibcsvspp_18) (__Tuple2 (Cons text__empty Nil) __pat_mlibcsvspp_18) (if (__deepEq (strat __pat_mlibcsvspp_17 __pat_mlibcsvspp_16) 34) (csv__quotedFrom __pat_mlibcsvspp_15 __pat_mlibcsvspp_16 (__pat_mlibcsvspp_17 + 1) __pat_mlibcsvspp_18 Nil) (csv__plainFrom __pat_mlibcsvspp_15 __pat_mlibcsvspp_16 __pat_mlibcsvspp_17 __pat_mlibcsvspp_17 __pat_mlibcsvspp_18))
-csv__plainFrom __pat_mlibcsvspp_19 __pat_mlibcsvspp_20 !__pat_mlibcsvspp_21 !__pat_mlibcsvspp_22 !__pat_mlibcsvspp_23 = if (__pat_mlibcsvspp_22 >= __pat_mlibcsvspp_23) (csv__afterField __pat_mlibcsvspp_19 __pat_mlibcsvspp_20 __pat_mlibcsvspp_22 __pat_mlibcsvspp_23 (text__slice __pat_mlibcsvspp_21 (__pat_mlibcsvspp_22 - __pat_mlibcsvspp_21) __pat_mlibcsvspp_20)) (if (csv__isFieldEnd __pat_mlibcsvspp_19 (strat __pat_mlibcsvspp_22 __pat_mlibcsvspp_20)) (csv__afterField __pat_mlibcsvspp_19 __pat_mlibcsvspp_20 __pat_mlibcsvspp_22 __pat_mlibcsvspp_23 (text__slice __pat_mlibcsvspp_21 (__pat_mlibcsvspp_22 - __pat_mlibcsvspp_21) __pat_mlibcsvspp_20)) (csv__plainFrom __pat_mlibcsvspp_19 __pat_mlibcsvspp_20 __pat_mlibcsvspp_21 (__pat_mlibcsvspp_22 + 1) __pat_mlibcsvspp_23))
-csv__isFieldEnd __pat_mlibcsvspp_24 __pat_mlibcsvspp_25 = (__deepEq __pat_mlibcsvspp_25 __pat_mlibcsvspp_24 \/ __deepEq __pat_mlibcsvspp_25 10) \/ __deepEq __pat_mlibcsvspp_25 13
-csv__quotedFrom __pat_mlibcsvspp_26 __pat_mlibcsvspp_27 !__pat_mlibcsvspp_28 !__pat_mlibcsvspp_29 __pat_mlibcsvspp_30 = if (__pat_mlibcsvspp_28 >= __pat_mlibcsvspp_29) (csv__afterField __pat_mlibcsvspp_26 __pat_mlibcsvspp_27 __pat_mlibcsvspp_28 __pat_mlibcsvspp_29 (text__fromChars (csv__revL __pat_mlibcsvspp_30 Nil))) (if (__deepEq (strat __pat_mlibcsvspp_28 __pat_mlibcsvspp_27) 34) (csv__quoteEnd __pat_mlibcsvspp_26 __pat_mlibcsvspp_27 __pat_mlibcsvspp_28 __pat_mlibcsvspp_29 __pat_mlibcsvspp_30) (csv__quotedFrom __pat_mlibcsvspp_26 __pat_mlibcsvspp_27 (__pat_mlibcsvspp_28 + 1) __pat_mlibcsvspp_29 (Cons (strat __pat_mlibcsvspp_28 __pat_mlibcsvspp_27) __pat_mlibcsvspp_30)))
-csv__quoteEnd __pat_mlibcsvspp_31 __pat_mlibcsvspp_32 !__pat_mlibcsvspp_33 !__pat_mlibcsvspp_34 __pat_mlibcsvspp_35 = if ((__pat_mlibcsvspp_33 + 1) < __pat_mlibcsvspp_34) (if (__deepEq (strat (__pat_mlibcsvspp_33 + 1) __pat_mlibcsvspp_32) 34) (csv__quotedFrom __pat_mlibcsvspp_31 __pat_mlibcsvspp_32 (__pat_mlibcsvspp_33 + 2) __pat_mlibcsvspp_34 (Cons 34 __pat_mlibcsvspp_35)) (csv__afterQuoted __pat_mlibcsvspp_31 __pat_mlibcsvspp_32 (__pat_mlibcsvspp_33 + 1) __pat_mlibcsvspp_34 __pat_mlibcsvspp_35)) (csv__afterQuoted __pat_mlibcsvspp_31 __pat_mlibcsvspp_32 (__pat_mlibcsvspp_33 + 1) __pat_mlibcsvspp_34 __pat_mlibcsvspp_35)
-csv__afterQuoted __pat_mlibcsvspp_36 __pat_mlibcsvspp_37 !__pat_mlibcsvspp_38 !__pat_mlibcsvspp_39 __pat_mlibcsvspp_40 = if (__pat_mlibcsvspp_38 >= __pat_mlibcsvspp_39) (csv__afterField __pat_mlibcsvspp_36 __pat_mlibcsvspp_37 __pat_mlibcsvspp_38 __pat_mlibcsvspp_39 (text__fromChars (csv__revL __pat_mlibcsvspp_40 Nil))) (if (csv__isFieldEnd __pat_mlibcsvspp_36 (strat __pat_mlibcsvspp_38 __pat_mlibcsvspp_37)) (csv__afterField __pat_mlibcsvspp_36 __pat_mlibcsvspp_37 __pat_mlibcsvspp_38 __pat_mlibcsvspp_39 (text__fromChars (csv__revL __pat_mlibcsvspp_40 Nil))) (csv__afterQuoted __pat_mlibcsvspp_36 __pat_mlibcsvspp_37 (__pat_mlibcsvspp_38 + 1) __pat_mlibcsvspp_39 __pat_mlibcsvspp_40))
-csv__afterField __pat_mlibcsvspp_41 __pat_mlibcsvspp_42 !__pat_mlibcsvspp_43 !__pat_mlibcsvspp_44 __pat_mlibcsvspp_45 = if (__pat_mlibcsvspp_43 >= __pat_mlibcsvspp_44) (__Tuple2 (Cons __pat_mlibcsvspp_45 Nil) __pat_mlibcsvspp_44) (if (__deepEq (strat __pat_mlibcsvspp_43 __pat_mlibcsvspp_42) __pat_mlibcsvspp_41) (csv__consField __pat_mlibcsvspp_45 (csv__fieldsFrom __pat_mlibcsvspp_41 __pat_mlibcsvspp_42 (__pat_mlibcsvspp_43 + 1) __pat_mlibcsvspp_44)) (if (__deepEq (strat __pat_mlibcsvspp_43 __pat_mlibcsvspp_42) 13) (__Tuple2 (Cons __pat_mlibcsvspp_45 Nil) (csv__skipLf __pat_mlibcsvspp_42 (__pat_mlibcsvspp_43 + 1) __pat_mlibcsvspp_44)) (__Tuple2 (Cons __pat_mlibcsvspp_45 Nil) (__pat_mlibcsvspp_43 + 1))))
-csv__skipLf __pat_mlibcsvspp_46 !__pat_mlibcsvspp_47 !__pat_mlibcsvspp_48 = if (__pat_mlibcsvspp_47 < __pat_mlibcsvspp_48) (if (__deepEq (strat __pat_mlibcsvspp_47 __pat_mlibcsvspp_46) 10) (__pat_mlibcsvspp_47 + 1) __pat_mlibcsvspp_47) __pat_mlibcsvspp_47
-csv__consField __pat_mlibcsvspp_49 __pat_mlibcsvspp_50 = case __pat_mlibcsvspp_50 (__Tuple2 __pat_mlibcsvspp_51 __pat_mlibcsvspp_52 -> __Tuple2 (Cons __pat_mlibcsvspp_49 __pat_mlibcsvspp_51) __pat_mlibcsvspp_52)
-csv__revL __pat_mlibcsvspp_53 __pat_mlibcsvspp_54 = case __pat_mlibcsvspp_53 (Nil -> __pat_mlibcsvspp_54) (Cons y ys -> csv__revL ys (Cons y __pat_mlibcsvspp_54))
-csv__header __pat_mlibcsvspp_55 = case __pat_mlibcsvspp_55 (Cons h rest -> h) (Nil -> Nil)
-csv__body __pat_mlibcsvspp_56 = case __pat_mlibcsvspp_56 (Cons h rest -> rest) (Nil -> Nil)
-csv__column __pat_mlibcsvspp_57 __pat_mlibcsvspp_58 = csv__columnAt (csv__indexOfName __pat_mlibcsvspp_57 (csv__header __pat_mlibcsvspp_58) 0) (csv__body __pat_mlibcsvspp_58)
-csv__columnAt __pat_mlibcsvspp_59 __pat_mlibcsvspp_60 = if (__pat_mlibcsvspp_59 < 0) (error "Csv.column: onbekende kolom") (csv__mapL (__lam_mlibcsvspp_0 __pat_mlibcsvspp_59) __pat_mlibcsvspp_60)
-csv__indexOfName __pat_mlibcsvspp_61 __pat_mlibcsvspp_62 !__pat_mlibcsvspp_63 = case __pat_mlibcsvspp_62 (Nil -> 0 - 1) (Cons h rest -> if (text__equal (text__trim h) __pat_mlibcsvspp_61) __pat_mlibcsvspp_63 (csv__indexOfName __pat_mlibcsvspp_61 rest (__pat_mlibcsvspp_63 + 1)))
-csv__nthOr __pat_mlibcsvspp_64 __pat_mlibcsvspp_65 = case __pat_mlibcsvspp_65 (Nil -> text__empty) (Cons f rest -> if (__pat_mlibcsvspp_64 == 0) f (csv__nthOr (__pat_mlibcsvspp_64 - 1) rest))
-csv__floats __pat_mlibcsvspp_66 = csv__mapL text__readFloat __pat_mlibcsvspp_66
-csv__ints __pat_mlibcsvspp_67 = csv__mapL text__readInt __pat_mlibcsvspp_67
-csv__select __pat_mlibcsvspp_68 __pat_mlibcsvspp_69 = csv__selectIdx (csv__mapL (__lam_mlibcsvspp_1 __pat_mlibcsvspp_69) __pat_mlibcsvspp_68) __pat_mlibcsvspp_69
-csv__selectIdx __pat_mlibcsvspp_70 __pat_mlibcsvspp_71 = csv__mapL (__lam_mlibcsvspp_3 __pat_mlibcsvspp_70) __pat_mlibcsvspp_71
-csv__table __pat_mlibcsvspp_72 = display__table (csv__header __pat_mlibcsvspp_72) (csv__body __pat_mlibcsvspp_72)
-csv__load __pat_mlibcsvspp_73 = csv__typed (csv__read __pat_mlibcsvspp_73)
-csv__typed __pat_mlibcsvspp_74 = csv__typedWith (csv__header __pat_mlibcsvspp_74) (csv__body __pat_mlibcsvspp_74)
-csv__typedWith __pat_mlibcsvspp_75 __pat_mlibcsvspp_76 = csv__typedTypes __pat_mlibcsvspp_75 __pat_mlibcsvspp_76 (csv__colTypes 0 (csv__lenL __pat_mlibcsvspp_75) __pat_mlibcsvspp_76)
-csv__typedTypes __pat_mlibcsvspp_77 __pat_mlibcsvspp_78 __pat_mlibcsvspp_79 = Csv__Table __pat_mlibcsvspp_77 __pat_mlibcsvspp_79 (csv__mapL (csv__toValues __pat_mlibcsvspp_79) __pat_mlibcsvspp_78)
-csv__names __pat_mlibcsvspp_80 = case __pat_mlibcsvspp_80 (Csv__Table n ty r -> n)
-csv__types __pat_mlibcsvspp_81 = case __pat_mlibcsvspp_81 (Csv__Table n ty r -> ty)
-csv__rowsOf __pat_mlibcsvspp_82 = case __pat_mlibcsvspp_82 (Csv__Table n ty r -> r)
-csv__typeNames __pat_mlibcsvspp_83 = csv__mapL shape__tyName (csv__types __pat_mlibcsvspp_83)
-csv__colTypes !__pat_mlibcsvspp_84 __pat_mlibcsvspp_85 __pat_mlibcsvspp_86 = if (__pat_mlibcsvspp_84 >= __pat_mlibcsvspp_85) Nil (Cons (csv__colType (csv__nonEmpty (csv__mapL (__lam_mlibcsvspp_4 __pat_mlibcsvspp_84) __pat_mlibcsvspp_86))) (csv__colTypes (__pat_mlibcsvspp_84 + 1) __pat_mlibcsvspp_85 __pat_mlibcsvspp_86))
-csv__colType __pat_mlibcsvspp_87 = if (csv__isNilL __pat_mlibcsvspp_87) Shape__TStr (if (csv__allL shape__isIntText __pat_mlibcsvspp_87) Shape__TInt (if (csv__allL shape__isNumText __pat_mlibcsvspp_87) Shape__TFloat (if (csv__allL shape__isBoolText __pat_mlibcsvspp_87) Shape__TBool Shape__TStr)))
-csv__nonEmpty __pat_mlibcsvspp_88 = csv__filterL (__lam_mlibcsvspp_5 text__isEmpty text__trim) __pat_mlibcsvspp_88
-csv__toValues __pat_mlibcsvspp_89 __pat_mlibcsvspp_90 = case __pat_mlibcsvspp_89 (Nil -> Nil) (Cons ty rest -> Cons (csv__toValue ty (csv__headOr __pat_mlibcsvspp_90)) (csv__toValues rest (csv__tailL __pat_mlibcsvspp_90)))
-csv__toValue __pat_mlibcsvspp_91 __pat_mlibcsvspp_92 = if (text__isEmpty (text__trim __pat_mlibcsvspp_92)) Csv__VEmpty (case __pat_mlibcsvspp_91 (Shape__TInt -> Csv__VInt (text__readInt __pat_mlibcsvspp_92)) (Shape__TFloat -> Csv__VFloat (text__readFloat __pat_mlibcsvspp_92)) (Shape__TBool -> Csv__VBool (text__equal (text__toLower (text__trim __pat_mlibcsvspp_92)) "true")) (_ -> Csv__VStr __pat_mlibcsvspp_92))
-csv__values __pat_mlibcsvspp_93 __pat_mlibcsvspp_94 = csv__valuesAt __pat_mlibcsvspp_93 (csv__indexOfName __pat_mlibcsvspp_93 (csv__names __pat_mlibcsvspp_94) 0) __pat_mlibcsvspp_94
-csv__valuesAt __pat_mlibcsvspp_95 __pat_mlibcsvspp_96 __pat_mlibcsvspp_97 = if (__pat_mlibcsvspp_96 < 0) (error (text__concat (Cons "Csv.values: onbekende kolom \"" (Cons __pat_mlibcsvspp_95 (Cons "\"" Nil))))) (csv__mapL (__lam_mlibcsvspp_6 __pat_mlibcsvspp_96) (csv__rowsOf __pat_mlibcsvspp_97))
-csv__nthValue __pat_mlibcsvspp_98 __pat_mlibcsvspp_99 = case __pat_mlibcsvspp_99 (Nil -> Csv__VEmpty) (Cons v rest -> if (__pat_mlibcsvspp_98 == 0) v (csv__nthValue (__pat_mlibcsvspp_98 - 1) rest))
-csv__asInt __pat_mlibcsvspp_100 = case __pat_mlibcsvspp_100 (Csv__VInt n -> n) (Csv__VFloat x -> ftoi x) (_ -> error (text__append "Csv.asInt: geen getal: " (csv__showValue __pat_mlibcsvspp_100)))
-csv__asFloat __pat_mlibcsvspp_101 = case __pat_mlibcsvspp_101 (Csv__VInt n -> itof n) (Csv__VFloat x -> x) (_ -> error (text__append "Csv.asFloat: geen getal: " (csv__showValue __pat_mlibcsvspp_101)))
-csv__asStr __pat_mlibcsvspp_102 = csv__showValue __pat_mlibcsvspp_102
-csv__asBool __pat_mlibcsvspp_103 = case __pat_mlibcsvspp_103 (Csv__VBool b -> b) (_ -> error (text__append "Csv.asBool: geen Bool: " (csv__showValue __pat_mlibcsvspp_103)))
-csv__isEmptyValue __pat_mlibcsvspp_104 = case __pat_mlibcsvspp_104 (Csv__VEmpty -> 1) (_ -> 0)
-csv__intsOf __pat_mlibcsvspp_105 __pat_mlibcsvspp_106 = csv__mapL csv__asInt (csv__values __pat_mlibcsvspp_105 __pat_mlibcsvspp_106)
-csv__floatsOf __pat_mlibcsvspp_107 __pat_mlibcsvspp_108 = csv__mapL csv__asFloat (csv__values __pat_mlibcsvspp_107 __pat_mlibcsvspp_108)
-csv__strsOf __pat_mlibcsvspp_109 __pat_mlibcsvspp_110 = csv__mapL csv__asStr (csv__values __pat_mlibcsvspp_109 __pat_mlibcsvspp_110)
-csv__showValue __pat_mlibcsvspp_111 = case __pat_mlibcsvspp_111 (Csv__VInt n -> text__showInt n) (Csv__VFloat x -> ftoa x) (Csv__VStr s -> s) (Csv__VBool b -> if b "True" "False") (Csv__VEmpty -> "")
-csv__showTable __pat_mlibcsvspp_112 = display__table (csv__zipWithL (__lam_mlibcsvspp_7 text__concat shape__tyName) (csv__names __pat_mlibcsvspp_112) (csv__types __pat_mlibcsvspp_112)) (csv__mapL (csv__mapL csv__showValue) (csv__rowsOf __pat_mlibcsvspp_112))
-csv__loadAs __pat_mlibcsvspp_113 __pat_mlibcsvspp_114 = csv__recordsFrom __pat_mlibcsvspp_113 (csv__read __pat_mlibcsvspp_114)
-csv__recordsFrom __pat_mlibcsvspp_115 __pat_mlibcsvspp_116 = csv__recordsWith __pat_mlibcsvspp_115 (shape__fields (shape__ofCon __pat_mlibcsvspp_115)) (csv__header __pat_mlibcsvspp_116) (csv__body __pat_mlibcsvspp_116)
-csv__recordsWith __pat_mlibcsvspp_117 __pat_mlibcsvspp_118 __pat_mlibcsvspp_119 __pat_mlibcsvspp_120 = if (csv__isNilL __pat_mlibcsvspp_118) (error (text__concat (Cons "Csv.loadAs: " (Cons (funcName __pat_mlibcsvspp_117) (Cons " is geen record" Nil))))) (csv__recordsIdx __pat_mlibcsvspp_117 __pat_mlibcsvspp_118 (csv__mapL (__lam_mlibcsvspp_8 __pat_mlibcsvspp_119) __pat_mlibcsvspp_118) __pat_mlibcsvspp_120 2)
-csv__fieldColumn __pat_mlibcsvspp_121 __pat_mlibcsvspp_122 = csv__fieldColumnAt __pat_mlibcsvspp_121 (csv__indexOfName (shape__fieldName __pat_mlibcsvspp_121) __pat_mlibcsvspp_122 0)
-csv__fieldColumnAt __pat_mlibcsvspp_123 __pat_mlibcsvspp_124 = if (__pat_mlibcsvspp_124 < 0) (error (text__concat (Cons "Csv.loadAs: geen kolom \"" (Cons (shape__fieldName __pat_mlibcsvspp_123) (Cons "\" in het bestand" Nil))))) __pat_mlibcsvspp_124
-csv__recordsIdx __pat_mlibcsvspp_125 __pat_mlibcsvspp_126 __pat_mlibcsvspp_127 __pat_mlibcsvspp_128 !__pat_mlibcsvspp_129 = case __pat_mlibcsvspp_128 (Nil -> Nil) (Cons r rest -> Cons (shape__make __pat_mlibcsvspp_125 (csv__fieldValues __pat_mlibcsvspp_126 __pat_mlibcsvspp_127 r __pat_mlibcsvspp_129)) (csv__recordsIdx __pat_mlibcsvspp_125 __pat_mlibcsvspp_126 __pat_mlibcsvspp_127 rest (__pat_mlibcsvspp_129 + 1)))
-csv__fieldValues __pat_mlibcsvspp_130 __pat_mlibcsvspp_131 __pat_mlibcsvspp_132 __pat_mlibcsvspp_133 = case __pat_mlibcsvspp_130 (Nil -> Nil) (Cons f frest -> case __pat_mlibcsvspp_131 (Cons i irest -> Cons (csv__fieldValue f (csv__nthOr i __pat_mlibcsvspp_132) __pat_mlibcsvspp_133) (csv__fieldValues frest irest __pat_mlibcsvspp_132 __pat_mlibcsvspp_133)) (Nil -> Nil))
-csv__fieldValue __pat_mlibcsvspp_134 __pat_mlibcsvspp_135 __pat_mlibcsvspp_136 = try (shape__fromText (shape__fieldTy __pat_mlibcsvspp_134) (csv__fieldText (shape__fieldTy __pat_mlibcsvspp_134) __pat_mlibcsvspp_135)) (csv__cellError (shape__fieldName __pat_mlibcsvspp_134) __pat_mlibcsvspp_136)
-csv__fieldText __pat_mlibcsvspp_137 __pat_mlibcsvspp_138 = case __pat_mlibcsvspp_137 (Shape__TStr -> __pat_mlibcsvspp_138) (_ -> text__trim __pat_mlibcsvspp_138)
-csv__cellError __pat_mlibcsvspp_139 __pat_mlibcsvspp_140 __pat_mlibcsvspp_141 = error (text__concat (Cons "Csv.loadAs: rij " (Cons (text__showInt __pat_mlibcsvspp_140) (Cons ", kolom " (Cons __pat_mlibcsvspp_139 (Cons ": " (Cons __pat_mlibcsvspp_141 Nil)))))))
-csv__mapL __pat_mlibcsvspp_142 __pat_mlibcsvspp_143 = case __pat_mlibcsvspp_143 (Nil -> Nil) (Cons y ys -> Cons (__pat_mlibcsvspp_142 y) (csv__mapL __pat_mlibcsvspp_142 ys))
-csv__lenL __pat_mlibcsvspp_144 = case __pat_mlibcsvspp_144 (Nil -> 0) (Cons y ys -> 1 + csv__lenL ys)
-csv__isNilL __pat_mlibcsvspp_145 = case __pat_mlibcsvspp_145 (Nil -> 1) (_ -> 0)
-csv__headOr __pat_mlibcsvspp_146 = case __pat_mlibcsvspp_146 (Nil -> text__empty) (Cons y ys -> y)
-csv__tailL __pat_mlibcsvspp_147 = case __pat_mlibcsvspp_147 (Nil -> Nil) (Cons y ys -> ys)
-csv__allL __pat_mlibcsvspp_148 __pat_mlibcsvspp_149 = case __pat_mlibcsvspp_149 (Nil -> 1) (Cons y ys -> if (__pat_mlibcsvspp_148 y) (csv__allL __pat_mlibcsvspp_148 ys) 0)
-csv__filterL __pat_mlibcsvspp_150 __pat_mlibcsvspp_151 = case __pat_mlibcsvspp_151 (Nil -> Nil) (Cons y ys -> if (__pat_mlibcsvspp_150 y) (Cons y (csv__filterL __pat_mlibcsvspp_150 ys)) (csv__filterL __pat_mlibcsvspp_150 ys))
-csv__zipWithL __pat_mlibcsvspp_152 __pat_mlibcsvspp_153 __pat_mlibcsvspp_154 = case __pat_mlibcsvspp_153 (Nil -> Nil) (Cons a as -> case __pat_mlibcsvspp_154 (Nil -> Nil) (Cons b bs -> Cons (__pat_mlibcsvspp_152 a b) (csv__zipWithL __pat_mlibcsvspp_152 as bs)))
-csv__notB __pat_mlibcsvspp_155 = if __pat_mlibcsvspp_155 0 1
-__deepEq __pat_mlibcsvspp_156 __pat_mlibcsvspp_157 = __deepEqDispatch (typeId __pat_mlibcsvspp_156) (typeId __pat_mlibcsvspp_157) __pat_mlibcsvspp_156 __pat_mlibcsvspp_157
-__deepEqDispatch __pat_mlibcsvspp_158 __pat_mlibcsvspp_159 __pat_mlibcsvspp_160 __pat_mlibcsvspp_161 = if (__pat_mlibcsvspp_158 != __pat_mlibcsvspp_159) (__deepEqMixed __pat_mlibcsvspp_158 __pat_mlibcsvspp_159 __pat_mlibcsvspp_160 __pat_mlibcsvspp_161) (if (__pat_mlibcsvspp_158 == 1) (if (__pat_mlibcsvspp_160 == __pat_mlibcsvspp_161) 1 0) (if (__pat_mlibcsvspp_158 == 2) (if (__pat_mlibcsvspp_160 == __pat_mlibcsvspp_161) 1 0) (if (__pat_mlibcsvspp_158 == 3) (__deepEqStr __pat_mlibcsvspp_160 __pat_mlibcsvspp_161) (if (__pat_mlibcsvspp_158 > 4) (__deepEqConstr __pat_mlibcsvspp_160 __pat_mlibcsvspp_161) (if (__pat_mlibcsvspp_160 == __pat_mlibcsvspp_161) 1 0)))))
-__deepEqMixed __pat_mlibcsvspp_162 __pat_mlibcsvspp_163 __pat_mlibcsvspp_164 __pat_mlibcsvspp_165 = if ((__pat_mlibcsvspp_162 + __pat_mlibcsvspp_163) == 0) (if ((__pat_mlibcsvspp_162 * __pat_mlibcsvspp_163) == (0 - 1)) (if (__pat_mlibcsvspp_164 == __pat_mlibcsvspp_165) 1 0) 0) 0
-__deepEqStr __pat_mlibcsvspp_166 __pat_mlibcsvspp_167 = __deepEqStrLen (strlen __pat_mlibcsvspp_166) (strlen __pat_mlibcsvspp_167) __pat_mlibcsvspp_166 __pat_mlibcsvspp_167
-__deepEqStrLen __pat_mlibcsvspp_168 __pat_mlibcsvspp_169 __pat_mlibcsvspp_170 __pat_mlibcsvspp_171 = if (__pat_mlibcsvspp_168 != __pat_mlibcsvspp_169) 0 (__deepEqStrChars __pat_mlibcsvspp_170 __pat_mlibcsvspp_171 0 __pat_mlibcsvspp_168)
-__deepEqStrChars __pat_mlibcsvspp_172 __pat_mlibcsvspp_173 __pat_mlibcsvspp_174 __pat_mlibcsvspp_175 = if (__pat_mlibcsvspp_174 == __pat_mlibcsvspp_175) 1 (__deepEqStrCharsStep __pat_mlibcsvspp_172 __pat_mlibcsvspp_173 __pat_mlibcsvspp_174 __pat_mlibcsvspp_175)
-__deepEqStrCharsStep __pat_mlibcsvspp_176 __pat_mlibcsvspp_177 __pat_mlibcsvspp_178 __pat_mlibcsvspp_179 = if (strat __pat_mlibcsvspp_178 __pat_mlibcsvspp_176 != strat __pat_mlibcsvspp_178 __pat_mlibcsvspp_177) 0 (__deepEqStrChars __pat_mlibcsvspp_176 __pat_mlibcsvspp_177 (__pat_mlibcsvspp_178 + 1) __pat_mlibcsvspp_179)
-__deepEqConstr __pat_mlibcsvspp_180 __pat_mlibcsvspp_181 = __deepEqConstrCheck (constrName __pat_mlibcsvspp_180) (constrName __pat_mlibcsvspp_181) __pat_mlibcsvspp_180 __pat_mlibcsvspp_181
-__deepEqConstrCheck __pat_mlibcsvspp_182 __pat_mlibcsvspp_183 __pat_mlibcsvspp_184 __pat_mlibcsvspp_185 = if (__deepEqStr __pat_mlibcsvspp_182 __pat_mlibcsvspp_183 == 0) 0 (__deepEqConstrFields __pat_mlibcsvspp_184 __pat_mlibcsvspp_185 0 (funcArity (lookup __pat_mlibcsvspp_182)))
-__deepEqConstrFields __pat_mlibcsvspp_186 __pat_mlibcsvspp_187 __pat_mlibcsvspp_188 __pat_mlibcsvspp_189 = if (__pat_mlibcsvspp_188 == __pat_mlibcsvspp_189) 1 (__deepEqConstrFieldsStep __pat_mlibcsvspp_186 __pat_mlibcsvspp_187 __pat_mlibcsvspp_188 __pat_mlibcsvspp_189)
-__deepEqConstrFieldsStep __pat_mlibcsvspp_190 __pat_mlibcsvspp_191 __pat_mlibcsvspp_192 __pat_mlibcsvspp_193 = if (__deepEq (getField __pat_mlibcsvspp_190 __pat_mlibcsvspp_192) (getField __pat_mlibcsvspp_191 __pat_mlibcsvspp_192) == 0) 0 (__deepEqConstrFields __pat_mlibcsvspp_190 __pat_mlibcsvspp_191 (__pat_mlibcsvspp_192 + 1) __pat_mlibcsvspp_193)
-__deepNeq __pat_mlibcsvspp_194 __pat_mlibcsvspp_195 = if (__deepEq __pat_mlibcsvspp_194 __pat_mlibcsvspp_195 == 1) 0 1
-__lam_mlibcsvspp_8 __pat_mlibcsvspp_196 __pat_mlibcsvspp_197 = csv__fieldColumn __pat_mlibcsvspp_197 __pat_mlibcsvspp_196
-__lam_mlibcsvspp_7 __pat_mlibcsvspp_198 __pat_mlibcsvspp_199 __pat_mlibcsvspp_200 __pat_mlibcsvspp_201 = __pat_mlibcsvspp_198 (Cons __pat_mlibcsvspp_200 (Cons " : " (Cons (__pat_mlibcsvspp_199 __pat_mlibcsvspp_201) Nil)))
-__lam_mlibcsvspp_6 __pat_mlibcsvspp_202 __pat_mlibcsvspp_203 = csv__nthValue __pat_mlibcsvspp_202 __pat_mlibcsvspp_203
-__lam_mlibcsvspp_5 __pat_mlibcsvspp_204 __pat_mlibcsvspp_205 __pat_mlibcsvspp_206 = csv__notB (__pat_mlibcsvspp_204 (__pat_mlibcsvspp_205 __pat_mlibcsvspp_206))
-__lam_mlibcsvspp_4 __pat_mlibcsvspp_207 __pat_mlibcsvspp_208 = csv__nthOr __pat_mlibcsvspp_207 __pat_mlibcsvspp_208
-__lam_mlibcsvspp_3 __pat_mlibcsvspp_209 __pat_mlibcsvspp_210 = csv__mapL (__lam_mlibcsvspp_2 __pat_mlibcsvspp_210) __pat_mlibcsvspp_209
-__lam_mlibcsvspp_2 __pat_mlibcsvspp_211 __pat_mlibcsvspp_212 = csv__nthOr __pat_mlibcsvspp_212 __pat_mlibcsvspp_211
-__lam_mlibcsvspp_1 __pat_mlibcsvspp_213 __pat_mlibcsvspp_214 = csv__indexOfName __pat_mlibcsvspp_214 (csv__header __pat_mlibcsvspp_213) 0
-__lam_mlibcsvspp_0 __pat_mlibcsvspp_215 __pat_mlibcsvspp_216 = csv__nthOr __pat_mlibcsvspp_215 __pat_mlibcsvspp_216
+csv__read path = csv__parse (readFile path)
+csv__parse text = csv__parseWith ',' text
+csv__parseWith sep s = csv__rowsFrom sep s 0 (strlen s)
+csv__rowsFrom sep s !i !n = if (i >= n) Nil (csv__rowNext sep s n (csv__fieldsFrom sep s i n))
+csv__rowNext sep s n __mlibcsvspp_csv__rowNext__pat0 = case __mlibcsvspp_csv__rowNext__pat0 (__Tuple2 __mlibcsvspp_csv__rowNext__pat1 __mlibcsvspp_csv__rowNext__pat2 -> if (csv__isBlankRow __mlibcsvspp_csv__rowNext__pat1) (csv__rowsFrom sep s __mlibcsvspp_csv__rowNext__pat2 n) (Cons __mlibcsvspp_csv__rowNext__pat1 (csv__rowsFrom sep s __mlibcsvspp_csv__rowNext__pat2 n)))
+csv__isBlankRow fs = case fs (Cons f rest -> case rest (Nil -> text__isEmpty f) (_ -> 0)) (Nil -> 1)
+csv__fieldsFrom sep s !i !n = if (i >= n) (__Tuple2 (Cons text__empty Nil) n) (if (__deepEq (strat i s) 34) (csv__quotedFrom sep s (i + 1) n Nil) (csv__plainFrom sep s i i n))
+csv__plainFrom sep s !a !k !n = if (k >= n) (csv__afterField sep s k n (text__slice a (k - a) s)) (if (csv__isFieldEnd sep (strat k s)) (csv__afterField sep s k n (text__slice a (k - a) s)) (csv__plainFrom sep s a (k + 1) n))
+csv__isFieldEnd sep c = (__deepEq c sep \/ __deepEq c 10) \/ __deepEq c 13
+csv__quotedFrom sep s !k !n acc = if (k >= n) (csv__afterField sep s k n (text__fromChars (csv__revL acc Nil))) (if (__deepEq (strat k s) 34) (csv__quoteEnd sep s k n acc) (csv__quotedFrom sep s (k + 1) n (Cons (strat k s) acc)))
+csv__quoteEnd sep s !k !n acc = if ((k + 1) < n) (if (__deepEq (strat (k + 1) s) 34) (csv__quotedFrom sep s (k + 2) n (Cons 34 acc)) (csv__afterQuoted sep s (k + 1) n acc)) (csv__afterQuoted sep s (k + 1) n acc)
+csv__afterQuoted sep s !k !n acc = if (k >= n) (csv__afterField sep s k n (text__fromChars (csv__revL acc Nil))) (if (csv__isFieldEnd sep (strat k s)) (csv__afterField sep s k n (text__fromChars (csv__revL acc Nil))) (csv__afterQuoted sep s (k + 1) n acc))
+csv__afterField sep s !j !n field = if (j >= n) (__Tuple2 (Cons field Nil) n) (if (__deepEq (strat j s) sep) (csv__consField field (csv__fieldsFrom sep s (j + 1) n)) (if (__deepEq (strat j s) 13) (__Tuple2 (Cons field Nil) (csv__skipLf s (j + 1) n)) (__Tuple2 (Cons field Nil) (j + 1))))
+csv__skipLf s !j !n = if (j < n) (if (__deepEq (strat j s) 10) (j + 1) j) j
+csv__consField field __mlibcsvspp_csv__consField__pat3 = case __mlibcsvspp_csv__consField__pat3 (__Tuple2 __mlibcsvspp_csv__consField__pat4 __mlibcsvspp_csv__consField__pat5 -> __Tuple2 (Cons field __mlibcsvspp_csv__consField__pat4) __mlibcsvspp_csv__consField__pat5)
+csv__revL xs acc = case xs (Nil -> acc) (Cons y ys -> csv__revL ys (Cons y acc))
+csv__header rows = case rows (Cons h rest -> h) (Nil -> Nil)
+csv__body rows = case rows (Cons h rest -> rest) (Nil -> Nil)
+csv__column name rows = csv__columnAt (csv__indexOfName name (csv__header rows) 0) (csv__body rows)
+csv__columnAt i rows = if (i < 0) (error "Csv.column: onbekende kolom") (csv__mapL (__lam_mlibcsvspp_0 i) rows)
+csv__indexOfName name hs !i = case hs (Nil -> 0 - 1) (Cons h rest -> if (text__equal (text__trim h) name) i (csv__indexOfName name rest (i + 1)))
+csv__nthOr i r = case r (Nil -> text__empty) (Cons f rest -> if (__deepEq i 0) f (csv__nthOr (i - 1) rest))
+csv__floats xs = csv__mapL text__readFloat xs
+csv__ints xs = csv__mapL text__readInt xs
+csv__select names rows = csv__selectIdx (csv__mapL (__lam_mlibcsvspp_1 rows) names) rows
+csv__selectIdx idxs rows = csv__mapL (__lam_mlibcsvspp_3 idxs) rows
+csv__table rows = display__table (csv__header rows) (csv__body rows)
+csv__load path = csv__typed (csv__read path)
+csv__typed rows = csv__typedWith (csv__header rows) (csv__body rows)
+csv__typedWith hs rs = csv__typedTypes hs rs (csv__colTypes 0 (csv__lenL hs) rs)
+csv__typedTypes hs rs types = Csv__Table hs types (csv__mapL (csv__toValues types) rs)
+csv__names t = case t (Csv__Table n ty r -> n)
+csv__types t = case t (Csv__Table n ty r -> ty)
+csv__rowsOf t = case t (Csv__Table n ty r -> r)
+csv__typeNames t = csv__mapL shape__tyName (csv__types t)
+csv__colTypes !i n rs = if (i >= n) Nil (Cons (csv__colType (csv__nonEmpty (csv__mapL (__lam_mlibcsvspp_4 i) rs))) (csv__colTypes (i + 1) n rs))
+csv__colType vs = if (csv__isNilL vs) Shape__TStr (if (csv__allL shape__isIntText vs) Shape__TInt (if (csv__allL shape__isNumText vs) Shape__TFloat (if (csv__allL shape__isBoolText vs) Shape__TBool Shape__TStr)))
+csv__nonEmpty vs = csv__filterL __lam_mlibcsvspp_5 vs
+csv__toValues types r = case types (Nil -> Nil) (Cons ty rest -> Cons (csv__toValue ty (csv__headOr r)) (csv__toValues rest (csv__tailL r)))
+csv__toValue ty s = if (text__isEmpty (text__trim s)) Csv__VEmpty (case ty (Shape__TInt -> Csv__VInt (text__readInt s)) (Shape__TFloat -> Csv__VFloat (text__readFloat s)) (Shape__TBool -> Csv__VBool (text__equal (text__toLower (text__trim s)) "true")) (_ -> Csv__VStr s))
+csv__values name t = csv__valuesAt name (csv__indexOfName name (csv__names t) 0) t
+csv__valuesAt name i t = if (i < 0) (error (text__concat (Cons "Csv.values: onbekende kolom \"" (Cons name (Cons "\"" Nil))))) (csv__mapL (__lam_mlibcsvspp_6 i) (csv__rowsOf t))
+csv__nthValue i r = case r (Nil -> Csv__VEmpty) (Cons v rest -> if (__deepEq i 0) v (csv__nthValue (i - 1) rest))
+csv__asInt v = case v (Csv__VInt n -> n) (Csv__VFloat x -> ftoi x) (_ -> error (text__append "Csv.asInt: geen getal: " (csv__showValue v)))
+csv__asFloat v = case v (Csv__VInt n -> itof n) (Csv__VFloat x -> x) (_ -> error (text__append "Csv.asFloat: geen getal: " (csv__showValue v)))
+csv__asStr v = csv__showValue v
+csv__asBool v = case v (Csv__VBool b -> b) (_ -> error (text__append "Csv.asBool: geen Bool: " (csv__showValue v)))
+csv__isEmptyValue v = case v (Csv__VEmpty -> 1) (_ -> 0)
+csv__intsOf name t = csv__mapL csv__asInt (csv__values name t)
+csv__floatsOf name t = csv__mapL csv__asFloat (csv__values name t)
+csv__strsOf name t = csv__mapL csv__asStr (csv__values name t)
+csv__showValue v = case v (Csv__VInt n -> text__showInt n) (Csv__VFloat x -> ftoa x) (Csv__VStr s -> s) (Csv__VBool b -> if b "True" "False") (Csv__VEmpty -> "")
+csv__showTable t = display__table (csv__zipWithL __lam_mlibcsvspp_7 (csv__names t) (csv__types t)) (csv__mapL (csv__mapL csv__showValue) (csv__rowsOf t))
+csv__loadAs con path = csv__recordsFrom con (csv__read path)
+csv__recordsFrom con rows = csv__recordsWith con (shape__fields (shape__ofCon con)) (csv__header rows) (csv__body rows)
+csv__recordsWith con fs hs rs = if (csv__isNilL fs) (error (text__concat (Cons "Csv.loadAs: " (Cons (funcName con) (Cons " is geen record" Nil))))) (csv__recordsIdx con fs (csv__mapL (__lam_mlibcsvspp_8 hs) fs) rs 2)
+csv__fieldColumn f hs = csv__fieldColumnAt f (csv__indexOfName (shape__fieldName f) hs 0)
+csv__fieldColumnAt f i = if (i < 0) (error (text__concat (Cons "Csv.loadAs: geen kolom \"" (Cons (shape__fieldName f) (Cons "\" in het bestand" Nil))))) i
+csv__recordsIdx con fs idxs rs !nr = case rs (Nil -> Nil) (Cons r rest -> Cons (shape__make con (csv__fieldValues fs idxs r nr)) (csv__recordsIdx con fs idxs rest (nr + 1)))
+csv__fieldValues fs idxs r nr = case fs (Nil -> Nil) (Cons f frest -> case idxs (Cons i irest -> Cons (csv__fieldValue f (csv__nthOr i r) nr) (csv__fieldValues frest irest r nr)) (Nil -> Nil))
+csv__fieldValue f s nr = try (shape__fromText (shape__fieldTy f) (csv__fieldText (shape__fieldTy f) s)) (csv__cellError (shape__fieldName f) nr)
+csv__fieldText ty s = case ty (Shape__TStr -> s) (_ -> text__trim s)
+csv__cellError name nr msg = error (text__concat (Cons "Csv.loadAs: rij " (Cons (text__showInt nr) (Cons ", kolom " (Cons name (Cons ": " (Cons msg Nil)))))))
+csv__mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (csv__mapL f ys))
+csv__lenL xs = case xs (Nil -> 0) (Cons y ys -> 1 + csv__lenL ys)
+csv__isNilL xs = case xs (Nil -> 1) (_ -> 0)
+csv__headOr xs = case xs (Nil -> text__empty) (Cons y ys -> y)
+csv__tailL xs = case xs (Nil -> Nil) (Cons y ys -> ys)
+csv__allL p xs = case xs (Nil -> 1) (Cons y ys -> if (p y) (csv__allL p ys) 0)
+csv__filterL p xs = case xs (Nil -> Nil) (Cons y ys -> if (p y) (Cons y (csv__filterL p ys)) (csv__filterL p ys))
+csv__zipWithL f xs ys = case xs (Nil -> Nil) (Cons a as -> case ys (Nil -> Nil) (Cons b bs -> Cons (f a b) (csv__zipWithL f as bs)))
+csv__notB b = if b 0 1
+__deepEq x y = __deepEqDispatch (typeId x) (typeId y) x y
+__deepEqDispatch tx ty x y = if (tx != ty) (__deepEqMixed tx ty x y) (if (tx == 1) (if (x == y) 1 0) (if (tx == 2) (if (x == y) 1 0) (if (tx == 3) (__deepEqStr x y) (if (tx > 4) (__deepEqConstr x y) (if (x == y) 1 0)))))
+__deepEqMixed tx ty x y = if ((tx + ty) == 0) (if ((tx * ty) == (0 - 1)) (if (x == y) 1 0) 0) 0
+__deepEqStr x y = if (strcmp x y == 0) 1 0
+__deepEqConstr x y = __deepEqConstrCheck (constrName x) (constrName y) x y
+__deepEqConstrCheck cx cy x y = if (__deepEqStr cx cy == 0) 0 (__deepEqConstrFields x y 0 (funcArity (lookup cx)))
+__deepEqConstrFields x y i n = if (i == n) 1 (__deepEqConstrFieldsStep x y i n)
+__deepEqConstrFieldsStep x y i n = if (__deepEq (getField x i) (getField y i) == 0) 0 (__deepEqConstrFields x y (i + 1) n)
+__deepNeq x y = if (__deepEq x y == 1) 0 1
+__lam_mlibcsvspp_0 i r = csv__nthOr i r
+__lam_mlibcsvspp_1 rows nm = csv__indexOfName nm (csv__header rows) 0
+__lam_mlibcsvspp_2 r i = csv__nthOr i r
+__lam_mlibcsvspp_3 idxs r = csv__mapL (__lam_mlibcsvspp_2 r) idxs
+__lam_mlibcsvspp_4 i r = csv__nthOr i r
+__lam_mlibcsvspp_5 v = csv__notB (text__isEmpty (text__trim v))
+__lam_mlibcsvspp_6 i r = csv__nthValue i r
+__lam_mlibcsvspp_7 n ty = text__concat (Cons n (Cons " : " (Cons (shape__tyName ty) Nil)))
+__lam_mlibcsvspp_8 hs f = csv__fieldColumn f hs

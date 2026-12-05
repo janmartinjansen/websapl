@@ -2,50 +2,47 @@
 ::Display__Event = Display__Click !x0 !x1 | Display__Key !x0 | Display__Tick !x0 | Display__Input !x0 !x1 | Display__Message !x0 | Display__Connected | Display__Disconnected
 ::Display__Reply = Display__Reply !x0 x1
 start = 0
-display__text __pat_mlibdisplayspp_0 = Display__DText __pat_mlibdisplayspp_0
-display__markdown __pat_mlibdisplayspp_1 = Display__DMarkdown __pat_mlibdisplayspp_1
-display__table __pat_mlibdisplayspp_2 __pat_mlibdisplayspp_3 = Display__DTable __pat_mlibdisplayspp_2 __pat_mlibdisplayspp_3
-display__picture __pat_mlibdisplayspp_4 = Display__DGraphics __pat_mlibdisplayspp_4
-display__column __pat_mlibdisplayspp_5 = Display__DColumn __pat_mlibdisplayspp_5
-display__records __pat_mlibdisplayspp_6 = Display__DRecords __pat_mlibdisplayspp_6
-display__bar __pat_mlibdisplayspp_7 = Display__DGraphics (Cons display__baseLine (display__barsFrom 0 (display__listLen __pat_mlibdisplayspp_7) (display__maxOf __pat_mlibdisplayspp_7) __pat_mlibdisplayspp_7))
-display__lineChart __pat_mlibdisplayspp_8 = Display__DGraphics (Cons display__baseLine (Cons (Graphics__GraphPolyLine 11 (display__linePoints 0 (display__listLen __pat_mlibdisplayspp_8) (display__minOf __pat_mlibdisplayspp_8) (display__maxOf __pat_mlibdisplayspp_8) __pat_mlibdisplayspp_8)) Nil))
-display__graphicsText __pat_mlibdisplayspp_9 = graphics__graphicsout __pat_mlibdisplayspp_9
-display__uiTree __pat_mlibdisplayspp_10 = Display__DUi __pat_mlibdisplayspp_10
-display__form __pat_mlibdisplayspp_11 = Display__DForm __pat_mlibdisplayspp_11
-display__slider __pat_mlibdisplayspp_12 __pat_mlibdisplayspp_13 __pat_mlibdisplayspp_14 = Display__DSlider __pat_mlibdisplayspp_12 __pat_mlibdisplayspp_13 __pat_mlibdisplayspp_14
-display__choice __pat_mlibdisplayspp_15 __pat_mlibdisplayspp_16 = Display__DChoice __pat_mlibdisplayspp_15 __pat_mlibdisplayspp_16
-display__fields __pat_mlibdisplayspp_17 __pat_mlibdisplayspp_18 = Display__DFields __pat_mlibdisplayspp_17 __pat_mlibdisplayspp_18
-display__interactive __pat_mlibdisplayspp_19 __pat_mlibdisplayspp_20 __pat_mlibdisplayspp_21 = Display__DInteractive 0 __pat_mlibdisplayspp_19 __pat_mlibdisplayspp_20 __pat_mlibdisplayspp_21
-display__animated __pat_mlibdisplayspp_22 __pat_mlibdisplayspp_23 __pat_mlibdisplayspp_24 __pat_mlibdisplayspp_25 = Display__DInteractive __pat_mlibdisplayspp_22 __pat_mlibdisplayspp_23 __pat_mlibdisplayspp_24 __pat_mlibdisplayspp_25
-display__connected __pat_mlibdisplayspp_26 __pat_mlibdisplayspp_27 __pat_mlibdisplayspp_28 __pat_mlibdisplayspp_29 = Display__DConnected __pat_mlibdisplayspp_26 __pat_mlibdisplayspp_27 __pat_mlibdisplayspp_28 __pat_mlibdisplayspp_29
-display__connStep __pat_mlibdisplayspp_30 __pat_mlibdisplayspp_31 __pat_mlibdisplayspp_32 __pat_mlibdisplayspp_33 = display__connStepR __pat_mlibdisplayspp_30 (__pat_mlibdisplayspp_31 __pat_mlibdisplayspp_32 __pat_mlibdisplayspp_33)
-display__connStepR __pat_mlibdisplayspp_34 __pat_mlibdisplayspp_35 = case __pat_mlibdisplayspp_35 (Display__Reply m2 msgs -> __pat_mlibdisplayspp_34 msgs <#> m2)
-display__toF __pat_mlibdisplayspp_36 = if (__deepEq (typeId __pat_mlibdisplayspp_36) 2) __pat_mlibdisplayspp_36 (itof __pat_mlibdisplayspp_36)
-display__listLen __pat_mlibdisplayspp_37 = case __pat_mlibdisplayspp_37 (Nil -> 0) (Cons y ys -> 1 + display__listLen ys)
-display__maxOf __pat_mlibdisplayspp_38 = case __pat_mlibdisplayspp_38 (Nil -> 1.0) (Cons y ys -> display__maxFrom (display__toF y) ys)
-display__maxFrom !__pat_mlibdisplayspp_39 __pat_mlibdisplayspp_40 = case __pat_mlibdisplayspp_40 (Nil -> __pat_mlibdisplayspp_39) (Cons y ys -> display__maxFrom (if (display__toF y > __pat_mlibdisplayspp_39) (display__toF y) __pat_mlibdisplayspp_39) ys)
-display__minOf __pat_mlibdisplayspp_41 = case __pat_mlibdisplayspp_41 (Nil -> 0.0) (Cons y ys -> display__minFrom (display__toF y) ys)
-display__minFrom !__pat_mlibdisplayspp_42 __pat_mlibdisplayspp_43 = case __pat_mlibdisplayspp_43 (Nil -> __pat_mlibdisplayspp_42) (Cons y ys -> display__minFrom (if (display__toF y < __pat_mlibdisplayspp_42) (display__toF y) __pat_mlibdisplayspp_42) ys)
+display__text s = Display__DText s
+display__markdown s = Display__DMarkdown s
+display__table headers rows = Display__DTable headers rows
+display__picture gs = Display__DGraphics gs
+display__column ds = Display__DColumn ds
+display__records xs = Display__DRecords xs
+display__bar values = Display__DGraphics (Cons display__baseLine (display__barsFrom 0 (display__listLen values) (display__maxOf values) values))
+display__lineChart values = Display__DGraphics (Cons display__baseLine (Cons (Graphics__GraphPolyLine 11 (display__linePoints 0 (display__listLen values) (display__minOf values) (display__maxOf values) values)) Nil))
+display__graphicsText gs = graphics__graphicsout gs
+display__uiTree json = Display__DUi json
+display__form v = Display__DForm v
+display__slider lo hi v = Display__DSlider lo hi v
+display__choice opts v = Display__DChoice opts v
+display__fields con rows = Display__DFields con rows
+display__interactive model update view = Display__DInteractive 0 model update view
+display__animated ms model update view = Display__DInteractive ms model update view
+display__connected url model update view = Display__DConnected url model update view
+display__connStep send u ev m = display__connStepR send (u ev m)
+display__connStepR send r = case r (Display__Reply m2 msgs -> send msgs <#> m2)
+display__toF v = if (__deepEq (typeId v) 2) v (itof v)
+display__listLen xs = case xs (Nil -> 0) (Cons y ys -> 1 + display__listLen ys)
+display__maxOf xs = case xs (Nil -> 1.0) (Cons y ys -> display__maxFrom (display__toF y) ys)
+display__maxFrom !m xs = case xs (Nil -> m) (Cons y ys -> display__maxFrom (if (display__toF y > m) (display__toF y) m) ys)
+display__minOf xs = case xs (Nil -> 0.0) (Cons y ys -> display__minFrom (display__toF y) ys)
+display__minFrom !m xs = case xs (Nil -> m) (Cons y ys -> display__minFrom (if (display__toF y < m) (display__toF y) m) ys)
 display__left = 0.0 - 0.9
 display__bottom = 0.0 - 0.9
 display__span = 1.8
 display__baseLine = Graphics__GraphPolyLine 7 (Cons (Graphics__Pt display__left display__bottom) (Cons (Graphics__Pt (display__left + display__span) display__bottom) Nil))
-display__barsFrom !__pat_mlibdisplayspp_44 __pat_mlibdisplayspp_45 __pat_mlibdisplayspp_46 __pat_mlibdisplayspp_47 = case __pat_mlibdisplayspp_47 (Nil -> Nil) (Cons v rest -> Cons (display__barAt __pat_mlibdisplayspp_44 __pat_mlibdisplayspp_45 __pat_mlibdisplayspp_46 (display__toF v)) (display__barsFrom (__pat_mlibdisplayspp_44 + 1) __pat_mlibdisplayspp_45 __pat_mlibdisplayspp_46 rest))
-display__barAt __pat_mlibdisplayspp_48 __pat_mlibdisplayspp_49 __pat_mlibdisplayspp_50 __pat_mlibdisplayspp_51 = __pat_mlibdisplayspp_52 __pat_mlibdisplayspp_49 __pat_mlibdisplayspp_48 __pat_mlibdisplayspp_51 __pat_mlibdisplayspp_50
-display__linePoints !__pat_mlibdisplayspp_53 __pat_mlibdisplayspp_54 __pat_mlibdisplayspp_55 __pat_mlibdisplayspp_56 __pat_mlibdisplayspp_57 = case __pat_mlibdisplayspp_57 (Nil -> Nil) (Cons v rest -> Cons (display__linePoint __pat_mlibdisplayspp_53 __pat_mlibdisplayspp_54 __pat_mlibdisplayspp_55 __pat_mlibdisplayspp_56 (display__toF v)) (display__linePoints (__pat_mlibdisplayspp_53 + 1) __pat_mlibdisplayspp_54 __pat_mlibdisplayspp_55 __pat_mlibdisplayspp_56 rest))
-display__linePoint __pat_mlibdisplayspp_58 __pat_mlibdisplayspp_59 __pat_mlibdisplayspp_60 __pat_mlibdisplayspp_61 __pat_mlibdisplayspp_62 = __pat_mlibdisplayspp_63 __pat_mlibdisplayspp_58 __pat_mlibdisplayspp_59 __pat_mlibdisplayspp_62 __pat_mlibdisplayspp_61 __pat_mlibdisplayspp_60
-__deepEq __pat_mlibdisplayspp_64 __pat_mlibdisplayspp_65 = __deepEqDispatch (typeId __pat_mlibdisplayspp_64) (typeId __pat_mlibdisplayspp_65) __pat_mlibdisplayspp_64 __pat_mlibdisplayspp_65
-__deepEqDispatch __pat_mlibdisplayspp_66 __pat_mlibdisplayspp_67 __pat_mlibdisplayspp_68 __pat_mlibdisplayspp_69 = if (__pat_mlibdisplayspp_66 != __pat_mlibdisplayspp_67) (__deepEqMixed __pat_mlibdisplayspp_66 __pat_mlibdisplayspp_67 __pat_mlibdisplayspp_68 __pat_mlibdisplayspp_69) (if (__pat_mlibdisplayspp_66 == 1) (if (__pat_mlibdisplayspp_68 == __pat_mlibdisplayspp_69) 1 0) (if (__pat_mlibdisplayspp_66 == 2) (if (__pat_mlibdisplayspp_68 == __pat_mlibdisplayspp_69) 1 0) (if (__pat_mlibdisplayspp_66 == 3) (__deepEqStr __pat_mlibdisplayspp_68 __pat_mlibdisplayspp_69) (if (__pat_mlibdisplayspp_66 > 4) (__deepEqConstr __pat_mlibdisplayspp_68 __pat_mlibdisplayspp_69) (if (__pat_mlibdisplayspp_68 == __pat_mlibdisplayspp_69) 1 0)))))
-__deepEqMixed __pat_mlibdisplayspp_70 __pat_mlibdisplayspp_71 __pat_mlibdisplayspp_72 __pat_mlibdisplayspp_73 = if ((__pat_mlibdisplayspp_70 + __pat_mlibdisplayspp_71) == 0) (if ((__pat_mlibdisplayspp_70 * __pat_mlibdisplayspp_71) == (0 - 1)) (if (__pat_mlibdisplayspp_72 == __pat_mlibdisplayspp_73) 1 0) 0) 0
-__deepEqStr __pat_mlibdisplayspp_74 __pat_mlibdisplayspp_75 = __deepEqStrLen (strlen __pat_mlibdisplayspp_74) (strlen __pat_mlibdisplayspp_75) __pat_mlibdisplayspp_74 __pat_mlibdisplayspp_75
-__deepEqStrLen __pat_mlibdisplayspp_76 __pat_mlibdisplayspp_77 __pat_mlibdisplayspp_78 __pat_mlibdisplayspp_79 = if (__pat_mlibdisplayspp_76 != __pat_mlibdisplayspp_77) 0 (__deepEqStrChars __pat_mlibdisplayspp_78 __pat_mlibdisplayspp_79 0 __pat_mlibdisplayspp_76)
-__deepEqStrChars __pat_mlibdisplayspp_80 __pat_mlibdisplayspp_81 __pat_mlibdisplayspp_82 __pat_mlibdisplayspp_83 = if (__pat_mlibdisplayspp_82 == __pat_mlibdisplayspp_83) 1 (__deepEqStrCharsStep __pat_mlibdisplayspp_80 __pat_mlibdisplayspp_81 __pat_mlibdisplayspp_82 __pat_mlibdisplayspp_83)
-__deepEqStrCharsStep __pat_mlibdisplayspp_84 __pat_mlibdisplayspp_85 __pat_mlibdisplayspp_86 __pat_mlibdisplayspp_87 = if (strat __pat_mlibdisplayspp_86 __pat_mlibdisplayspp_84 != strat __pat_mlibdisplayspp_86 __pat_mlibdisplayspp_85) 0 (__deepEqStrChars __pat_mlibdisplayspp_84 __pat_mlibdisplayspp_85 (__pat_mlibdisplayspp_86 + 1) __pat_mlibdisplayspp_87)
-__deepEqConstr __pat_mlibdisplayspp_88 __pat_mlibdisplayspp_89 = __deepEqConstrCheck (constrName __pat_mlibdisplayspp_88) (constrName __pat_mlibdisplayspp_89) __pat_mlibdisplayspp_88 __pat_mlibdisplayspp_89
-__deepEqConstrCheck __pat_mlibdisplayspp_90 __pat_mlibdisplayspp_91 __pat_mlibdisplayspp_92 __pat_mlibdisplayspp_93 = if (__deepEqStr __pat_mlibdisplayspp_90 __pat_mlibdisplayspp_91 == 0) 0 (__deepEqConstrFields __pat_mlibdisplayspp_92 __pat_mlibdisplayspp_93 0 (funcArity (lookup __pat_mlibdisplayspp_90)))
-__deepEqConstrFields __pat_mlibdisplayspp_94 __pat_mlibdisplayspp_95 __pat_mlibdisplayspp_96 __pat_mlibdisplayspp_97 = if (__pat_mlibdisplayspp_96 == __pat_mlibdisplayspp_97) 1 (__deepEqConstrFieldsStep __pat_mlibdisplayspp_94 __pat_mlibdisplayspp_95 __pat_mlibdisplayspp_96 __pat_mlibdisplayspp_97)
-__deepEqConstrFieldsStep __pat_mlibdisplayspp_98 __pat_mlibdisplayspp_99 __pat_mlibdisplayspp_100 __pat_mlibdisplayspp_101 = if (__deepEq (getField __pat_mlibdisplayspp_98 __pat_mlibdisplayspp_100) (getField __pat_mlibdisplayspp_99 __pat_mlibdisplayspp_100) == 0) 0 (__deepEqConstrFields __pat_mlibdisplayspp_98 __pat_mlibdisplayspp_99 (__pat_mlibdisplayspp_100 + 1) __pat_mlibdisplayspp_101)
-__deepNeq __pat_mlibdisplayspp_102 __pat_mlibdisplayspp_103 = if (__deepEq __pat_mlibdisplayspp_102 __pat_mlibdisplayspp_103 == 1) 0 1
-__pat_mlibdisplayspp_63 __pat_mlibdisplayspp_58 __pat_mlibdisplayspp_59 __pat_mlibdisplayspp_62 __pat_mlibdisplayspp_61 __pat_mlibdisplayspp_60 = let x = if (__pat_mlibdisplayspp_59 > 1) (display__left + (display__span * (itof __pat_mlibdisplayspp_58 / itof (__pat_mlibdisplayspp_59 - 1)))) 0.0, y = if (__pat_mlibdisplayspp_61 > __pat_mlibdisplayspp_60) (display__bottom + (display__span * ((__pat_mlibdisplayspp_62 - __pat_mlibdisplayspp_60) / (__pat_mlibdisplayspp_61 - __pat_mlibdisplayspp_60)))) 0.0 in Graphics__Pt x y
-__pat_mlibdisplayspp_52 __pat_mlibdisplayspp_49 __pat_mlibdisplayspp_48 __pat_mlibdisplayspp_51 __pat_mlibdisplayspp_50 = let w = display__span / itof __pat_mlibdisplayspp_49, x0 = (display__left + (itof __pat_mlibdisplayspp_48 * w)) + (w * 0.1), x1 = x0 + (w * 0.8), h = if (__pat_mlibdisplayspp_50 > 0.0) (display__span * (__pat_mlibdisplayspp_51 / __pat_mlibdisplayspp_50)) 0.0 in Graphics__GraphPolygon 9 (Cons (Graphics__Pt x0 display__bottom) (Cons (Graphics__Pt x1 display__bottom) (Cons (Graphics__Pt x1 (display__bottom + h)) (Cons (Graphics__Pt x0 (display__bottom + h)) Nil))))
+display__barsFrom !i n m vs = case vs (Nil -> Nil) (Cons v rest -> Cons (display__barAt i n m (display__toF v)) (display__barsFrom (i + 1) n m rest))
+display__barAt i n m v = __mlibdisplayspp_display__barAt__pat0 n i m v
+display__linePoints !i n lo hi vs = case vs (Nil -> Nil) (Cons v rest -> Cons (display__linePoint i n lo hi (display__toF v)) (display__linePoints (i + 1) n lo hi rest))
+display__linePoint i n lo hi v = __mlibdisplayspp_display__linePoint__pat1 n i hi lo v
+__deepEq x y = __deepEqDispatch (typeId x) (typeId y) x y
+__deepEqDispatch tx ty x y = if (tx != ty) (__deepEqMixed tx ty x y) (if (tx == 1) (if (x == y) 1 0) (if (tx == 2) (if (x == y) 1 0) (if (tx == 3) (__deepEqStr x y) (if (tx > 4) (__deepEqConstr x y) (if (x == y) 1 0)))))
+__deepEqMixed tx ty x y = if ((tx + ty) == 0) (if ((tx * ty) == (0 - 1)) (if (x == y) 1 0) 0) 0
+__deepEqStr x y = if (strcmp x y == 0) 1 0
+__deepEqConstr x y = __deepEqConstrCheck (constrName x) (constrName y) x y
+__deepEqConstrCheck cx cy x y = if (__deepEqStr cx cy == 0) 0 (__deepEqConstrFields x y 0 (funcArity (lookup cx)))
+__deepEqConstrFields x y i n = if (i == n) 1 (__deepEqConstrFieldsStep x y i n)
+__deepEqConstrFieldsStep x y i n = if (__deepEq (getField x i) (getField y i) == 0) 0 (__deepEqConstrFields x y (i + 1) n)
+__deepNeq x y = if (__deepEq x y == 1) 0 1
+__mlibdisplayspp_display__barAt__pat0 n i m v = let w = display__span / itof n, x0 = (display__left + (itof i * w)) + (w * 0.1), x1 = x0 + (w * 0.8), h = if (m > 0.0) (display__span * (v / m)) 0.0 in Graphics__GraphPolygon 9 (Cons (Graphics__Pt x0 display__bottom) (Cons (Graphics__Pt x1 display__bottom) (Cons (Graphics__Pt x1 (display__bottom + h)) (Cons (Graphics__Pt x0 (display__bottom + h)) Nil))))
+__mlibdisplayspp_display__linePoint__pat1 n i hi lo v = let x = if (n > 1) (display__left + (display__span * (itof i / itof (n - 1)))) 0.0, y = if (hi > lo) (display__bottom + (display__span * ((v - lo) / (hi - lo)))) 0.0 in Graphics__Pt x y

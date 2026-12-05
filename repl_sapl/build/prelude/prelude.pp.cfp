@@ -1,112 +1,100 @@
 ::list = Nil | Cons !x0 x1
-append __pat_l_0 __pat_l_1 = case __pat_l_0 (Nil -> __pat_l_1) (Cons x xs -> Cons x (append xs __pat_l_1))
-length __pat_l_2 = case __pat_l_2 (Nil -> 0) (Cons x xs -> 1 + length xs)
-strls !__pat_l_3 !__pat_l_4 = if (__pat_l_3 < strlen __pat_l_4) (Cons (strat __pat_l_3 __pat_l_4) (strls (__pat_l_3 + 1) __pat_l_4)) Nil
-str2list !__pat_l_5 = strls 0 __pat_l_5
-strEqual !__pat_l_6 !__pat_l_7 = (strlen __pat_l_6 == strlen __pat_l_7) /\ strEqualAt 0 __pat_l_6 __pat_l_7
-strEqualAt !__pat_l_8 !__pat_l_9 !__pat_l_10 = if (__pat_l_8 >= strlen __pat_l_9) 1 (if (strat __pat_l_8 __pat_l_9 == strat __pat_l_8 __pat_l_10) (strEqualAt (__pat_l_8 + 1) __pat_l_9 __pat_l_10) 0)
-fillStr !__pat_l_11 !__pat_l_12 !__pat_l_13 = case __pat_l_12 (Nil -> __pat_l_13) (Cons c cs -> fillStr (__pat_l_11 + 1) cs (update c __pat_l_11 __pat_l_13))
-list2str !__pat_l_14 = fillStr 0 __pat_l_14 (strcreate (length __pat_l_14))
-strcat !__pat_l_15 !__pat_l_16 = list2str (append (str2list __pat_l_15) (str2list __pat_l_16))
-itoa __pat_l_17 = if (__pat_l_17 < 0) (Cons '-' (itoa (0 - __pat_l_17))) (if (__pat_l_17 < 10) (Cons ('0' + __pat_l_17) Nil) (append (itoa (__pat_l_17 / 10)) (Cons ('0' + (__pat_l_17 % 10)) Nil)))
+append xs ys = case xs (Nil -> ys) (Cons x xs -> Cons x (append xs ys))
+length xs = case xs (Nil -> 0) (Cons x xs -> 1 + length xs)
+strls !n !s = if (n < strlen s) (Cons (strat n s) (strls (n + 1) s)) Nil
+str2list !s = strls 0 s
+strEqual !s1 !s2 = (strlen s1 == strlen s2) /\ strEqualAt 0 s1 s2
+strEqualAt !n !s1 !s2 = if (n >= strlen s1) 1 (if (strat n s1 == strat n s2) (strEqualAt (n + 1) s1 s2) 0)
+fillStr !i !xs !arr = case xs (Nil -> arr) (Cons c cs -> fillStr (i + 1) cs (update c i arr))
+list2str !cs = fillStr 0 cs (strcreate (length cs))
+strcat !s1 !s2 = list2str (append (str2list s1) (str2list s2))
+itoa n = if (n < 0) (Cons '-' (itoa (0 - n))) (if (n < 10) (Cons ('0' + n) Nil) (append (itoa (n / 10)) (Cons ('0' + (n % 10)) Nil)))
 TYPE_INT = 1
 TYPE_FLOAT = 2
 TYPE_STRING = 3
 TYPE_FUNC = 4
 TYPE_CHAR = 0 - 1
-isInt !__pat_l_18 = typeId __pat_l_18 == TYPE_INT
-isFloat !__pat_l_19 = typeId __pat_l_19 == TYPE_FLOAT
-isString !__pat_l_20 = typeId __pat_l_20 == TYPE_STRING
-isFunc !__pat_l_21 = typeId __pat_l_21 == TYPE_FUNC
-isChar !__pat_l_22 = typeId __pat_l_22 == TYPE_CHAR
-isADT !__pat_l_23 = typeId __pat_l_23 > TYPE_FUNC
-applyDynamicByName !__pat_l_24 !__pat_l_25 = applyDynamic (lookup __pat_l_24) __pat_l_25
-showVal __pat_l_26 = __pat_l_27 __pat_l_26
-showValAux !__pat_l_28 !__pat_l_29 = if (__pat_l_28 == TYPE_INT) (list2str (itoa __pat_l_29)) (if (__pat_l_28 == TYPE_FLOAT) (ftoa __pat_l_29) (if (__pat_l_28 == TYPE_STRING) __pat_l_29 (if (__pat_l_28 == TYPE_FUNC) (showFunc __pat_l_29) (if (__pat_l_28 == TYPE_CHAR) (showChar __pat_l_29) (showConstr __pat_l_29)))))
-showChar !__pat_l_30 = list2str (Cons 39 (append (showCharBody __pat_l_30) (Cons 39 Nil)))
-showCharBody !__pat_l_31 = if (__pat_l_31 == 10) (Cons 92 (Cons 'n' Nil)) (if (__pat_l_31 == 9) (Cons 92 (Cons 't' Nil)) (if (__pat_l_31 == 92) (Cons 92 (Cons 92 Nil)) (if (__pat_l_31 == 39) (Cons 92 (Cons 39 Nil)) (Cons __pat_l_31 Nil))))
-showFunc !__pat_l_32 = pvShowFunc __pat_l_32 (funcName __pat_l_32) (funcArity __pat_l_32) (funcRemaining __pat_l_32)
-pvShowFunc !__pat_l_33 __pat_l_34 !__pat_l_35 !__pat_l_36 = strcat "<fn:" (strcat (pvFuncName __pat_l_34) (strcat (pvBoundArgs __pat_l_33 (__pat_l_35 - __pat_l_36) 0) (strcat "/" (strcat (list2str (itoa __pat_l_36)) ">"))))
-pvBoundArgs !__pat_l_37 !__pat_l_38 !__pat_l_39 = if (__pat_l_39 >= __pat_l_38) "" (strcat " " (strcat (pvBoundArg __pat_l_37 ((__pat_l_38 - 1) - __pat_l_39)) (pvBoundArgs __pat_l_37 __pat_l_38 (__pat_l_39 + 1))))
-pvBoundArg !__pat_l_40 !__pat_l_41 = if (fieldIsValue __pat_l_40 __pat_l_41 == 1) (pvSimple (getField __pat_l_40 __pat_l_41)) "·"
-pvSimple !__pat_l_42 = pvSimpleTid __pat_l_42 (typeId __pat_l_42)
-pvSimpleTid !__pat_l_43 !__pat_l_44 = if (__pat_l_44 == TYPE_INT) (showVal __pat_l_43) (if (__pat_l_44 == TYPE_FLOAT) (showVal __pat_l_43) (if (__pat_l_44 == TYPE_CHAR) (showVal __pat_l_43) (if (__pat_l_44 == TYPE_STRING) (if (strlen __pat_l_43 <= 20) (strcat "\"" (strcat __pat_l_43 "\"")) "·") (if (__pat_l_44 == TYPE_FUNC) (pvInlineFunc __pat_l_43) (if (__pat_l_44 > TYPE_FUNC) (pvSimpleCon __pat_l_43) "·")))))
-pvInlineFunc !__pat_l_45 = pvInlineWrap (strcat (pvFuncName (funcName __pat_l_45)) (pvBoundArgs __pat_l_45 (funcArity __pat_l_45 - funcRemaining __pat_l_45) 0))
-pvInlineWrap __pat_l_46 = if (pvContains __pat_l_46 " ") (strcat "(" (strcat __pat_l_46 ")")) __pat_l_46
-pvSimpleCon !__pat_l_47 = if (getConstrArity __pat_l_47 == 0) (displayConName (constrName __pat_l_47)) "·"
-pvFuncName __pat_l_48 = if (pvIsLam __pat_l_48) "λ" (if (pvIsCon __pat_l_48) (strslice __pat_l_48 6 (strlen __pat_l_48)) (pvModuleDot __pat_l_48 1 (strlen __pat_l_48)))
-pvIsCon __pat_l_49 = if (strlen __pat_l_49 < 7) 0 (strEqual (strslice __pat_l_49 0 6) "__con_")
-pvIsLam __pat_l_50 = if (strlen __pat_l_50 < 6) 0 (strEqual (strslice __pat_l_50 0 6) "__lam_")
-pvModuleDot __pat_l_51 !__pat_l_52 !__pat_l_53 = if ((__pat_l_52 + 2) >= __pat_l_53) __pat_l_51 (if (pvDoubleUnder __pat_l_51 __pat_l_52) (strcat (strslice __pat_l_51 0 __pat_l_52) (strcat "." (strslice __pat_l_51 (__pat_l_52 + 2) __pat_l_53))) (pvModuleDot __pat_l_51 (__pat_l_52 + 1) __pat_l_53))
-pvDoubleUnder __pat_l_54 !__pat_l_55 = (strat __pat_l_55 __pat_l_54 == '_') /\ (strat (__pat_l_55 + 1) __pat_l_54 == '_')
-showValX __pat_l_56 __pat_l_57 __pat_l_58 __pat_l_59 = if (typeId __pat_l_59 == TYPE_FUNC) (strcat (pvAliasFn __pat_l_56 (strcat (showFunc __pat_l_59) (pvOldMark __pat_l_57 (funcName __pat_l_59) (funcAddr __pat_l_59)))) (pvTyPart __pat_l_56 __pat_l_58)) (pvAliasFn __pat_l_56 (if (pvContains __pat_l_58 "Bool") (showTyped __pat_l_58 __pat_l_59) (showVal __pat_l_59)))
-printValX __pat_l_60 __pat_l_61 __pat_l_62 __pat_l_63 = printString (showValX __pat_l_60 __pat_l_61 __pat_l_62 __pat_l_63)
-pvOldMark __pat_l_64 __pat_l_65 !__pat_l_66 = pvOldMarkW (pvWords __pat_l_64) __pat_l_65 __pat_l_66
-pvOldMarkW __pat_l_67 __pat_l_68 !__pat_l_69 = case __pat_l_67 (Nil -> "") (Cons n r -> case r (Nil -> "") (Cons k r2 -> pvOldMarkAt n (pvNum k) r2 __pat_l_68 __pat_l_69))
-pvOldMarkAt __pat_l_70 !__pat_l_71 __pat_l_72 __pat_l_73 !__pat_l_74 = if (strEqual __pat_l_70 __pat_l_73) (pvVersionMark (pvFindPair __pat_l_72 __pat_l_74 0 __pat_l_71) __pat_l_71) (pvOldMarkW (pvDrop (2 * __pat_l_71) __pat_l_72) __pat_l_73 __pat_l_74)
-pvFindPair __pat_l_75 !__pat_l_76 !__pat_l_77 !__pat_l_78 = if (__pat_l_77 >= __pat_l_78) (0 - 1) (case __pat_l_75 (Nil -> 0 - 1) (Cons s r -> case r (Nil -> 0 - 1) (Cons l r2 -> pvFindPairAt s l r2 __pat_l_76 __pat_l_77 __pat_l_78)))
-pvFindPairAt __pat_l_79 __pat_l_80 __pat_l_81 !__pat_l_82 !__pat_l_83 !__pat_l_84 = if (__pat_l_82 == pvNum __pat_l_79) __pat_l_83 (if (__pat_l_82 == pvNum __pat_l_80) __pat_l_83 (pvFindPair __pat_l_81 __pat_l_82 (__pat_l_83 + 1) __pat_l_84))
-pvVersionMark !__pat_l_85 !__pat_l_86 = if (__pat_l_85 < 0) " (oude versie)" (if ((__pat_l_85 + 1) == __pat_l_86) "" (strcat " (versie " (strcat (list2str (itoa (__pat_l_85 + 1))) (strcat " van " (strcat (list2str (itoa __pat_l_86)) ")")))))
-pvDrop !__pat_l_87 __pat_l_88 = if (__pat_l_87 <= 0) __pat_l_88 (case __pat_l_88 (Nil -> Nil) (Cons w r -> pvDrop (__pat_l_87 - 1) r))
-pvNum __pat_l_89 = pvNumAt __pat_l_89 0 (strlen __pat_l_89) 0
-pvNumAt __pat_l_90 !__pat_l_91 !__pat_l_92 !__pat_l_93 = if (__pat_l_91 >= __pat_l_92) __pat_l_93 (pvNumAt __pat_l_90 (__pat_l_91 + 1) __pat_l_92 ((__pat_l_93 * 10) + (ord (strat __pat_l_91 __pat_l_90) - 48)))
-pvTyPart __pat_l_94 __pat_l_95 = if (strlen __pat_l_95 == 0) "" (strcat " :: " (pvAliasTy __pat_l_94 __pat_l_95))
-pvAliasFn __pat_l_96 __pat_l_97 = pvAliasFnW __pat_l_97 (pvWords __pat_l_96)
-pvAliasFnW __pat_l_98 __pat_l_99 = case __pat_l_99 (Nil -> __pat_l_98) (Cons c r -> case r (Nil -> __pat_l_98) (Cons a r2 -> pvAliasFnW (pvAliasAfter "(" c a (pvAliasAfter " " c a (pvAliasAfter "<fn:" c a __pat_l_98))) r2))
-pvAliasAfter __pat_l_100 __pat_l_101 __pat_l_102 __pat_l_103 = pvReplaceAll __pat_l_103 (strcat __pat_l_100 (strcat __pat_l_101 ".")) (strcat __pat_l_100 (strcat __pat_l_102 "."))
-pvAliasTy __pat_l_104 __pat_l_105 = pvAliasTyW __pat_l_105 (pvWords __pat_l_104)
-pvAliasTyW __pat_l_106 __pat_l_107 = case __pat_l_107 (Nil -> __pat_l_106) (Cons c r -> case r (Nil -> __pat_l_106) (Cons a r2 -> pvAliasTyW (pvReplaceAll (pvReplaceAll __pat_l_106 (strcat c "__") (strcat a ".")) (strcat (pvCapFirst c) "__") (strcat a ".")) r2))
-pvCapFirst __pat_l_108 = if (strlen __pat_l_108 == 0) __pat_l_108 (strcat (list2str (Cons (pvUpper (strat 0 __pat_l_108)) Nil)) (strslice __pat_l_108 1 (strlen __pat_l_108)))
-pvUpper !__pat_l_109 = if ((__pat_l_109 >= 'a') /\ (__pat_l_109 <= 'z')) (__pat_l_109 - 32) __pat_l_109
-pvWords __pat_l_110 = pvWordsFrom __pat_l_110 0 0 (strlen __pat_l_110)
-pvWordsFrom __pat_l_111 !__pat_l_112 !__pat_l_113 !__pat_l_114 = if (__pat_l_113 >= __pat_l_114) (pvWordEnd __pat_l_111 __pat_l_112 __pat_l_114 Nil) (if (strat __pat_l_113 __pat_l_111 == ' ') (pvWordEnd __pat_l_111 __pat_l_112 __pat_l_113 (pvWordsFrom __pat_l_111 (__pat_l_113 + 1) (__pat_l_113 + 1) __pat_l_114)) (pvWordsFrom __pat_l_111 __pat_l_112 (__pat_l_113 + 1) __pat_l_114))
-pvWordEnd __pat_l_115 !__pat_l_116 !__pat_l_117 __pat_l_118 = if (__pat_l_117 > __pat_l_116) (Cons (strslice __pat_l_115 __pat_l_116 __pat_l_117) __pat_l_118) __pat_l_118
-pvContains __pat_l_119 __pat_l_120 = pvFind __pat_l_119 __pat_l_120 0 (strlen __pat_l_119) (strlen __pat_l_120) >= 0
-tyHasBool __pat_l_121 = pvContains __pat_l_121 "Bool"
-pvFind __pat_l_122 __pat_l_123 !__pat_l_124 !__pat_l_125 !__pat_l_126 = if ((__pat_l_124 + __pat_l_126) > __pat_l_125) (0 - 1) (if (pvMatchAt __pat_l_122 __pat_l_123 __pat_l_124 0 __pat_l_126) __pat_l_124 (pvFind __pat_l_122 __pat_l_123 (__pat_l_124 + 1) __pat_l_125 __pat_l_126))
-pvMatchAt __pat_l_127 __pat_l_128 !__pat_l_129 !__pat_l_130 !__pat_l_131 = if (__pat_l_130 >= __pat_l_131) 1 (if (strat (__pat_l_129 + __pat_l_130) __pat_l_127 == strat __pat_l_130 __pat_l_128) (pvMatchAt __pat_l_127 __pat_l_128 __pat_l_129 (__pat_l_130 + 1) __pat_l_131) 0)
-pvReplaceAll __pat_l_132 __pat_l_133 __pat_l_134 = if (strlen __pat_l_133 == 0) __pat_l_132 (pvReplFrom __pat_l_132 __pat_l_133 __pat_l_134 0 (strlen __pat_l_132) (strlen __pat_l_133))
-pvReplFrom __pat_l_135 __pat_l_136 __pat_l_137 !__pat_l_138 !__pat_l_139 !__pat_l_140 = pvReplAt __pat_l_135 __pat_l_136 __pat_l_137 __pat_l_138 __pat_l_139 __pat_l_140 (pvFind __pat_l_135 __pat_l_136 __pat_l_138 __pat_l_139 __pat_l_140)
-pvReplAt __pat_l_141 __pat_l_142 __pat_l_143 !__pat_l_144 !__pat_l_145 !__pat_l_146 !__pat_l_147 = if (__pat_l_147 < 0) (strslice __pat_l_141 __pat_l_144 __pat_l_145) (strcat (strslice __pat_l_141 __pat_l_144 __pat_l_147) (strcat __pat_l_143 (pvReplFrom __pat_l_141 __pat_l_142 __pat_l_143 (__pat_l_147 + __pat_l_146) __pat_l_145 __pat_l_146)))
-showConstr !__pat_l_148 = __pat_l_149 __pat_l_148
-showConstrDynamic !__pat_l_150 !__pat_l_151 = __pat_l_152 __pat_l_150 __pat_l_151
-showConstrGeneric !__pat_l_153 !__pat_l_154 = __pat_l_155 __pat_l_154 __pat_l_153
-isTupleName !__pat_l_156 = if (strlen __pat_l_156 > 7) (strEqualAt 0 "__Tuple" __pat_l_156) 0
-displayConName !__pat_l_157 = __pat_l_158 __pat_l_157
-displayConNameFrom !__pat_l_159 !__pat_l_160 !__pat_l_161 = if __pat_l_161 (displayConNameScan __pat_l_159 __pat_l_160 1) __pat_l_159
-displayConNameScan !__pat_l_162 !__pat_l_163 !__pat_l_164 = if ((__pat_l_164 + 2) >= __pat_l_163) __pat_l_162 (if (isModuleSep __pat_l_162 __pat_l_164) (strslice __pat_l_162 (__pat_l_164 + 2) __pat_l_163) (displayConNameScan __pat_l_162 __pat_l_163 (__pat_l_164 + 1)))
-isModuleSep !__pat_l_165 !__pat_l_166 = ((strat __pat_l_166 __pat_l_165 == '_') /\ (strat (__pat_l_166 + 1) __pat_l_165 == '_')) /\ isUpperCode (strat (__pat_l_166 + 2) __pat_l_165)
-isUpperCode !__pat_l_167 = (__pat_l_167 >= 'A') /\ (__pat_l_167 <= 'Z')
-show_Nil !__pat_l_168 = "[]"
-show_Cons !__pat_l_169 = strcat "[" (strcat (showListItems __pat_l_169) "]")
-showListItems !__pat_l_170 = case __pat_l_170 (Cons x rest -> case rest (Nil -> showVal x) (_ -> strcat (showVal x) (strcat ", " (showListItems rest)))) (_ -> "")
-showFields !__pat_l_171 !__pat_l_172 !__pat_l_173 = if (__pat_l_172 == __pat_l_173) "" (if (__pat_l_172 == (__pat_l_173 - 1)) (showFieldAt __pat_l_171 __pat_l_172) (strcat (showFieldAt __pat_l_171 __pat_l_172) (strcat ", " (showFields __pat_l_171 (__pat_l_172 + 1) __pat_l_173))))
-showFieldAt !__pat_l_174 !__pat_l_175 = showVal (getField __pat_l_174 __pat_l_175)
-getConstrArity !__pat_l_176 = __pat_l_177 __pat_l_176
-printVal !__pat_l_178 = printString (showVal __pat_l_178)
-showTyped !__pat_l_179 __pat_l_180 = if (strEqual __pat_l_179 "Bool") (showBoolVal __pat_l_180) (if (isListTy __pat_l_179) (strcat "[" (strcat (showTypedItems (listElemTy __pat_l_179) __pat_l_180) "]")) (showVal __pat_l_180))
-showBoolVal !__pat_l_181 = if (__pat_l_181 == 0) "False" "True"
-isListTy !__pat_l_182 = if (strlen __pat_l_182 < 2) 0 (isListTy2 __pat_l_182)
-isListTy2 !__pat_l_183 = (strat 0 __pat_l_183 == '[') /\ (strat (strlen __pat_l_183 - 1) __pat_l_183 == ']')
-listElemTy !__pat_l_184 = strslice __pat_l_184 1 (strlen __pat_l_184 - 1)
-showTypedItems !__pat_l_185 !__pat_l_186 = case __pat_l_186 (Nil -> "") (Cons y ys -> showTypedItemsC __pat_l_185 y ys)
-showTypedItemsC !__pat_l_187 __pat_l_188 !__pat_l_189 = case __pat_l_189 (Nil -> showTyped __pat_l_187 __pat_l_188) (Cons z zs -> strcat (showTyped __pat_l_187 __pat_l_188) (strcat ", " (showTypedItems __pat_l_187 __pat_l_189)))
-printValT !__pat_l_190 __pat_l_191 = printString (showTyped __pat_l_190 __pat_l_191)
-__deepEq __pat_l_192 __pat_l_193 = __deepEqDispatch (typeId __pat_l_192) (typeId __pat_l_193) __pat_l_192 __pat_l_193
-__deepEqDispatch __pat_l_194 __pat_l_195 __pat_l_196 __pat_l_197 = if (__pat_l_194 != __pat_l_195) (__deepEqMixed __pat_l_194 __pat_l_195 __pat_l_196 __pat_l_197) (if (__pat_l_194 == 1) (if (__pat_l_196 == __pat_l_197) 1 0) (if (__pat_l_194 == 2) (if (__pat_l_196 == __pat_l_197) 1 0) (if (__pat_l_194 == 3) (__deepEqStr __pat_l_196 __pat_l_197) (if (__pat_l_194 > 4) (__deepEqConstr __pat_l_196 __pat_l_197) (if (__pat_l_196 == __pat_l_197) 1 0)))))
-__deepEqMixed __pat_l_198 __pat_l_199 __pat_l_200 __pat_l_201 = if ((__pat_l_198 + __pat_l_199) == 0) (if ((__pat_l_198 * __pat_l_199) == (0 - 1)) (if (__pat_l_200 == __pat_l_201) 1 0) 0) 0
-__deepEqStr __pat_l_202 __pat_l_203 = __deepEqStrLen (strlen __pat_l_202) (strlen __pat_l_203) __pat_l_202 __pat_l_203
-__deepEqStrLen __pat_l_204 __pat_l_205 __pat_l_206 __pat_l_207 = if (__pat_l_204 != __pat_l_205) 0 (__deepEqStrChars __pat_l_206 __pat_l_207 0 __pat_l_204)
-__deepEqStrChars __pat_l_208 __pat_l_209 __pat_l_210 __pat_l_211 = if (__pat_l_210 == __pat_l_211) 1 (__deepEqStrCharsStep __pat_l_208 __pat_l_209 __pat_l_210 __pat_l_211)
-__deepEqStrCharsStep __pat_l_212 __pat_l_213 __pat_l_214 __pat_l_215 = if (strat __pat_l_214 __pat_l_212 != strat __pat_l_214 __pat_l_213) 0 (__deepEqStrChars __pat_l_212 __pat_l_213 (__pat_l_214 + 1) __pat_l_215)
-__deepEqConstr __pat_l_216 __pat_l_217 = __deepEqConstrCheck (constrName __pat_l_216) (constrName __pat_l_217) __pat_l_216 __pat_l_217
-__deepEqConstrCheck __pat_l_218 __pat_l_219 __pat_l_220 __pat_l_221 = if (__deepEqStr __pat_l_218 __pat_l_219 == 0) 0 (__deepEqConstrFields __pat_l_220 __pat_l_221 0 (funcArity (lookup __pat_l_218)))
-__deepEqConstrFields __pat_l_222 __pat_l_223 __pat_l_224 __pat_l_225 = if (__pat_l_224 == __pat_l_225) 1 (__deepEqConstrFieldsStep __pat_l_222 __pat_l_223 __pat_l_224 __pat_l_225)
-__deepEqConstrFieldsStep __pat_l_226 __pat_l_227 __pat_l_228 __pat_l_229 = if (__deepEq (getField __pat_l_226 __pat_l_228) (getField __pat_l_227 __pat_l_228) == 0) 0 (__deepEqConstrFields __pat_l_226 __pat_l_227 (__pat_l_228 + 1) __pat_l_229)
-__deepNeq __pat_l_230 __pat_l_231 = if (__deepEq __pat_l_230 __pat_l_231 == 1) 0 1
-__pat_l_177 __pat_l_176 = let c = lookup (constrName __pat_l_176) in if (typeId c == TYPE_FUNC) (funcArity c) 0
-__pat_l_158 __pat_l_157 = let n = strlen __pat_l_157 in if (n > 0) (displayConNameFrom __pat_l_157 n (isUpperCode (strat 0 __pat_l_157))) __pat_l_157
-__pat_l_155 __pat_l_154 __pat_l_153 = let arity = getConstrArity __pat_l_153, shown = displayConName __pat_l_154 in if (isTupleName __pat_l_154) (strcat "(" (strcat (showFields __pat_l_153 0 arity) ")")) (if (arity == 0) shown (strcat shown (strcat "(" (strcat (showFields __pat_l_153 0 arity) ")"))))
-__pat_l_152 __pat_l_150 __pat_l_151 = let h = lookup (strcat "show_" __pat_l_151) in if (typeId h == TYPE_FUNC) (applyDynamic h (Cons __pat_l_150 Nil)) (showConstrGeneric __pat_l_150 __pat_l_151)
-__pat_l_149 __pat_l_148 = let name = constrName __pat_l_148 in if (strEqual name "Cons") (show_Cons __pat_l_148) (if (strEqual name "Nil") (show_Nil __pat_l_148) (showConstrDynamic __pat_l_148 name))
-__pat_l_27 __pat_l_26 = let tid = typeId __pat_l_26 in if (tid > TYPE_FUNC) (showConstr __pat_l_26) (showValAux tid __pat_l_26)
+isInt !x = typeId x == TYPE_INT
+isFloat !x = typeId x == TYPE_FLOAT
+isString !x = typeId x == TYPE_STRING
+isFunc !x = typeId x == TYPE_FUNC
+isChar !x = typeId x == TYPE_CHAR
+isADT !x = typeId x > TYPE_FUNC
+applyDynamicByName !name !args = applyDynamic (lookup name) args
+showVal x = __l_showVal__pat0 x
+showValAux !tid !x = if (tid == TYPE_INT) (list2str (itoa x)) (if (tid == TYPE_FLOAT) (ftoa x) (if (tid == TYPE_STRING) x (if (tid == TYPE_FUNC) (showFunc x) (if (tid == TYPE_CHAR) (showChar x) (showConstr x)))))
+showChar !c = list2str (Cons 39 (append (showCharBody c) (Cons 39 Nil)))
+showCharBody !c = if (c == 10) (Cons 92 (Cons 'n' Nil)) (if (c == 9) (Cons 92 (Cons 't' Nil)) (if (c == 92) (Cons 92 (Cons 92 Nil)) (if (c == 39) (Cons 92 (Cons 39 Nil)) (Cons c Nil))))
+showFunc !x = pvShowFunc x (funcName x) (funcArity x) (funcRemaining x)
+pvShowFunc !x name !ar !rem = strcat "<fn:" (strcat (pvFuncName name) (strcat (pvBoundArgs x (ar - rem) 0) (strcat "/" (strcat (list2str (itoa rem)) ">"))))
+pvBoundArgs !x !k !j = if (j >= k) "" (strcat " " (strcat (pvBoundArg x ((k - 1) - j)) (pvBoundArgs x k (j + 1))))
+pvBoundArg !x !i = if (fieldIsValue x i == 1) (pvSimple (getField x i)) "·"
+pvSimple !v = pvSimpleTid v (typeId v)
+pvSimpleTid !v !tid = if (tid == TYPE_INT) (showVal v) (if (tid == TYPE_FLOAT) (showVal v) (if (tid == TYPE_CHAR) (showVal v) (if (tid == TYPE_STRING) (if (strlen v <= 20) (strcat "\"" (strcat v "\"")) "·") (if (tid == TYPE_FUNC) (pvInlineFunc v) (if (tid > TYPE_FUNC) (pvSimpleCon v) "·")))))
+pvInlineFunc !v = pvInlineWrap (strcat (pvFuncName (funcName v)) (pvBoundArgs v (funcArity v - funcRemaining v) 0))
+pvInlineWrap s = if (pvContains s " ") (strcat "(" (strcat s ")")) s
+pvSimpleCon !v = if (getConstrArity v == 0) (displayConName (constrName v)) "·"
+pvFuncName name = if (pvIsLam name) "λ" (if (pvIsCon name) (strslice name 6 (strlen name)) (pvModuleDot name 1 (strlen name)))
+pvIsCon name = if (strlen name < 7) 0 (strEqual (strslice name 0 6) "__con_")
+pvIsLam name = if (strlen name < 6) 0 (strEqual (strslice name 0 6) "__lam_")
+pvModuleDot name !i !n = if ((i + 2) >= n) name (if (pvDoubleUnder name i) (strcat (strslice name 0 i) (strcat "." (strslice name (i + 2) n))) (pvModuleDot name (i + 1) n))
+pvDoubleUnder name !i = (strat i name == '_') /\ (strat (i + 1) name == '_')
+showValX tbl cur ty x = if (typeId x == TYPE_FUNC) (strcat (pvAliasFn tbl (strcat (showFunc x) (pvOldMark cur (funcName x) (funcAddr x)))) (pvTyPart tbl ty)) (pvAliasFn tbl (if (pvContains ty "Bool") (showTyped ty x) (showVal x)))
+printValX tbl cur ty x = printString (showValX tbl cur ty x)
+pvOldMark cur name !addr = pvOldMarkW (pvWords cur) name addr
+pvOldMarkW ws name !addr = case ws (Nil -> "") (Cons n r -> case r (Nil -> "") (Cons k r2 -> pvOldMarkAt n (pvNum k) r2 name addr))
+pvOldMarkAt n !k ws name !addr = if (strEqual n name) (pvVersionMark (pvFindPair ws addr 0 k) k) (pvOldMarkW (pvDrop (2 * k) ws) name addr)
+pvFindPair ws !addr !i !k = if (i >= k) (0 - 1) (case ws (Nil -> 0 - 1) (Cons s r -> case r (Nil -> 0 - 1) (Cons l r2 -> pvFindPairAt s l r2 addr i k)))
+pvFindPairAt s l rest !addr !i !k = if (addr == pvNum s) i (if (addr == pvNum l) i (pvFindPair rest addr (i + 1) k))
+pvVersionMark !i !k = if (i < 0) " (oude versie)" (if ((i + 1) == k) "" (strcat " (versie " (strcat (list2str (itoa (i + 1))) (strcat " van " (strcat (list2str (itoa k)) ")")))))
+pvDrop !k ws = if (k <= 0) ws (case ws (Nil -> Nil) (Cons w r -> pvDrop (k - 1) r))
+pvNum s = pvNumAt s 0 (strlen s) 0
+pvNumAt s !i !n !acc = if (i >= n) acc (pvNumAt s (i + 1) n ((acc * 10) + (ord (strat i s) - 48)))
+pvTyPart tbl ty = if (strlen ty == 0) "" (strcat " :: " (pvAliasTy tbl ty))
+pvAliasFn tbl s = pvAliasFnW s (pvWords tbl)
+pvAliasFnW s ws = case ws (Nil -> s) (Cons c r -> case r (Nil -> s) (Cons a r2 -> pvAliasFnW (pvAliasAfter "(" c a (pvAliasAfter " " c a (pvAliasAfter "<fn:" c a s))) r2))
+pvAliasAfter pre c a s = pvReplaceAll s (strcat pre (strcat c ".")) (strcat pre (strcat a "."))
+pvAliasTy tbl s = pvAliasTyW s (pvWords tbl)
+pvAliasTyW s ws = case ws (Nil -> s) (Cons c r -> case r (Nil -> s) (Cons a r2 -> pvAliasTyW (pvReplaceAll (pvReplaceAll s (strcat c "__") (strcat a ".")) (strcat (pvCapFirst c) "__") (strcat a ".")) r2))
+pvCapFirst s = if (strlen s == 0) s (strcat (list2str (Cons (pvUpper (strat 0 s)) Nil)) (strslice s 1 (strlen s)))
+pvUpper !c = if (if (c >= 'a') (c <= 'z') 0) (c - 32) c
+pvWords s = pvWordsFrom s 0 0 (strlen s)
+pvWordsFrom s !start !i !n = if (i >= n) (pvWordEnd s start n Nil) (if (strat i s == ' ') (pvWordEnd s start i (pvWordsFrom s (i + 1) (i + 1) n)) (pvWordsFrom s start (i + 1) n))
+pvWordEnd s !start !i rest = if (i > start) (Cons (strslice s start i) rest) rest
+pvContains s sub = pvFind s sub 0 (strlen s) (strlen sub) >= 0
+tyHasBool ty = pvContains ty "Bool"
+pvFind s sub !i !n !m = if ((i + m) > n) (0 - 1) (if (pvMatchAt s sub i 0 m) i (pvFind s sub (i + 1) n m))
+pvMatchAt s sub !i !k !m = if (k >= m) 1 (if (strat (i + k) s == strat k sub) (pvMatchAt s sub i (k + 1) m) 0)
+pvReplaceAll s from to = if (strlen from == 0) s (pvReplFrom s from to 0 (strlen s) (strlen from))
+pvReplFrom s from to !i !n !m = pvReplAt s from to i n m (pvFind s from i n m)
+pvReplAt s from to !i !n !m !j = if (j < 0) (strslice s i n) (strcat (strslice s i j) (strcat to (pvReplFrom s from to (j + m) n m)))
+showConstr !x = __l_showConstr__pat1 x
+showConstrDynamic !x !name = __l_showConstrDynamic__pat2 name x
+showConstrGeneric !x !name = __l_showConstrGeneric__pat3 x name
+isTupleName !name = if (strlen name > 7) (strEqualAt 0 "__Tuple" name) 0
+displayConName !name = __l_displayConName__pat4 name
+displayConNameFrom !name !n !upper = if upper (displayConNameScan name n 1) name
+displayConNameScan !name !n !i = if ((i + 2) >= n) name (if (isModuleSep name i) (strslice name (i + 2) n) (displayConNameScan name n (i + 1)))
+isModuleSep !name !i = ((strat i name == '_') /\ (strat (i + 1) name == '_')) /\ isUpperCode (strat (i + 2) name)
+isUpperCode !c = (c >= 'A') /\ (c <= 'Z')
+show_Nil !xs = "[]"
+show_Cons !xs = strcat "[" (strcat (showListItems xs) "]")
+showListItems !xs = case xs (Cons x rest -> case rest (Nil -> showVal x) (_ -> strcat (showVal x) (strcat ", " (showListItems rest)))) (_ -> "")
+showFields !x !i !n = if (i == n) "" (if (i == (n - 1)) (showFieldAt x i) (strcat (showFieldAt x i) (strcat ", " (showFields x (i + 1) n))))
+showFieldAt !x !i = showVal (getField x i)
+getConstrArity !x = __l_getConstrArity__pat5 x
+printVal !x = printString (showVal x)
+showTyped !ty x = if (strEqual ty "Bool") (showBoolVal x) (if (isListTy ty) (strcat "[" (strcat (showTypedItems (listElemTy ty) x) "]")) (showVal x))
+showBoolVal !b = if (b == 0) "False" "True"
+isListTy !ty = if (strlen ty < 2) 0 (isListTy2 ty)
+isListTy2 !ty = (strat 0 ty == '[') /\ (strat (strlen ty - 1) ty == ']')
+listElemTy !ty = strslice ty 1 (strlen ty - 1)
+showTypedItems !et !xs = case xs (Nil -> "") (Cons y ys -> showTypedItemsC et y ys)
+showTypedItemsC !et y !ys = case ys (Nil -> showTyped et y) (Cons z zs -> strcat (showTyped et y) (strcat ", " (showTypedItems et ys)))
+printValT !ty x = printString (showTyped ty x)
+__l_showVal__pat0 x = let tid = typeId x in if (tid > TYPE_FUNC) (showConstr x) (showValAux tid x)
+__l_showConstr__pat1 x = let name = constrName x in if (strEqual name "Cons") (show_Cons x) (if (strEqual name "Nil") (show_Nil x) (showConstrDynamic x name))
+__l_showConstrDynamic__pat2 name x = let h = lookup (strcat "show_" name) in if (typeId h == TYPE_FUNC) (applyDynamic h (Cons x Nil)) (showConstrGeneric x name)
+__l_showConstrGeneric__pat3 x name = let arity = getConstrArity x, shown = displayConName name in if (isTupleName name) (strcat "(" (strcat (showFields x 0 arity) ")")) (if (arity == 0) shown (strcat shown (strcat "(" (strcat (showFields x 0 arity) ")"))))
+__l_displayConName__pat4 name = let n = strlen name in if (n > 0) (displayConNameFrom name n (isUpperCode (strat 0 name))) name
+__l_getConstrArity__pat5 x = let c = lookup (constrName x) in if (typeId c == TYPE_FUNC) (funcArity c) 0

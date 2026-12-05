@@ -80,7 +80,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
       const r = await call({ type: "RSAPL_EVAL", line: ":nb " + NB_PATH, files: { [NB_PATH]: g.input } });
       const types = NB.parseNbOutput(r.output).types;
       check("type-cel tegen de sessie", JSON.stringify(types) === JSON.stringify({ 16: [
-        { expr: "zeef", type: "([Num] -> [Num])" }, { expr: "L.take 15 priemen", type: "[Num]" }, { expr: "T.padLeft 4", type: "(Str -> Str)" }] }), JSON.stringify(types));
+        { expr: "zeef", type: "[Num] -> [Num]" }, { expr: "L.take 15 priemen", type: "[Num]" }, { expr: "T.padLeft 4", type: "Str -> Str" }] }), JSON.stringify(types));
     }
     check(`${file}: na wijzigingen nog steeds zonder fouten`, !r3.error && !r4.error && Object.values(r4.byCell).every((c) => c.blocks));
     console.log(`      tijden: eerste run ${firstMs.toFixed(0)} ms, alles opnieuw zonder wijziging ${againMs.toFixed(0)} ms, ` +
@@ -109,7 +109,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   cells = cellsOf("los = 1", "slecht x = x + \"a\"\n\ngoed x = x + 1", "goed 2");
   const w1 = await nbRun(cells);
   const w2 = await nbRun(cells);
-  check("typefout: waarschuwing bij de cel, ook in de volgende run", /slecht: kan niet unificeren/.test((w1.typeWarnings[1] || []).join()) &&
+  check("typefout: waarschuwing bij de cel, ook in de volgende run", /slecht: numeric operator on non-numeric type Str/.test((w1.typeWarnings[1] || []).join()) &&
     /slecht/.test((w2.typeWarnings[1] || []).join()) && !w1.typeWarnings[0] && w1.byCell[2].blocks[0].content === "3", JSON.stringify(w1.typeWarnings) + JSON.stringify(w2.typeWarnings));
 
   // Volgorde: een latere cel gebruiken mag in "any", niet in "top".

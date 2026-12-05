@@ -1,69 +1,66 @@
 ::__Tuple2 = __Tuple2 x0 x1
 start = 0
-stats__toF __pat_mlibstatsspp_0 = if (__deepEq (typeId __pat_mlibstatsspp_0) 2) __pat_mlibstatsspp_0 (itof __pat_mlibstatsspp_0)
-stats__floats __pat_mlibstatsspp_1 = case __pat_mlibstatsspp_1 (Nil -> Nil) (Cons y ys -> Cons (stats__toF y) (stats__floats ys))
-stats__len __pat_mlibstatsspp_2 = stats__lenAcc __pat_mlibstatsspp_2 0
-stats__lenAcc __pat_mlibstatsspp_3 !__pat_mlibstatsspp_4 = case __pat_mlibstatsspp_3 (Nil -> __pat_mlibstatsspp_4) (Cons y ys -> stats__lenAcc ys (__pat_mlibstatsspp_4 + 1))
-stats__sumF __pat_mlibstatsspp_5 = stats__sumAcc __pat_mlibstatsspp_5 0.0
-stats__sumAcc __pat_mlibstatsspp_6 !__pat_mlibstatsspp_7 = case __pat_mlibstatsspp_6 (Nil -> __pat_mlibstatsspp_7) (Cons y ys -> stats__sumAcc ys (__pat_mlibstatsspp_7 + stats__toF y))
-stats__nonEmpty __pat_mlibstatsspp_8 __pat_mlibstatsspp_9 = case __pat_mlibstatsspp_9 (Nil -> error (stats__strcatS "Stats." (stats__strcatS __pat_mlibstatsspp_8 ": lege lijst"))) (_ -> __pat_mlibstatsspp_9)
-stats__strcatS __pat_mlibstatsspp_10 __pat_mlibstatsspp_11 = stats__strcatFill __pat_mlibstatsspp_11 (strlen __pat_mlibstatsspp_10) (stats__strcatFill __pat_mlibstatsspp_10 0 (strcreate (strlen __pat_mlibstatsspp_10 + strlen __pat_mlibstatsspp_11)))
-stats__strcatFill __pat_mlibstatsspp_12 !__pat_mlibstatsspp_13 !__pat_mlibstatsspp_14 = stats__strcatAt __pat_mlibstatsspp_12 __pat_mlibstatsspp_13 0 (strlen __pat_mlibstatsspp_12) __pat_mlibstatsspp_14
-stats__strcatAt __pat_mlibstatsspp_15 !__pat_mlibstatsspp_16 !__pat_mlibstatsspp_17 !__pat_mlibstatsspp_18 !__pat_mlibstatsspp_19 = if (__pat_mlibstatsspp_17 >= __pat_mlibstatsspp_18) __pat_mlibstatsspp_19 (stats__strcatAt __pat_mlibstatsspp_15 __pat_mlibstatsspp_16 (__pat_mlibstatsspp_17 + 1) __pat_mlibstatsspp_18 (update (strat __pat_mlibstatsspp_17 __pat_mlibstatsspp_15) (__pat_mlibstatsspp_16 + __pat_mlibstatsspp_17) __pat_mlibstatsspp_19))
-stats__sortF __pat_mlibstatsspp_20 = stats__sortLen __pat_mlibstatsspp_20 (stats__len __pat_mlibstatsspp_20)
-stats__sortLen __pat_mlibstatsspp_21 __pat_mlibstatsspp_22 = if (__pat_mlibstatsspp_22 <= 1) __pat_mlibstatsspp_21 (stats__sortSplit __pat_mlibstatsspp_21 __pat_mlibstatsspp_22)
-stats__sortSplit __pat_mlibstatsspp_23 __pat_mlibstatsspp_24 = __pat_mlibstatsspp_25 __pat_mlibstatsspp_23 __pat_mlibstatsspp_24
-stats__merge __pat_mlibstatsspp_26 __pat_mlibstatsspp_27 = case __pat_mlibstatsspp_26 (Nil -> __pat_mlibstatsspp_27) (Cons a as -> stats__mergeCons a as __pat_mlibstatsspp_27)
-stats__mergeCons __pat_mlibstatsspp_28 __pat_mlibstatsspp_29 __pat_mlibstatsspp_30 = case __pat_mlibstatsspp_30 (Nil -> Cons __pat_mlibstatsspp_28 __pat_mlibstatsspp_29) (Cons b bs -> if (__pat_mlibstatsspp_28 <= b) (Cons __pat_mlibstatsspp_28 (stats__merge __pat_mlibstatsspp_29 __pat_mlibstatsspp_30)) (Cons b (stats__merge (Cons __pat_mlibstatsspp_28 __pat_mlibstatsspp_29) bs)))
-stats__takeL __pat_mlibstatsspp_31 __pat_mlibstatsspp_32 = if (__pat_mlibstatsspp_31 <= 0) Nil (case __pat_mlibstatsspp_32 (Nil -> Nil) (Cons y ys -> Cons y (stats__takeL (__pat_mlibstatsspp_31 - 1) ys)))
-stats__dropL __pat_mlibstatsspp_33 __pat_mlibstatsspp_34 = if (__pat_mlibstatsspp_33 <= 0) __pat_mlibstatsspp_34 (case __pat_mlibstatsspp_34 (Nil -> Nil) (Cons y ys -> stats__dropL (__pat_mlibstatsspp_33 - 1) ys))
-stats__nthL __pat_mlibstatsspp_35 __pat_mlibstatsspp_36 = case __pat_mlibstatsspp_36 (Cons y ys -> if (__pat_mlibstatsspp_35 == 0) y (stats__nthL (__pat_mlibstatsspp_35 - 1) ys)) (Nil -> error "Stats: index te groot")
-stats__mapL __pat_mlibstatsspp_37 __pat_mlibstatsspp_38 = case __pat_mlibstatsspp_38 (Nil -> Nil) (Cons y ys -> Cons (__pat_mlibstatsspp_37 y) (stats__mapL __pat_mlibstatsspp_37 ys))
-stats__zipWithL __pat_mlibstatsspp_39 __pat_mlibstatsspp_40 __pat_mlibstatsspp_41 = case __pat_mlibstatsspp_40 (Nil -> Nil) (Cons a as -> case __pat_mlibstatsspp_41 (Nil -> Nil) (Cons b bs -> Cons (__pat_mlibstatsspp_39 a b) (stats__zipWithL __pat_mlibstatsspp_39 as bs)))
-stats__count __pat_mlibstatsspp_42 = stats__len __pat_mlibstatsspp_42
-stats__sum __pat_mlibstatsspp_43 = stats__sumF __pat_mlibstatsspp_43
-stats__mean __pat_mlibstatsspp_44 = stats__sumF (stats__nonEmpty "mean" __pat_mlibstatsspp_44) / itof (stats__len __pat_mlibstatsspp_44)
-stats__minimum __pat_mlibstatsspp_45 = case (stats__nonEmpty "minimum" __pat_mlibstatsspp_45) (Cons y ys -> stats__minFrom (stats__toF y) ys)
-stats__minFrom !__pat_mlibstatsspp_46 __pat_mlibstatsspp_47 = case __pat_mlibstatsspp_47 (Nil -> __pat_mlibstatsspp_46) (Cons y ys -> stats__minFrom (if (stats__toF y < __pat_mlibstatsspp_46) (stats__toF y) __pat_mlibstatsspp_46) ys)
-stats__maximum __pat_mlibstatsspp_48 = case (stats__nonEmpty "maximum" __pat_mlibstatsspp_48) (Cons y ys -> stats__maxFrom (stats__toF y) ys)
-stats__maxFrom !__pat_mlibstatsspp_49 __pat_mlibstatsspp_50 = case __pat_mlibstatsspp_50 (Nil -> __pat_mlibstatsspp_49) (Cons y ys -> stats__maxFrom (if (stats__toF y > __pat_mlibstatsspp_49) (stats__toF y) __pat_mlibstatsspp_49) ys)
-stats__range __pat_mlibstatsspp_51 = stats__maximum __pat_mlibstatsspp_51 - stats__minimum __pat_mlibstatsspp_51
-stats__quantile __pat_mlibstatsspp_52 __pat_mlibstatsspp_53 = stats__quantileSorted (stats__toF __pat_mlibstatsspp_52) (stats__sortF (stats__floats (stats__nonEmpty "quantile" __pat_mlibstatsspp_53))) (stats__len __pat_mlibstatsspp_53)
-stats__quantileSorted __pat_mlibstatsspp_54 __pat_mlibstatsspp_55 __pat_mlibstatsspp_56 = __pat_mlibstatsspp_57 __pat_mlibstatsspp_54 __pat_mlibstatsspp_56 __pat_mlibstatsspp_55
-stats__median __pat_mlibstatsspp_58 = stats__quantile 0.5 __pat_mlibstatsspp_58
-stats__variance __pat_mlibstatsspp_59 = stats__sumSq (stats__nonEmpty "variance" __pat_mlibstatsspp_59) (stats__mean __pat_mlibstatsspp_59) / itof (stats__len __pat_mlibstatsspp_59 - 1)
-stats__populationVariance __pat_mlibstatsspp_60 = stats__sumSq (stats__nonEmpty "populationVariance" __pat_mlibstatsspp_60) (stats__mean __pat_mlibstatsspp_60) / itof (stats__len __pat_mlibstatsspp_60)
-stats__sumSq __pat_mlibstatsspp_61 __pat_mlibstatsspp_62 = stats__sumF (stats__mapL (__lam_mlibstatsspp_0 __pat_mlibstatsspp_62) __pat_mlibstatsspp_61)
-stats__stdev __pat_mlibstatsspp_63 = sqrt (stats__variance __pat_mlibstatsspp_63)
-stats__covariance __pat_mlibstatsspp_64 __pat_mlibstatsspp_65 = __pat_mlibstatsspp_66 __pat_mlibstatsspp_65 __pat_mlibstatsspp_64
-stats__correlation __pat_mlibstatsspp_67 __pat_mlibstatsspp_68 = stats__covariance __pat_mlibstatsspp_67 __pat_mlibstatsspp_68 / (stats__stdev __pat_mlibstatsspp_67 * stats__stdev __pat_mlibstatsspp_68)
-stats__linearRegression __pat_mlibstatsspp_69 __pat_mlibstatsspp_70 = __pat_mlibstatsspp_71 __pat_mlibstatsspp_70 __pat_mlibstatsspp_69
-stats__cumulative __pat_mlibstatsspp_72 = stats__cumFrom 0.0 __pat_mlibstatsspp_72
-stats__cumFrom !__pat_mlibstatsspp_73 __pat_mlibstatsspp_74 = case __pat_mlibstatsspp_74 (Nil -> Nil) (Cons y ys -> Cons (__pat_mlibstatsspp_73 + stats__toF y) (stats__cumFrom (__pat_mlibstatsspp_73 + stats__toF y) ys))
-stats__histogram __pat_mlibstatsspp_75 __pat_mlibstatsspp_76 = __pat_mlibstatsspp_77 __pat_mlibstatsspp_75 __pat_mlibstatsspp_76
-stats__histBins !__pat_mlibstatsspp_78 __pat_mlibstatsspp_79 __pat_mlibstatsspp_80 __pat_mlibstatsspp_81 __pat_mlibstatsspp_82 = if (__pat_mlibstatsspp_78 >= __pat_mlibstatsspp_79) Nil (Cons (__Tuple2 (__pat_mlibstatsspp_80 + (itof __pat_mlibstatsspp_78 * __pat_mlibstatsspp_81)) (stats__countBin __pat_mlibstatsspp_78 __pat_mlibstatsspp_79 __pat_mlibstatsspp_80 __pat_mlibstatsspp_81 __pat_mlibstatsspp_82 0)) (stats__histBins (__pat_mlibstatsspp_78 + 1) __pat_mlibstatsspp_79 __pat_mlibstatsspp_80 __pat_mlibstatsspp_81 __pat_mlibstatsspp_82))
-stats__countBin __pat_mlibstatsspp_83 __pat_mlibstatsspp_84 __pat_mlibstatsspp_85 __pat_mlibstatsspp_86 __pat_mlibstatsspp_87 !__pat_mlibstatsspp_88 = case __pat_mlibstatsspp_87 (Nil -> __pat_mlibstatsspp_88) (Cons x rest -> stats__countBin __pat_mlibstatsspp_83 __pat_mlibstatsspp_84 __pat_mlibstatsspp_85 __pat_mlibstatsspp_86 rest (if (__deepEq (stats__binOf x __pat_mlibstatsspp_84 __pat_mlibstatsspp_85 __pat_mlibstatsspp_86) __pat_mlibstatsspp_83) (__pat_mlibstatsspp_88 + 1) __pat_mlibstatsspp_88))
-stats__binOf __pat_mlibstatsspp_89 __pat_mlibstatsspp_90 __pat_mlibstatsspp_91 __pat_mlibstatsspp_92 = stats__minInt (__pat_mlibstatsspp_90 - 1) (ftoi (floor ((__pat_mlibstatsspp_89 - __pat_mlibstatsspp_91) / __pat_mlibstatsspp_92)))
-stats__minInt __pat_mlibstatsspp_93 __pat_mlibstatsspp_94 = if (__pat_mlibstatsspp_93 < __pat_mlibstatsspp_94) __pat_mlibstatsspp_93 __pat_mlibstatsspp_94
-stats__zscores __pat_mlibstatsspp_95 = __pat_mlibstatsspp_96 __pat_mlibstatsspp_95
-__deepEq __pat_mlibstatsspp_97 __pat_mlibstatsspp_98 = __deepEqDispatch (typeId __pat_mlibstatsspp_97) (typeId __pat_mlibstatsspp_98) __pat_mlibstatsspp_97 __pat_mlibstatsspp_98
-__deepEqDispatch __pat_mlibstatsspp_99 __pat_mlibstatsspp_100 __pat_mlibstatsspp_101 __pat_mlibstatsspp_102 = if (__pat_mlibstatsspp_99 != __pat_mlibstatsspp_100) (__deepEqMixed __pat_mlibstatsspp_99 __pat_mlibstatsspp_100 __pat_mlibstatsspp_101 __pat_mlibstatsspp_102) (if (__pat_mlibstatsspp_99 == 1) (if (__pat_mlibstatsspp_101 == __pat_mlibstatsspp_102) 1 0) (if (__pat_mlibstatsspp_99 == 2) (if (__pat_mlibstatsspp_101 == __pat_mlibstatsspp_102) 1 0) (if (__pat_mlibstatsspp_99 == 3) (__deepEqStr __pat_mlibstatsspp_101 __pat_mlibstatsspp_102) (if (__pat_mlibstatsspp_99 > 4) (__deepEqConstr __pat_mlibstatsspp_101 __pat_mlibstatsspp_102) (if (__pat_mlibstatsspp_101 == __pat_mlibstatsspp_102) 1 0)))))
-__deepEqMixed __pat_mlibstatsspp_103 __pat_mlibstatsspp_104 __pat_mlibstatsspp_105 __pat_mlibstatsspp_106 = if ((__pat_mlibstatsspp_103 + __pat_mlibstatsspp_104) == 0) (if ((__pat_mlibstatsspp_103 * __pat_mlibstatsspp_104) == (0 - 1)) (if (__pat_mlibstatsspp_105 == __pat_mlibstatsspp_106) 1 0) 0) 0
-__deepEqStr __pat_mlibstatsspp_107 __pat_mlibstatsspp_108 = __deepEqStrLen (strlen __pat_mlibstatsspp_107) (strlen __pat_mlibstatsspp_108) __pat_mlibstatsspp_107 __pat_mlibstatsspp_108
-__deepEqStrLen __pat_mlibstatsspp_109 __pat_mlibstatsspp_110 __pat_mlibstatsspp_111 __pat_mlibstatsspp_112 = if (__pat_mlibstatsspp_109 != __pat_mlibstatsspp_110) 0 (__deepEqStrChars __pat_mlibstatsspp_111 __pat_mlibstatsspp_112 0 __pat_mlibstatsspp_109)
-__deepEqStrChars __pat_mlibstatsspp_113 __pat_mlibstatsspp_114 __pat_mlibstatsspp_115 __pat_mlibstatsspp_116 = if (__pat_mlibstatsspp_115 == __pat_mlibstatsspp_116) 1 (__deepEqStrCharsStep __pat_mlibstatsspp_113 __pat_mlibstatsspp_114 __pat_mlibstatsspp_115 __pat_mlibstatsspp_116)
-__deepEqStrCharsStep __pat_mlibstatsspp_117 __pat_mlibstatsspp_118 __pat_mlibstatsspp_119 __pat_mlibstatsspp_120 = if (strat __pat_mlibstatsspp_119 __pat_mlibstatsspp_117 != strat __pat_mlibstatsspp_119 __pat_mlibstatsspp_118) 0 (__deepEqStrChars __pat_mlibstatsspp_117 __pat_mlibstatsspp_118 (__pat_mlibstatsspp_119 + 1) __pat_mlibstatsspp_120)
-__deepEqConstr __pat_mlibstatsspp_121 __pat_mlibstatsspp_122 = __deepEqConstrCheck (constrName __pat_mlibstatsspp_121) (constrName __pat_mlibstatsspp_122) __pat_mlibstatsspp_121 __pat_mlibstatsspp_122
-__deepEqConstrCheck __pat_mlibstatsspp_123 __pat_mlibstatsspp_124 __pat_mlibstatsspp_125 __pat_mlibstatsspp_126 = if (__deepEqStr __pat_mlibstatsspp_123 __pat_mlibstatsspp_124 == 0) 0 (__deepEqConstrFields __pat_mlibstatsspp_125 __pat_mlibstatsspp_126 0 (funcArity (lookup __pat_mlibstatsspp_123)))
-__deepEqConstrFields __pat_mlibstatsspp_127 __pat_mlibstatsspp_128 __pat_mlibstatsspp_129 __pat_mlibstatsspp_130 = if (__pat_mlibstatsspp_129 == __pat_mlibstatsspp_130) 1 (__deepEqConstrFieldsStep __pat_mlibstatsspp_127 __pat_mlibstatsspp_128 __pat_mlibstatsspp_129 __pat_mlibstatsspp_130)
-__deepEqConstrFieldsStep __pat_mlibstatsspp_131 __pat_mlibstatsspp_132 __pat_mlibstatsspp_133 __pat_mlibstatsspp_134 = if (__deepEq (getField __pat_mlibstatsspp_131 __pat_mlibstatsspp_133) (getField __pat_mlibstatsspp_132 __pat_mlibstatsspp_133) == 0) 0 (__deepEqConstrFields __pat_mlibstatsspp_131 __pat_mlibstatsspp_132 (__pat_mlibstatsspp_133 + 1) __pat_mlibstatsspp_134)
-__deepNeq __pat_mlibstatsspp_135 __pat_mlibstatsspp_136 = if (__deepEq __pat_mlibstatsspp_135 __pat_mlibstatsspp_136 == 1) 0 1
-__lam_mlibstatsspp_2 __pat_mlibstatsspp_137 __pat_mlibstatsspp_138 __pat_mlibstatsspp_139 = (stats__toF __pat_mlibstatsspp_139 - __pat_mlibstatsspp_137) / __pat_mlibstatsspp_138
-__lam_mlibstatsspp_1 __pat_mlibstatsspp_140 __pat_mlibstatsspp_141 __pat_mlibstatsspp_142 __pat_mlibstatsspp_143 = (stats__toF __pat_mlibstatsspp_142 - __pat_mlibstatsspp_140) * (stats__toF __pat_mlibstatsspp_143 - __pat_mlibstatsspp_141)
-__lam_mlibstatsspp_0 __pat_mlibstatsspp_144 __pat_mlibstatsspp_145 = (stats__toF __pat_mlibstatsspp_145 - __pat_mlibstatsspp_144) * (stats__toF __pat_mlibstatsspp_145 - __pat_mlibstatsspp_144)
-__pat_mlibstatsspp_96 __pat_mlibstatsspp_95 = let m = stats__mean __pat_mlibstatsspp_95, s = stats__stdev __pat_mlibstatsspp_95 in stats__mapL (__lam_mlibstatsspp_2 m s) __pat_mlibstatsspp_95
-__pat_mlibstatsspp_77 __pat_mlibstatsspp_75 __pat_mlibstatsspp_76 = let lo = stats__minimum __pat_mlibstatsspp_76, hi = stats__maximum __pat_mlibstatsspp_76, w = if (hi > lo) ((hi - lo) / itof __pat_mlibstatsspp_75) 1.0 in stats__histBins 0 __pat_mlibstatsspp_75 lo w (stats__floats __pat_mlibstatsspp_76)
-__pat_mlibstatsspp_71 __pat_mlibstatsspp_70 __pat_mlibstatsspp_69 = let b = stats__covariance __pat_mlibstatsspp_69 __pat_mlibstatsspp_70 / stats__variance __pat_mlibstatsspp_69, a = stats__mean __pat_mlibstatsspp_70 - (b * stats__mean __pat_mlibstatsspp_69) in __Tuple2 b a
-__pat_mlibstatsspp_66 __pat_mlibstatsspp_65 __pat_mlibstatsspp_64 = let mx = stats__mean __pat_mlibstatsspp_64, my = stats__mean __pat_mlibstatsspp_65 in stats__sumF (stats__zipWithL (__lam_mlibstatsspp_1 mx my) __pat_mlibstatsspp_64 __pat_mlibstatsspp_65) / itof (stats__len __pat_mlibstatsspp_64 - 1)
-__pat_mlibstatsspp_57 __pat_mlibstatsspp_54 __pat_mlibstatsspp_56 __pat_mlibstatsspp_55 = let pos = __pat_mlibstatsspp_54 * itof (__pat_mlibstatsspp_56 - 1), lo = ftoi (floor pos), frac = pos - itof lo in if (lo >= (__pat_mlibstatsspp_56 - 1)) (stats__nthL (__pat_mlibstatsspp_56 - 1) __pat_mlibstatsspp_55) (stats__nthL lo __pat_mlibstatsspp_55 + (frac * (stats__nthL (lo + 1) __pat_mlibstatsspp_55 - stats__nthL lo __pat_mlibstatsspp_55)))
-__pat_mlibstatsspp_25 __pat_mlibstatsspp_23 __pat_mlibstatsspp_24 = let mid = __pat_mlibstatsspp_24 / 2 in stats__merge (stats__sortLen (stats__takeL mid __pat_mlibstatsspp_23) mid) (stats__sortLen (stats__dropL mid __pat_mlibstatsspp_23) (__pat_mlibstatsspp_24 - mid))
+stats__toF v = if (__deepEq (typeId v) 2) v (itof v)
+stats__floats xs = case xs (Nil -> Nil) (Cons y ys -> Cons (stats__toF y) (stats__floats ys))
+stats__len xs = stats__lenAcc xs 0
+stats__lenAcc xs !n = case xs (Nil -> n) (Cons y ys -> stats__lenAcc ys (n + 1))
+stats__sumF xs = stats__sumAcc xs 0.0
+stats__sumAcc xs !acc = case xs (Nil -> acc) (Cons y ys -> stats__sumAcc ys (acc + stats__toF y))
+stats__nonEmpty name xs = case xs (Nil -> error (stats__strcatS "Stats." (stats__strcatS name ": lege lijst"))) (_ -> xs)
+stats__strcatS a b = stats__strcatFill b (strlen a) (stats__strcatFill a 0 (strcreate (strlen a + strlen b)))
+stats__strcatFill s !off !t = stats__strcatAt s off 0 (strlen s) t
+stats__strcatAt s !off !i !n !t = if (i >= n) t (stats__strcatAt s off (i + 1) n (update (strat i s) (off + i) t))
+stats__sortF xs = stats__sortLen xs (stats__len xs)
+stats__sortLen xs n = if (n <= 1) xs (stats__sortSplit xs n)
+stats__sortSplit xs n = __mlibstatsspp_stats__sortSplit__pat0 n xs
+stats__merge xs ys = case xs (Nil -> ys) (Cons a as -> stats__mergeCons a as ys)
+stats__mergeCons a as ys = case ys (Nil -> Cons a as) (Cons b bs -> if (a <= b) (Cons a (stats__merge as ys)) (Cons b (stats__merge (Cons a as) bs)))
+stats__takeL n xs = if (n <= 0) Nil (case xs (Nil -> Nil) (Cons y ys -> Cons y (stats__takeL (n - 1) ys)))
+stats__dropL n xs = if (n <= 0) xs (case xs (Nil -> Nil) (Cons y ys -> stats__dropL (n - 1) ys))
+stats__nthL i xs = case xs (Cons y ys -> if (__deepEq i 0) y (stats__nthL (i - 1) ys)) (Nil -> error "Stats: index te groot")
+stats__mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (stats__mapL f ys))
+stats__zipWithL f xs ys = case xs (Nil -> Nil) (Cons a as -> case ys (Nil -> Nil) (Cons b bs -> Cons (f a b) (stats__zipWithL f as bs)))
+stats__count xs = stats__len xs
+stats__sum xs = stats__sumF xs
+stats__mean xs = stats__sumF (stats__nonEmpty "mean" xs) / itof (stats__len xs)
+stats__minimum xs = case (stats__nonEmpty "minimum" xs) (Cons y ys -> stats__minFrom (stats__toF y) ys)
+stats__minFrom !m xs = case xs (Nil -> m) (Cons y ys -> stats__minFrom (if (stats__toF y < m) (stats__toF y) m) ys)
+stats__maximum xs = case (stats__nonEmpty "maximum" xs) (Cons y ys -> stats__maxFrom (stats__toF y) ys)
+stats__maxFrom !m xs = case xs (Nil -> m) (Cons y ys -> stats__maxFrom (if (stats__toF y > m) (stats__toF y) m) ys)
+stats__range xs = stats__maximum xs - stats__minimum xs
+stats__quantile p xs = stats__quantileSorted (stats__toF p) (stats__sortF (stats__floats (stats__nonEmpty "quantile" xs))) (stats__len xs)
+stats__quantileSorted p sorted n = __mlibstatsspp_stats__quantileSorted__pat1 p n sorted
+stats__median xs = stats__quantile 0.5 xs
+stats__variance xs = stats__sumSq (stats__nonEmpty "variance" xs) (stats__mean xs) / itof (stats__len xs - 1)
+stats__populationVariance xs = stats__sumSq (stats__nonEmpty "populationVariance" xs) (stats__mean xs) / itof (stats__len xs)
+stats__sumSq xs m = stats__sumF (stats__mapL (__lam_mlibstatsspp_0 m) xs)
+stats__stdev xs = sqrt (stats__variance xs)
+stats__covariance xs ys = __mlibstatsspp_stats__covariance__pat2 xs ys
+stats__correlation xs ys = stats__covariance xs ys / (stats__stdev xs * stats__stdev ys)
+stats__linearRegression xs ys = __mlibstatsspp_stats__linearRegression__pat3 xs ys
+stats__cumulative xs = stats__cumFrom 0.0 xs
+stats__cumFrom !acc xs = case xs (Nil -> Nil) (Cons y ys -> Cons (acc + stats__toF y) (stats__cumFrom (acc + stats__toF y) ys))
+stats__histogram k xs = __mlibstatsspp_stats__histogram__pat4 xs k
+stats__histBins !i k lo w xs = if (i >= k) Nil (Cons (__Tuple2 (lo + (itof i * w)) (stats__countBin i k lo w xs 0)) (stats__histBins (i + 1) k lo w xs))
+stats__countBin i k lo w xs !acc = case xs (Nil -> acc) (Cons x rest -> stats__countBin i k lo w rest (if (__deepEq (stats__binOf x k lo w) i) (acc + 1) acc))
+stats__binOf x k lo w = stats__minInt (k - 1) (ftoi (floor ((x - lo) / w)))
+stats__minInt a b = if (a < b) a b
+stats__zscores xs = __mlibstatsspp_stats__zscores__pat5 xs
+__deepEq x y = __deepEqDispatch (typeId x) (typeId y) x y
+__deepEqDispatch tx ty x y = if (tx != ty) (__deepEqMixed tx ty x y) (if (tx == 1) (if (x == y) 1 0) (if (tx == 2) (if (x == y) 1 0) (if (tx == 3) (__deepEqStr x y) (if (tx > 4) (__deepEqConstr x y) (if (x == y) 1 0)))))
+__deepEqMixed tx ty x y = if ((tx + ty) == 0) (if ((tx * ty) == (0 - 1)) (if (x == y) 1 0) 0) 0
+__deepEqStr x y = if (strcmp x y == 0) 1 0
+__deepEqConstr x y = __deepEqConstrCheck (constrName x) (constrName y) x y
+__deepEqConstrCheck cx cy x y = if (__deepEqStr cx cy == 0) 0 (__deepEqConstrFields x y 0 (funcArity (lookup cx)))
+__deepEqConstrFields x y i n = if (i == n) 1 (__deepEqConstrFieldsStep x y i n)
+__deepEqConstrFieldsStep x y i n = if (__deepEq (getField x i) (getField y i) == 0) 0 (__deepEqConstrFields x y (i + 1) n)
+__deepNeq x y = if (__deepEq x y == 1) 0 1
+__lam_mlibstatsspp_0 m x = (stats__toF x - m) * (stats__toF x - m)
+__lam_mlibstatsspp_1 mx my a b = (stats__toF a - mx) * (stats__toF b - my)
+__lam_mlibstatsspp_2 m s x = (stats__toF x - m) / s
+__mlibstatsspp_stats__sortSplit__pat0 n xs = let mid = n / 2 in stats__merge (stats__sortLen (stats__takeL mid xs) mid) (stats__sortLen (stats__dropL mid xs) (n - mid))
+__mlibstatsspp_stats__quantileSorted__pat1 p n sorted = let pos = p * itof (n - 1), lo = ftoi (floor pos), frac = pos - itof lo in if (lo >= (n - 1)) (stats__nthL (n - 1) sorted) (stats__nthL lo sorted + (frac * (stats__nthL (lo + 1) sorted - stats__nthL lo sorted)))
+__mlibstatsspp_stats__covariance__pat2 xs ys = let mx = stats__mean xs, my = stats__mean ys in stats__sumF (stats__zipWithL (__lam_mlibstatsspp_1 mx my) xs ys) / itof (stats__len xs - 1)
+__mlibstatsspp_stats__linearRegression__pat3 xs ys = let b = stats__covariance xs ys / stats__variance xs, a = stats__mean ys - (b * stats__mean xs) in __Tuple2 b a
+__mlibstatsspp_stats__histogram__pat4 xs k = let lo = stats__minimum xs, hi = stats__maximum xs, w = if (hi > lo) ((hi - lo) / itof k) 1.0 in stats__histBins 0 k lo w (stats__floats xs)
+__mlibstatsspp_stats__zscores__pat5 xs = let m = stats__mean xs, s = stats__stdev xs in stats__mapL (__lam_mlibstatsspp_2 m s) xs
