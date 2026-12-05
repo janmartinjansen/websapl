@@ -47,6 +47,26 @@ const cases = [
     },
     res: "22",
   },
+  {
+    // The same ADT declared in two modules: linked once (Toolchain v2's
+    // linker in core, 5 December 2026; before that retaglink).
+    name: "zelfde ADT in twee modules",
+    manifest: "t1.cfp:\nt2.cfp: t1.cfp\n",
+    entry: "t2.cfp",
+    sources: {
+      "t1.cfp": "::T = A | B !x\nk = case (B 4) (A -> 0) (B v -> v + 1)\n",
+      "t2.cfp": "::T = A | B !x\nstart = k + case (B 2) (A -> 0) (B v -> v)\n",
+    },
+    res: "7",
+  },
+  {
+    // Two different definitions under one name: linking fails, by name.
+    name: "verschillende definities onder een naam",
+    manifest: "f1.cfp:\nf2.cfp: f1.cfp\n",
+    entry: "f2.cfp",
+    sources: { "f1.cfp": "f x = x + 1\n", "f2.cfp": "f x = x + 2\nstart = f 1\n" },
+    error: "defined more than once: f",
+  },
 ];
 
 (async () => {
@@ -54,6 +74,12 @@ const cases = [
   let fail = 0;
   for (const c of cases) {
     const b = await call({ type: "BUILD_MODULES", manifest: c.manifest, entryModule: c.entry, moduleSources: c.sources, outPath: "/tmp/mods/uit.jmvm" });
+    if (c.error) {
+      const ok = !b.success && String(b.error).includes(c.error);
+      if (!ok) fail = 1;
+      console.log(`${ok ? "ok  " : "FOUT"}  ${c.name}: ${ok ? "fout gemeld" : String(b.error || "gebouwd").split("\n").slice(0, 4).join("\n  ")}`);
+      continue;
+    }
     if (!b.success) {
       fail = 1;
       console.log(`FOUT  ${c.name}: bouwen mislukt\n  ${String(b.error).split("\n").slice(0, 4).join("\n  ")}`);

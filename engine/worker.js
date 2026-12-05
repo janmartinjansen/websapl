@@ -1160,12 +1160,16 @@ async function runSaplcompModuleStage(moduleSource, stage, outPath, defsContents
  * last three space-separated). target "jvb-legacy" writes a .jvb; its text
  * (as the other routes give it) comes from takeJvbOutput.
  */
+// `input` may also be a list of Retag texts: core then links them (flag
+// `link=<root>`; the paths come from `inPath`, a list of the same length).
 async function runCoreStage(input, inPath, target, outPath, defsContents = [], typedefsContents = [], flags = "") {
+  const inputs = Array.isArray(input) ? input : [input];
+  const inPaths = Array.isArray(input) ? inPath : [inPath];
   const defsPaths = defsContents.map((_, i) => `/tmp/deps/d${i}.defs.txt`);
   const typedefsPaths = typedefsContents.map((_, i) => `/tmp/deps/d${i}.typedefs.txt`);
   const toJvb = target === "jvb-legacy";
   const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
-  const stdinBuffer = `${inPath}\n${genPath}\n${target}\n${flags}\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
+  const stdinBuffer = `${inPaths.join(" ")}\n${genPath}\n${target}\n${flags}\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
   let stdinIndex = 0;
   const compilerOutput = [];
   const instance = await createJMVMModule({
@@ -1176,8 +1180,10 @@ async function runCoreStage(input, inPath, target, outPath, defsContents = [], t
     stderr: (c) => compilerOutput.push(String.fromCharCode(c))
   });
   instance.FS.writeFile(enginePath.core, coreBytecode);
-  mkdirsFor(instance.FS, inPath);
-  instance.FS.writeFile(inPath, input);
+  inputs.forEach((c, i) => {
+    mkdirsFor(instance.FS, inPaths[i]);
+    instance.FS.writeFile(inPaths[i], c);
+  });
   mkdirsFor(instance.FS, "/tmp/deps/x");
   defsContents.forEach((c, i) => instance.FS.writeFile(defsPaths[i], c));
   typedefsContents.forEach((c, i) => instance.FS.writeFile(typedefsPaths[i], c));
@@ -1328,8 +1334,7 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
     // een onbekende variabele ("findArgStrict: unknown variable"). Zelfde
     // fix als build_modules.py, 5 oktober 2026; test: tools/modules_test.js.
     // With Toolchain v2 (core.jvb) the defs, typedefs and Retag of each
-    // module come from core; linking stays with retaglink (v2 has no linker
-    // on Retag level), and core compiles the linked Retag below.
+    // module come from core, and core links them below.
     const v2 = coreBytecode !== null;
     const modIn = `/tmp/mods/${i}.in.cfp`;
     const defsRes = v2
@@ -1355,14 +1360,21 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
 
   log += `build_modules: linken (${order.length} module(s), entry-functie '${entryFunc}') ...\n`;
   const retagContents = order.map((m) => retagCache[m]);
-  const linkRes = await runRetagLinkStage(retagContents, "/tmp/mods/_linked.retag.txt", entryFunc);
-  log += linkRes.output;
-  if (!linkRes.success) throw new Error(`linken mislukt:\n${linkRes.output}`);
-
-  const compRes = coreBytecode !== null
-    ? await runCoreStage(linkRes.content, "/tmp/linked.retag.txt", "jvb-legacy", outPath)
-    : await runRetagCompStage(linkRes.content, outPath);
-  if (!compRes.success) throw new Error(`retagcomp mislukt:\n${compRes.output}`);
+  let compRes;
+  if (coreBytecode !== null) {
+    // Toolchain v2: core links (merge, prune from the entry function) and
+    // compiles in one run.
+    compRes = await runCoreStage(retagContents, order.map((_, i) => `/tmp/mods/${i}.retag.txt`), "jvb-legacy", outPath,
+      [], [], `link=${entryFunc || "start"}`);
+    log += compRes.output;
+    if (!compRes.success) throw new Error(`linken mislukt:\n${compRes.output}`);
+  } else {
+    const linkRes = await runRetagLinkStage(retagContents, "/tmp/mods/_linked.retag.txt", entryFunc);
+    log += linkRes.output;
+    if (!linkRes.success) throw new Error(`linken mislukt:\n${linkRes.output}`);
+    compRes = await runRetagCompStage(linkRes.content, outPath);
+    if (!compRes.success) throw new Error(`retagcomp mislukt:\n${compRes.output}`);
+  }
   log += `build_modules: klaar -- ${outPath}\n`;
 
   if (compRes.content) {
