@@ -92,19 +92,37 @@ function check(name, ok, detail) {
     check("kapotte .jmvm-tekst geeft een fout", r.metrics.res === "Error" && /unknown instruction|parse error|mislukt/.test(r.output), r.output.slice(0, 300));
   }
 
-  // 5. Compile Retag: retagcomp schrijft .jvb, de tekst gelijk aan native retagcomp.
+  // 5. Compile Retag: since 5 December 2026 with Toolchain v2 (core.jvb reads
+  // Retag text), the text equal to native core on the same Retag; and the
+  // Retag stage tab equal to native saplc --target=retag.
   {
     fs.copyFileSync(path.join(repo, "benchmarks/hamming.cfp"), path.join(tmp, "h.cfp"));
-    native(["compile", path.join(tmp, "h.cfp"), "--emit=retag"]);
-    const retagFile = fs.readdirSync(tmp).find((n) => n.startsWith("h.") && /retag/.test(n));
-    const retag = fs.readFileSync(path.join(tmp, retagFile), "utf8");
-    native(["runfast", "sapl_compiler/retagcomp.jmvm"], `${path.join(tmp, retagFile)}\n${path.join(tmp, "h_ref.jmvm")}\n`);
-    const ref = fs.readFileSync(path.join(tmp, "h_ref.jmvm"), "utf8");
+    native(["toolchain/saplc", path.join(tmp, "h.cfp"), "--target=retag", "-o", path.join(tmp, "h.retag.txt"), "-q"]);
+    const retag = fs.readFileSync(path.join(tmp, "h.retag.txt"), "utf8");
+    const st = await call({ type: "COMPILE", source: fs.readFileSync(path.join(tmp, "h.cfp"), "utf8"), path: "/workspace/h.cfp", stages: ["retag"], strictness: true });
+    const sf = st.success && st.files[0];
+    check("retag stage: tekst gelijk aan native saplc --target=retag", !!sf && sf.content === retag, sf ? `lengte ${sf.content.length} tegen ${retag.length}` : st.stderr);
+    // the worker writes .jvb and shows it as text through jvb2jmvm: the same here
+    native(["runfast-big", "-q", "toolchain/build/core.jvb", "--", path.join(tmp, "h.retag.txt"), "-o", path.join(tmp, "h_ref.jvb"), "--target=jvb-legacy"]);
+    const ref = native(["jvb2jmvm", path.join(tmp, "h_ref.jvb"), "-"]);
     const c = await call({ type: "COMPILE_RETAG", source: retag, path: "/workspace/h.cfp_retag" });
     const f = c.success && c.files[0];
-    check("compile retag: tekst gelijk aan native retagcomp", !!f && f.content === ref, f ? `lengte ${f.content.length} tegen ${ref.length}` : c.stderr);
+    check("compile retag: tekst gelijk aan native core", !!f && f.content === ref, f ? `lengte ${f.content.length} tegen ${ref.length}` : c.stderr);
     const r = f && await call({ type: "RUN", contentOrPath: f.content, isPath: false, stdin: "" });
     check("compile retag: run (res 3564000)", !!r && r.metrics.res === "3564000", r ? r.metrics.res : "");
+  }
+
+  // 5b. TYPECHECK: since 5 December 2026 the v2 frontend's check-only mode,
+  // the report equal to native saplc --target=check (a .cfp with a type
+  // error, and a .spp).
+  {
+    fs.writeFileSync(path.join(tmp, "tc.cfp"), "f x = x + 1\ng y = f \"a\"\nmain = f 3\n");
+    for (const [name, file] of [["tc.cfp", path.join(tmp, "tc.cfp")], ["queens.spp", path.join(repo, "benchmarks_spp/queens.spp")]]) {
+      const want = native(["toolchain/saplc", file, "--target=check"]).trim();
+      const t = await call({ type: "TYPECHECK", source: fs.readFileSync(file, "utf8"), path: `/workspace/${name}` });
+      const got = (t.report || "").trim();
+      check(`typecheck ${name}: report equal to native v2`, got === want && got !== "", `${JSON.stringify(got).slice(0, 200)} tegen ${JSON.stringify(want).slice(0, 200)}`);
+    }
   }
 
   // 6. LC_RUN: lc_repl.jmvm (tekst) via jmvm2jvb, zelfde uitvoer als native.

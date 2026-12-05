@@ -579,7 +579,12 @@ async function compileSapl(source, srcPath, stages, strictness) {
       else if (["bool", "lazytag", "lift", "retag"].includes(stage)) stageFlag = `${stage}_nostrict`;
     }
 
-    const res = await runCompilerStage(flattenedSource, stageFlag, targetPath);
+    // The Retag stage comes from Toolchain v2 (core.jvb, as ./compile
+    // --emit=retag would with saplc --target=retag); the stages before it
+    // (parse ... lift) are gen1's own and stay with gen1.
+    const res = stage === "retag" && coreBytecode !== null
+      ? await runCoreStage(flattenedSource, "/tmp/in.cfp", "retag", targetPath, [], [], strictness ? "" : "no-strict")
+      : await runCompilerStage(flattenedSource, stageFlag, targetPath);
     combinedStdout += `[Stage: ${stage}]\n${res.output}\n`;
 
     if (res.success) {
@@ -616,6 +621,18 @@ async function compileRetag(source, srcPath) {
   const startTime = performance.now();
   const baseName = srcPath.split("/").pop().replace(/(\.cfp_retag|\.cfp_decompiled|\.cfp)$/, "");
   const outPath = `/tmp/${baseName}.jmvm`;
+  // Toolchain v2: core.jvb reads Retag text (an input path ending in
+  // .retag.txt) and writes the bytecode, like the module build after linking.
+  if (coreBytecode !== null) {
+    const r = await runCoreStage(source, "/tmp/in.retag.txt", "jvb-legacy", outPath);
+    return {
+      success: r.success,
+      files: r.success ? [{ stage: "jmvm", name: `${baseName}.jmvm`, path: outPath, content: r.content, size: r.content.length }] : [],
+      durationMs: Math.round(performance.now() - startTime),
+      stdout: r.output,
+      stderr: r.success ? "" : "Retag compilation failed"
+    };
+  }
   const jvbPath = `/tmp/${baseName}.jvb`;   // retagcomp schrijft .jvb (doel op .jvb)
 
   let compilerOutput = [];
@@ -775,13 +792,11 @@ function mkdirsFor(fs, filePath) {
   }
 }
 
-// `tag`: unit-tag voor verse namen (preprocess/genstate.cfp); alleen de
-// REPL-turn geeft er een mee.
-async function preprocessSpp(source, srcPath, tag = "") {
+async function preprocessSpp(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
-  // An ordinary .spp goes through the v2 frontend (spp_frontend.jvb, mode
-  // "full", as ./compile-spp); a REPL turn (with a tag) keeps driver.jvb.
-  const v2 = tag === "" && sppFrontendBytecode !== null;
+  // A .spp goes through the v2 frontend (spp_frontend.jvb, mode "full", as
+  // ./compile-spp); driver.jvb only when the v2 frontend is missing.
+  const v2 = sppFrontendBytecode !== null;
   if (!v2 && !driverBytecode) throw new Error("Sapl+ preprocessor (driver.jmvm) kon niet geladen worden.");
   const preprocessor = v2 ? enginePath.spp_frontend : enginePath.driver;
 
@@ -790,7 +805,7 @@ async function preprocessSpp(source, srcPath, tag = "") {
   const outPath = `/tmp/${baseName}.cfp`;
 
   let compilerOutput = [];
-  let stdinBuffer = (v2 ? `/tmp/in.spp\n${outPath}\nfull\n\n\n` : `/tmp/in.spp\n${outPath}\n${tag}\n`).split("");
+  let stdinBuffer = (v2 ? `/tmp/in.spp\n${outPath}\nfull\n\n\n` : `/tmp/in.spp\n${outPath}\n\n`).split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -949,15 +964,20 @@ async function preprocessLfp(source, srcPath) {
  */
 async function typecheckSource(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
-  if (!typecheckBytecode) throw new Error("Typechecker (typecheck.jmvm) kon niet geladen worden.");
+  // Toolchain v2: the frontend's check-only mode (as `saplc --target=check`),
+  // for .spp and .cfp; report lines `name :: type` / `name: ERROR: ...`.
+  // The legacy typecheck.jvb stays as the fallback.
+  const v2 = sppFrontendBytecode !== null;
+  if (!v2 && !typecheckBytecode) throw new Error("Typechecker (typecheck.jmvm) kon niet geladen worden.");
+  const checker = v2 ? enginePath.spp_frontend : enginePath.typecheck;
 
   const startTime = performance.now();
 
   let compilerOutput = [];
-  // De extensie telt: bij een .cfp meldt de checker ook waar gen1 de tekst
-  // anders leest dan hij eruitziet (LET OP-regels); bij een .spp niet.
+  // De extensie telt: bij een .cfp meldt de legacy checker ook waar gen1 de
+  // tekst anders leest dan hij eruitziet (LET OP-regels); bij een .spp niet.
   const inPath = (srcPath || "").endsWith(".spp") ? "/tmp/in.spp" : "/tmp/in.cfp";
-  let stdinBuffer = `${inPath}\n`.split("");
+  let stdinBuffer = (v2 ? `${inPath}\n\ncheck-only\n\n\n` : `${inPath}\n`).split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -977,7 +997,7 @@ async function typecheckSource(source, srcPath) {
     }
   });
 
-  instance.FS.writeFile(enginePath.typecheck, typecheckBytecode);
+  instance.FS.writeFile(checker, v2 ? sppFrontendBytecode : typecheckBytecode);
 
   const depDirs = ["/lib", "/sapl_compiler", "/parser_combinators", "/benchmarks_saplplus", "/repl"];
   for (const d of depDirs) {
@@ -999,7 +1019,7 @@ async function typecheckSource(source, srcPath) {
   instance.FS.writeFile(inPath, source);
 
   try {
-    instance.callMain([enginePath.typecheck]);
+    instance.callMain([checker]);
   } catch (e) {
     // normal VM exit throws in Emscripten
   }
