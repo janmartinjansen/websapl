@@ -578,6 +578,9 @@ function sppImportClosure(rel, seen = new Set()) {
 function r2wToolsStempelRegels() {
   const bronnen = new Set();
   for (const t of R2W_TOOLS_NAMES) sppImportClosure(`experiments/sapl2c/wasm/r2w/tools/tool_${t}.spp`, bronnen);
+  // and the v2 programs that build them (saplc: frontend and core; codegen)
+  for (const f of R2W_NB_BASE_BUILDERS) sppImportClosure(f, bronnen);
+  bronnen.add("toolchain/saplc");  // its options (kind hints, --target=rtb) shape the .rtb
   const srcRegels = [...bronnen].sort().map((f) =>
     `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
   const binRegels = [];
@@ -607,9 +610,10 @@ function main() {
   const check = process.argv.includes("--check");
   const sandbox = checkCleanSandbox();
   if (sandbox) console.log(`LET OP   ${sandbox}`);
-  const r2w = checkR2wRuntime() || checkSapl2c() || checkR2wNbBase() || checkR2wTools();
-  if (r2w) console.log(`LET OP   ${r2w}`);
-  let drift = (sandbox ? 1 : 0) + (r2w ? 1 : 0);
+  // each check on its own: one stale piece must not hide the others
+  const r2w = [checkR2wRuntime(), checkSapl2c(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
+  for (const m of r2w) console.log(`LET OP   ${m}`);
+  let drift = (sandbox ? 1 : 0) + r2w.length;
   let written = 0;
   let errors = 0;   // een bron die niet gekopieerd mag worden (bv. een verouderde .jvb)
   for (const entry of ENTRIES) {
