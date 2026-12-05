@@ -39,15 +39,20 @@ function hashStr(s) {
 }
 // The worker reads the copies in websapl/ (node websapl/tools/sync_from_repo.js).
 const srcOf = (rel) => fs.readFileSync(path.join(repo, "websapl", rel), "utf8");
-// The generator that made the modules (sapl2c with sapl2wasm): a new one may
-// write other tables (29 Nov 2026: aliases for pack), so the modules go with it.
-const generatorHash = () => crypto.createHash("sha256").update(fs.readFileSync(path.join(repo, "websapl", "engine", "sapl2c.jvb"))).digest("hex").slice(0, 16);
+// The generator that made the modules (the worker's tool_sapl2c, Toolchain v2's
+// Wasm generator, both flavours): a new one may write other tables (29 Nov
+// 2026: aliases for pack), so the modules go with it.
+const generatorHash = () => {
+  const h = crypto.createHash("sha256");
+  for (const f of ["tool_sapl2c.mk.wasm", "tool_sapl2c.mt.wasm"]) h.update(fs.readFileSync(path.join(R2W, f)));
+  return h.digest("hex").slice(0, 16);
+};
 
 if (arg === "--check") {
   let ok = true;
   const idx = JSON.parse(fs.readFileSync(path.join(OUT, "index.json"), "utf8"));
   if (idx.nbBase !== hashStr(fs.readFileSync(path.join(R2W, "nb_base.defs.txt"), "utf8"))) { console.log("FAIL libs/index.json belongs to another nb_base"); ok = false; }
-  if (idx.generator !== generatorHash()) { console.log("FAIL libs/index.json was made by another generator (websapl/engine/sapl2c.jvb)"); ok = false; }
+  if (idx.generator !== generatorHash()) { console.log("FAIL libs/index.json was made by another generator (websapl/engine/r2w/tool_sapl2c)"); ok = false; }
   for (const l of idx.libs) if (l.src !== hashStr(srcOf(l.path))) { console.log(`FAIL libs/${l.canon}: ${l.path} changed`); ok = false; }
   if (ok) console.log(`ok   ${idx.libs.length} prebuilt libraries match their sources, nb_base and the generator`);
   else console.log("     build again: node websapl/tools/build_r2w_libs.js");
@@ -84,7 +89,7 @@ if (arg !== "--flavour") {
   vm.runInThisContext(`nbR2wPickMode = () => ${JSON.stringify(flavourArg)};`);
   global.nbR2wNoPrebuilt = true;           // compile them, do not load old ones
   let k = 0;
-  global.nbR2wLibTag = () => "P" + (++k);  // own tags: never clash with L1, D1, E1, ...
+  global.nbR2wLibTag = () => "p" + (++k);  // own tags: never clash with l1, d1, e1, ... (lowercase, see worker.js)
   const dumps = [];
   global.nbR2wDump = (retag, wasm, meta) => dumps.push({ wasm: Buffer.from(wasm), meta });
   await H.init({ lazyJmvm: true });
@@ -93,6 +98,9 @@ if (arg !== "--flavour") {
   const g = NB.generateNbInput(cells, null, "any");
   const r = await H.call({ type: "NB_RUN", input: g.input, engine: "r2w" }, "NB_RESULT");
   if (!r.success) { console.error("build_r2w_libs: " + (r.error || "run failed")); process.exit(1); }
+  // a library that does not compile is reported in the output, not as a failure
+  const err = (r.output || "").split("\n").find((l) => l.startsWith("@@error"));
+  if (err) { console.error("build_r2w_libs: " + err); process.exit(1); }
   const sessState = vm.runInThisContext("nbR2wSession");
   const nbBase = hashStr(vm.runInThisContext("nbR2wAssetsCache").baseDefsTxt);
   const libs = [];

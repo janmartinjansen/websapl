@@ -2604,10 +2604,11 @@ function nbR2wFilterCfp(cfpText, isLib, libCanon, dropPrefixes, dropFuncSet, dro
           fn.startsWith(`__fields_${libCanon}__`) || fn.startsWith(`__alts_${libCanon}__`)) {
         roots.push(fn);
       }
-    } else if (!isDropped(fn) && !/^__(?:lam|let|pat|zf|ap)\w/.test(fn)) {
+    } else if (!isDropped(fn) && !/^__(?:lam|let|pat|zf|ap)\w|^__[a-z]+\d+_/.test(fn)) {
       // opgetilde hulpfuncties (__lam_/__let_/__pat_/__zf_/__apN) alleen als iets ze bereikt:
       // de driver tilt ook de lambda's van geïmporteerde bibliotheken op (met een
-      // tag per run), en die zitten al in nb_base of de bibliotheekmodule
+      // tag per run), en die zitten al in nb_base of de bibliotheekmodule.
+      // The v2 frontend names them __<tag>_<function>__pat<N> / __zf (tag d3, e7, ...).
       roots.push(fn);
     }
   }
@@ -2716,7 +2717,10 @@ async function nbR2wEnsureLibs(sessState, allImports) {
     const lowPrefix = canon[0].toLowerCase() + canon.slice(1) + "__";
     // build_r2w_libs.js gives the prebuilt libraries their own tag (P1, ...),
     // so their lifted names never clash with a library compiled later.
-    const tag = (typeof self.nbR2wLibTag === "function" && self.nbR2wLibTag(rel)) || "L" + (++sessState.seq);
+    // Tags are lowercase: the v2 frontend names generated variables `__<tag>_...`,
+    // and the v2 core reads a name whose first letter after the underscores is
+    // uppercase as a constructor.
+    const tag = (typeof self.nbR2wLibTag === "function" && self.nbR2wLibTag(rel)) || "l" + (++sessState.seq);
     const preCfp = await nbR2wToolPreprocess(`import "${rel}" as Imp\n`, tag);
     const ctx = nbR2wExtContext(sessState);
     const flt = nbR2wFilterCfp(preCfp, true, canon, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
@@ -2847,7 +2851,7 @@ function nbR2wParseTypeReport(report) {
   const err = new Map();
   for (const l of (report || "").split("\n")) {
     let m;
-    if ((m = l.match(/^([A-Za-z0-9_']+):\s*FOUT:\s*(.*)$/))) { err.set(m[1], m[2]); continue; }
+    if ((m = l.match(/^([A-Za-z0-9_']+):\s*(?:ERROR|FOUT):\s*(.*)$/))) { err.set(m[1], m[2]); continue; }
     if ((m = l.match(/^([A-Za-z0-9_']+)\s*::\s*(.*)$/))) { ok.set(m[1], m[2]); continue; }
   }
   return { ok, err };
@@ -2983,7 +2987,7 @@ async function nbR2wRun(input, onProgress) {
     const tcU0 = performance.now();
     try {
       const strippedBodies = u.cells.map((c) => nbR2wExtractImports(c.source).body).join("\n");
-      const tag = "D" + (++sessState.seq);
+      const tag = "d" + (++sessState.seq);
       const preCfp = await nbR2wToolPreprocess(impHeader + strippedBodies + "\n", tag);
       const ctx = nbR2wExtContext(sessState, activeUnits);
       const flt = nbR2wFilterCfp(preCfp, false, null, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
@@ -3109,7 +3113,7 @@ async function nbR2wRun(input, onProgress) {
     const cellSpp = `${impHeader}${fnVal} __dummy =\n${ind}\n${fnGo} = nbR2wExecCell ${ec.n} ${JSON.stringify(tbl)} ${JSON.stringify(tok)} ${JSON.stringify(ty)} (${fnVal} 0)\n`;
     let compiled;
     try {
-      const tag = "E" + (++sessState.seq);
+      const tag = "e" + (++sessState.seq);
       const preCfp = await nbR2wToolPreprocess(cellSpp, tag);
       const flt = nbR2wFilterCfp(preCfp, false, null, ctx.dropPrefixes, ctx.dropFuncs, ctx.dropAdts, ctx.dropAdtPrefixes);
       compiled = await nbR2wCompileCfpToMod(sessState, flt.cfp, ctx.defsList, ctx.typedefsList, ctx.allAdtLines, false, null);

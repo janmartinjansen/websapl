@@ -536,14 +536,11 @@ function checkSapl2c() {
 
 // engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.*,mt.*} (de voorgecompileerde
 // notebook-basismodule) bouwt websapl/tools/build_r2w_nb_base.sh.
-const R2W_NB_BASE_BRONNEN = [
-  "experiments/sapl2c/wasm/r2w/nb_base.spp",
-  "lib/stdlib.cfp",
-  "repl/stddyn.cfp",
-  "lib/notebook_glue.cfp",
-  "lib/display.spp",
-  "grafisch/graphics.cfp"
-];
+// Its sources: nb_base.spp and everything it imports (sppImportClosure), plus
+// the sources of the v2 programs that build it (frontend, core, codegen): a
+// change to them can change nb_base (other helper names, other code).
+const R2W_NB_BASE_SRC = "experiments/sapl2c/wasm/r2w/nb_base.spp";
+const R2W_NB_BASE_BUILDERS = ["toolchain/frontend/spp_frontend.spp", "toolchain/compiler/core.spp", "toolchain/backend/codegen.spp"];
 const R2W_NB_BASE_GEBOUWD = [
   "websapl/engine/r2w/nb_base.defs.txt",
   "websapl/engine/r2w/nb_base.typedefs.txt",
@@ -553,7 +550,9 @@ const R2W_NB_BASE_GEBOUWD = [
   "websapl/engine/r2w/nb_base.mt.json"
 ];
 function r2wNbBaseStempelRegels() {
-  return R2W_NB_BASE_BRONNEN.concat(R2W_NB_BASE_GEBOUWD).map((f) =>
+  const bronnen = new Set();
+  for (const f of [R2W_NB_BASE_SRC, ...R2W_NB_BASE_BUILDERS]) sppImportClosure(f, bronnen);
+  return [...bronnen].sort().concat(R2W_NB_BASE_GEBOUWD).map((f) =>
     `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
 }
 function checkR2wNbBase() {
@@ -567,13 +566,20 @@ function checkR2wNbBase() {
 }
 
 const R2W_TOOLS_NAMES = ["driver", "typecheck", "saplcomp_module", "sapl2c"];
+// A Sapl+ file and everything it imports (`import "..."` and `#import "..."`),
+// sorted: the sources of a tool built with Toolchain v2.
+function sppImportClosure(rel, seen = new Set()) {
+  if (seen.has(rel)) return seen;
+  seen.add(rel);
+  const text = fs.readFileSync(path.join(REPO, rel), "utf8");
+  for (const m of text.matchAll(/^#?import\s+"([^"]+)"/gm)) sppImportClosure(m[1], seen);
+  return seen;
+}
 function r2wToolsStempelRegels() {
-  const execFileSync = require("child_process").execFileSync;
-  const srcRegels = R2W_TOOLS_NAMES.map((t) => {
-    const f = `experiments/sapl2c/wasm/r2w/tools/tool_${t}.cfp`;
-    const bron = execFileSync("bash", ["sapl_compiler/tools/resolve_imports.sh", f], { cwd: REPO });
-    return `sha256: ${crypto.createHash("sha256").update(bron).digest("hex")} ${f} (met #imports)`;
-  });
+  const bronnen = new Set();
+  for (const t of R2W_TOOLS_NAMES) sppImportClosure(`experiments/sapl2c/wasm/r2w/tools/tool_${t}.spp`, bronnen);
+  const srcRegels = [...bronnen].sort().map((f) =>
+    `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
   const binRegels = [];
   for (const t of R2W_TOOLS_NAMES) {
     for (const ext of ["mk.wasm", "mk.json", "mt.wasm", "mt.json"]) {

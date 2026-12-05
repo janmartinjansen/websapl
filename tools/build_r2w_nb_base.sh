@@ -1,39 +1,39 @@
 #!/bin/bash
-# build_r2w_nb_base.sh -- bouwt de voorgecompileerde basismodule `nb_base` voor
-# incrementele Wasm-notebooks (`?engine=r2w`):
+# build_r2w_nb_base.sh -- builds the prebuilt base module `nb_base` of
+# incremental Wasm notebooks (`?engine=r2w`) with Toolchain v2:
 #   websapl/engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.wasm,mk.json,mt.wasm,mt.json,BRON.txt}
-# Gebruikt alleen bestaande gereedschappen (driver.jmvm, saplcomp_module.jmvm,
-# rtb.py en sapl2c.jmvm). Vanuit de repo-root.
+# The same steps as the worker's tools (tool_driver, tool_saplcomp_module,
+# tool_sapl2c), with the v2 programs in toolchain/build/. From the repo root.
 set -e
 cd "$(dirname "$0")/../.."
 
 U=websapl/engine/r2w
 SRC=experiments/sapl2c/wasm/r2w/nb_base.spp
-D=experiments/sapl2c/wasm/r2w
+[ -x ./runfast-big ] || make -s runfast-big
+bash toolchain/build.sh > /dev/null
 T=$(mktemp -d /tmp/r2w_nb_base.XXXXXX)
 trap 'rm -rf "$T"' EXIT
 
 mkdir -p "$U"
 
-# 1. Sapl+ -> Sapl
-printf '%s\n%s\n\n' "$SRC" "$T/nb_base_pre.cfp" | ./runfast preprocess/driver.jmvm > /dev/null
+# 1. Sapl+ -> Sapl (the v2 frontend, without typechecking)
+./runfast-big -q toolchain/build/spp_frontend.jvb -- "$SRC" -o "$T/nb_base_pre.cfp" --mode=notypecheck
 
-# 2. defs + retag + typedefs via saplcomp_module
-printf '%s\n%s\ndefs\n\n\n' "$T/nb_base_pre.cfp" "$U/nb_base.defs.txt" | ./runfast sapl_compiler/saplcomp_module.jmvm > /dev/null
-printf '%s\n%s\nretag\n\n\n' "$T/nb_base_pre.cfp" "$T/nb_base.retag.txt" | ./runfast sapl_compiler/saplcomp_module.jmvm > /dev/null
+# 2. defs and retag (the v2 core compiler); the typedefs are the ADT lines of the retag
+./runfast-big -q toolchain/build/core.jvb -- "$T/nb_base_pre.cfp" -o "$U/nb_base.defs.txt" --target=defs
+./runfast-big -q toolchain/build/core.jvb -- "$T/nb_base_pre.cfp" -o "$T/nb_base.retag.txt" --target=retag
 grep '^::' "$T/nb_base.retag.txt" | grep -v '^::__Char\b' > "$U/nb_base.typedefs.txt"
 
-# 3. .rtb -> .mk.wasm/.mk.json (CPS) en .mt.wasm/.mt.json (trampoline voor Safari)
-python3 "$D/rtb.py" encode "$T/nb_base.retag.txt" "$T/nb_base.rtb"
-printf '%s\n%s\n%s\n' "$T/nb_base.rtb" "$U/nb_base.mk.wasm" "$U/nb_base.mk.json" | ./runfast sapl_compiler/sapl2c.jmvm > /dev/null
-printf '%s\n%s\n%s\n' "$T/nb_base.rtb" "$U/nb_base.mt.wasm" "$U/nb_base.mt.json" | ./runfast sapl_compiler/sapl2c.jmvm > /dev/null
+# 3. retag -> .mk.wasm/.mk.json (CPS) and .mt.wasm/.mt.json (trampoline, for Safari)
+./runfast-big -q toolchain/build/codegen.jvb -- "$T/nb_base.retag.txt" -o "$U/nb_base.mk.wasm" --meta="$U/nb_base.mk.json" --mode=mt-mod
+./runfast-big -q toolchain/build/codegen.jvb -- "$T/nb_base.retag.txt" -o "$U/nb_base.mt.wasm" --meta="$U/nb_base.mt.json" --mode=mt-mod-tr
 
-# 4. Stempel voor sync_from_repo.js --check
+# 4. Stamp for sync_from_repo.js --check
 {
-  echo "# gemaakt door websapl/tools/build_r2w_nb_base.sh; niet met de hand bewerken"
+  echo "# made by websapl/tools/build_r2w_nb_base.sh; do not edit"
   node websapl/tools/sync_from_repo.js --r2w-nb-base-stempel
 } > "$U/nb_base.BRON.txt"
 
-echo "nb_base gebouwd in $U (mk: $(wc -c < "$U/nb_base.mk.wasm" | tr -d ' ') B, mt: $(wc -c < "$U/nb_base.mt.wasm" | tr -d ' ') B)"
+echo "nb_base built in $U (mk: $(wc -c < "$U/nb_base.mk.wasm" | tr -d ' ') B, mt: $(wc -c < "$U/nb_base.mt.wasm" | tr -d ' ') B)"
 # The prebuilt library modules (engine/r2w/libs/) belong to one nb_base.
 echo "nb_base changed: also run node websapl/tools/build_r2w_libs.js (prebuilt TOP libraries)"
