@@ -99,6 +99,7 @@ const ENTRIES = [
   // deterministic, see ensureToolchainBuild.
   { src: "toolchain/build/core.jvb", dst: "engine/core.jvb" },
   { src: "toolchain/build/spp_frontend.jvb", dst: "engine/spp_frontend.jvb" },
+  { src: "toolchain/build/codegen.jvb", dst: "engine/codegen.jvb" },   // the v2 Wasm generator for sapl2wasm.html
   // retag2wasm in de browser (sapl2wasm.html, 24 november 2026): de generator (sapl2c.cfp met
   // sapl2wasm.cfp; sapl2c.jmvm staat in git, de .jvb is afgeleid) en de lader. De runtime
   // (engine/r2w/rt.js, rt.wasm) is geen kopie maar met emcc gebouwd: zie checkR2wRuntime.

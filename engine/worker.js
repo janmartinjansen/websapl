@@ -1140,12 +1140,12 @@ async function runSaplcompModuleStage(moduleSource, stage, outPath, defsContents
  * last three space-separated). target "jvb-legacy" writes a .jvb; its text
  * (as the other routes give it) comes from takeJvbOutput.
  */
-async function runCoreStage(input, inPath, target, outPath, defsContents = [], typedefsContents = []) {
+async function runCoreStage(input, inPath, target, outPath, defsContents = [], typedefsContents = [], flags = "") {
   const defsPaths = defsContents.map((_, i) => `/tmp/deps/d${i}.defs.txt`);
   const typedefsPaths = typedefsContents.map((_, i) => `/tmp/deps/d${i}.typedefs.txt`);
   const toJvb = target === "jvb-legacy";
   const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
-  const stdinBuffer = `${inPath}\n${genPath}\n${target}\n\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
+  const stdinBuffer = `${inPath}\n${genPath}\n${target}\n${flags}\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
   let stdinIndex = 0;
   const compilerOutput = [];
   const instance = await createJMVMModule({
@@ -1979,14 +1979,17 @@ async function hsCells(source) {
 
 // == retag2wasm: Sapl naar WebAssembly in de browser (24 november 2026) =====
 // docs/2026-11-24_retag2wasm_in_websapl_plan.md, voor de pagina sapl2wasm.html.
-// gen1 (saplcomp.jvb) tot stage retag, dan de generator sapl2c.jvb (met
-// sapl2wasm.cfp) in een vers VM-exemplaar: retag -> .wasm + .json; dan
+// Since 5 December 2026 on Toolchain v2: core.jvb to Retag, then the v2
+// generator codegen.jvb (mode mk, mt or mt-tr) in a fresh VM instance: retag
+// -> .wasm + .json (the same .json as sapl2c, the .wasm a few bytes smaller).
+// Without core.jvb/codegen.jvb: gen1 (saplcomp.jvb) and sapl2c.jvb (with
+// sapl2wasm.cfp), as before. Then
 // WebAssembly.compile en draaien tegen de runtime (r2w/rt.js + rt.wasm, rt.h
 // van sapl2c via emcc) met r2w/r2w_laad.js. De generator kent geen try/catch
 // en geen float-literals (hij stopt met een melding); een programma dat te
 // diep gaat voor de stack van de browser geeft een RangeError (V8, JSC) of
 // InternalError (SpiderMonkey).
-let sapl2cBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
+let sapl2cBytecode = null, codegenBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
 
 // == Vaste URL's voor de bestanden van retag2wasm ==
 // De drie stempels (r2w/BRON.txt, nb_base.BRON.txt, tools.BRON.txt) noemen de
@@ -2052,14 +2055,16 @@ function r2wLoadRuntime() {
   return r2wRuntimePromise;
 }
 
-// runtime + de generator sapl2c.jvb (voor de JMVM-keten van sapl2wasm.html)
+// runtime + the generator (for the whole-program route of sapl2wasm.html):
+// codegen.jvb of Toolchain v2 when core.jvb is there, else sapl2c.jvb
 function r2wLoad() {
-  if (r2wRuntime && sapl2cBytecode) return Promise.resolve(r2wRuntime);
+  if (r2wRuntime && (codegenBytecode || sapl2cBytecode)) return Promise.resolve(r2wRuntime);
   if (r2wLoadPromise) return r2wLoadPromise;
   r2wLoadPromise = (async () => {
     try {
-      sapl2cBytecode = await fetchEngine("sapl2c");
-      if (!sapl2cBytecode) throw new Error("engine/sapl2c.jvb niet gevonden");
+      if (coreBytecode !== null) codegenBytecode = await fetchEngine("codegen");
+      if (!codegenBytecode) sapl2cBytecode = await fetchEngine("sapl2c");
+      if (!codegenBytecode && !sapl2cBytecode) throw new Error("engine/codegen.jvb and engine/sapl2c.jvb not found");
       return await r2wLoadRuntime();
     } catch (err) {
       r2wLoadPromise = null;
@@ -2089,16 +2094,24 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
   let flattened;
   try { flattened = await resolveImports(source, srcPath); }
   catch (err) { return { success: false, stage: "imports", message: err.message, ms }; }
-  // 1. gen1: bron -> retag
+  // 1. source -> retag: core.jvb (Toolchain v2), else gen1. ms.gen1 is the
+  // time of this step (the name from before v2; the page shows "→ Retag").
+  const v2 = codegenBytecode !== null;
   let t = performance.now();
-  const retag = await runCompilerStage(flattened, strictness ? "retag" : "retag_nostrict", "/tmp/r2w_prog.cfp_retag");
+  const retag = v2
+    ? await runCoreStage(flattened, "/tmp/r2w_prog.cfp", "retag", "/tmp/r2w_prog.retag.txt", [], [], strictness ? "" : "no-strict")
+    : await runCompilerStage(flattened, strictness ? "retag" : "retag_nostrict", "/tmp/r2w_prog.cfp_retag");
   ms.gen1 = Math.round(performance.now() - t);
   if (!retag.success) return { success: false, stage: "gen1", message: retag.output, ms };
-  // 2. de generator: retag -> .wasm + .json
+  // 2. the generator: retag -> .wasm + .json. codegen's modes: mk direct, mt
+  // own stack with tail calls (.k), mt-tr own stack with a trampoline (.t);
+  // stdin: input, output, meta, mode, ext (none). sapl2c: input, output, meta.
   t = performance.now();
   const uit = [];
   const doel = tramp ? "/uit.t.wasm" : cps ? "/uit.k.wasm" : "/uit.wasm";
-  const invoer = "/in.retag.txt\n" + doel + "\n/uit.json\n";
+  const invoer = v2
+    ? "/in.retag.txt\n" + doel + "\n/uit.json\n" + (tramp ? "mt-tr" : cps ? "mt" : "mk") + "\n\n"
+    : "/in.retag.txt\n" + doel + "\n/uit.json\n";
   let ip = 0;
   const vm = await createJMVMModule({
     noInitialRun: true,
@@ -2107,7 +2120,7 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
     stdout: (c) => uit.push(String.fromCharCode(c)),
     stderr: (c) => uit.push(String.fromCharCode(c))
   });
-  vm.FS.writeFile("/prog.jvb", sapl2cBytecode);
+  vm.FS.writeFile("/prog.jvb", v2 ? codegenBytecode : sapl2cBytecode);
   vm.FS.writeFile("/in.retag.txt", retag.content);
   try { vm.callMain(["/prog.jvb"]); } catch (_) {}
   let wasm = null, meta = null;

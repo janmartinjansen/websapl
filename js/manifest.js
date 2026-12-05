@@ -4387,7 +4387,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/index.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 821,
+                "size": 844,
                 "isBinary": false
               },
               {
@@ -4403,7 +4403,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mgrafischgraphicscfp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 2543,
+                "size": 2311,
                 "isBinary": false
               },
               {
@@ -4411,7 +4411,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mgrafischgraphicscfp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 30796,
+                "size": 26932,
                 "isBinary": true
               },
               {
@@ -4427,7 +4427,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mgrafischgraphicscfp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 23003,
+                "size": 11038,
                 "isBinary": false
               },
               {
@@ -4451,7 +4451,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibcsvspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1836,
+                "size": 1758,
                 "isBinary": false
               },
               {
@@ -4459,7 +4459,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibcsvspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 36508,
+                "size": 35748,
                 "isBinary": true
               },
               {
@@ -4467,7 +4467,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibcsvspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 744,
+                "size": 743,
                 "isBinary": false
               },
               {
@@ -4475,7 +4475,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibcsvspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 20793,
+                "size": 9753,
                 "isBinary": false
               },
               {
@@ -4483,7 +4483,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibcsvspp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 3070,
+                "size": 3075,
                 "isBinary": false
               },
               {
@@ -4499,7 +4499,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibdisplayspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1062,
+                "size": 1020,
                 "isBinary": false
               },
               {
@@ -4507,7 +4507,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibdisplayspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 16504,
+                "size": 16128,
                 "isBinary": true
               },
               {
@@ -4515,7 +4515,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibdisplayspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 476,
+                "size": 475,
                 "isBinary": false
               },
               {
@@ -4523,7 +4523,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibdisplayspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 10838,
+                "size": 4684,
                 "isBinary": false
               },
               {
@@ -4531,7 +4531,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibdisplayspp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1553,
+                "size": 1532,
                 "isBinary": false
               },
               {
@@ -4547,7 +4547,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mliblistspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1538,
+                "size": 1481,
                 "isBinary": false
               },
               {
@@ -4555,7 +4555,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mliblistspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 21996,
+                "size": 21420,
                 "isBinary": true
               },
               {
@@ -4563,7 +4563,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mliblistspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 396,
+                "size": 395,
                 "isBinary": false
               },
               {
@@ -4571,7 +4571,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mliblistspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 13786,
+                "size": 5686,
                 "isBinary": false
               },
               {
@@ -4595,7 +4595,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibplotspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1117,
+                "size": 1099,
                 "isBinary": false
               },
               {
@@ -4603,7 +4603,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibplotspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 23194,
+                "size": 22178,
                 "isBinary": true
               },
               {
@@ -4611,7 +4611,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibplotspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 390,
+                "size": 389,
                 "isBinary": false
               },
               {
@@ -4619,7 +4619,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibplotspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 13772,
+                "size": 7041,
                 "isBinary": false
               },
               {
@@ -4627,7 +4627,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibplotspp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1600,
+                "size": 1582,
                 "isBinary": false
               },
               {
@@ -4643,7 +4643,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibshapespp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1967,
+                "size": 1918,
                 "isBinary": false
               },
               {
@@ -4651,7 +4651,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibshapespp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 59800,
+                "size": 59120,
                 "isBinary": true
               },
               {
@@ -4659,7 +4659,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibshapespp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 803,
+                "size": 802,
                 "isBinary": false
               },
               {
@@ -4667,7 +4667,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibshapespp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 25375,
+                "size": 13290,
                 "isBinary": false
               },
               {
@@ -4691,7 +4691,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibstatsspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1450,
+                "size": 1483,
                 "isBinary": false
               },
               {
@@ -4699,7 +4699,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibstatsspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 22028,
+                "size": 21916,
                 "isBinary": true
               },
               {
@@ -4707,7 +4707,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibstatsspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 392,
+                "size": 391,
                 "isBinary": false
               },
               {
@@ -4715,7 +4715,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibstatsspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 14605,
+                "size": 6195,
                 "isBinary": false
               },
               {
@@ -4723,7 +4723,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibstatsspp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1826,
+                "size": 1807,
                 "isBinary": false
               },
               {
@@ -4739,7 +4739,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibtextspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 1901,
+                "size": 1842,
                 "isBinary": false
               },
               {
@@ -4747,7 +4747,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibtextspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 30784,
+                "size": 31088,
                 "isBinary": true
               },
               {
@@ -4755,7 +4755,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibtextspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 712,
+                "size": 711,
                 "isBinary": false
               },
               {
@@ -4763,7 +4763,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibtextspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 21566,
+                "size": 8133,
                 "isBinary": false
               },
               {
@@ -4771,7 +4771,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibtextspp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 3012,
+                "size": 2993,
                 "isBinary": false
               },
               {
@@ -4787,7 +4787,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibwaardenspp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 681,
+                "size": 624,
                 "isBinary": false
               },
               {
@@ -4795,7 +4795,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibwaardenspp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 13484,
+                "size": 12748,
                 "isBinary": true
               },
               {
@@ -4803,7 +4803,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibwaardenspp.names.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 156,
+                "size": 155,
                 "isBinary": false
               },
               {
@@ -4811,7 +4811,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mlibwaardenspp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 8114,
+                "size": 3157,
                 "isBinary": false
               },
               {
@@ -4835,7 +4835,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 16212,
+                "size": 18351,
                 "isBinary": false
               },
               {
@@ -4843,7 +4843,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 213724,
+                "size": 226716,
                 "isBinary": true
               },
               {
@@ -4859,7 +4859,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 205328,
+                "size": 119715,
                 "isBinary": false
               },
               {
@@ -4867,7 +4867,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mmicrohaskellhlitehpreludespp.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 27474,
+                "size": 27067,
                 "isBinary": false
               },
               {
@@ -4883,7 +4883,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/nbglue.defs.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 2623,
+                "size": 2549,
                 "isBinary": false
               },
               {
@@ -4891,7 +4891,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/nbglue.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 67268,
+                "size": 67476,
                 "isBinary": true
               },
               {
@@ -4899,7 +4899,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/nbglue.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 34721,
+                "size": 18403,
                 "isBinary": false
               },
               {
@@ -4907,7 +4907,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/prelude.schemes.txt",
                 "type": "file",
                 "ext": ".txt",
-                "size": 3166,
+                "size": 3031,
                 "isBinary": false
               }
             ],
@@ -4939,7 +4939,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/prelude/prelude.pp.cfp",
                 "type": "file",
                 "ext": ".cfp",
-                "size": 16295,
+                "size": 8921,
                 "isBinary": false
               }
             ],
@@ -4950,7 +4950,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jmvm",
             "type": "file",
             "ext": ".jmvm",
-            "size": 8300723,
+            "size": 3226947,
             "isBinary": false
           },
           {
@@ -4958,7 +4958,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jvb",
             "type": "file",
             "ext": ".jvb",
-            "size": 3082608,
+            "size": 2712008,
             "isBinary": true
           }
         ],
@@ -5708,7 +5708,7 @@ window.WEBSAPL_TREE = [
     "path": "sapl2wasm.html",
     "type": "file",
     "ext": ".html",
-    "size": 27688,
+    "size": 27725,
     "isBinary": false
   },
   {
