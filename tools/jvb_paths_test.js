@@ -4,7 +4,7 @@
 // tekst die alleen als tekst bestaat gaat door jmvm2jvb (tool-wasm). In Node,
 // zonder browser; vergelijkt met de native compilers.
 //
-//   node websapl/tools/jvb_paths_test.js            (vanuit de repo-root; eerst make runfast)
+//   node websapl/tools/jvb_paths_test.js            (vanuit de repo-root; eerst make runfast jvb2jmvm)
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
@@ -40,9 +40,15 @@ function check(name, ok, detail) {
     const c = await call({ type: "COMPILE", source: src, path: `/workspace/${b}.cfp`, stages: ["jmvm"], strictness: strict });
     const f = c.success && c.files.find((x) => x.stage === "jmvm");
     fs.writeFileSync(path.join(tmp, `${b}.cfp`), src);
+    // Since 5 December 2026 both sides use Toolchain v2 (core.jvb). The
+    // worker's text is jvb2jmvm of its .jvb; v2's own text writer (./compile
+    // to .jmvm) lays the same code out more compactly, so the reference is
+    // jvb2jmvm of native ./compile --emit=jvb.
+    native(["compile", path.join(tmp, `${b}.cfp`), "--notypecheck", "--emit=jvb"].concat(strict ? [] : ["--nostrict"]));
+    native(["jvb2jmvm", path.join(tmp, `${b}.jvb`), path.join(tmp, `${b}.ref.jmvm`)]);
     native(["compile", path.join(tmp, `${b}.cfp`), "--notypecheck"].concat(strict ? [] : ["--nostrict"]));
-    const ref = fs.readFileSync(path.join(tmp, `${b}.jmvm`), "utf8");
-    check(`${name}: tekst gelijk aan native gen1`, !!f && f.content === ref, f ? `lengte ${f.content.length} tegen ${ref.length}` : c.stderr || c.error);
+    const ref = fs.readFileSync(path.join(tmp, `${b}.ref.jmvm`), "utf8");
+    check(`${name}: tekst gelijk aan native (v2)`, !!f && f.content === ref, f ? `lengte ${f.content.length} tegen ${ref.length}` : c.stderr || c.error);
     if (!f) continue;
     const r = await call({ type: "RUN", contentOrPath: f.content, isPath: false, stdin: "" });
     const want = banner(native(["runfast", path.join(tmp, `${b}.jmvm`)], ""));
@@ -50,6 +56,27 @@ function check(name, ok, detail) {
     // (String.fromCharCode per byte); native is UTF-8 (⟨ in tests/dynamics).
     const got = banner(Buffer.from(r.output, "latin1").toString("utf8"));
     check(`${name}: uitvoer gelijk aan native (${r.metrics.res})`, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got).slice(0, 200)} tegen ${JSON.stringify(want).slice(0, 200)}`);
+  }
+
+  // 2b. Sapl+ (.spp): PREPROCESS (spp_frontend.jvb, Toolchain v2) + COMPILE
+  // + RUN in the worker gives the same output as native ./compile-spp.
+  // (prolog/parsetest import benchmarks_saplplus/prologlib.spp, a path that
+  // exists only under websapl/, so native ./compile-spp cannot build them.)
+  for (const rel of ["benchmarks_saplplus/queens.spp", "benchmarks_saplplus/primes.spp",
+      "benchmarks_saplplus/eval.spp", "sapl_plus_demo_en/sapl_plus_showcase.spp"]) {
+    const b = path.basename(rel, ".spp");
+    const src = fs.readFileSync(path.join(repo, "websapl", rel), "utf8");
+    const pp = await call({ type: "PREPROCESS", source: src, path: `/workspace/${b}.spp` });
+    const cfp = pp.success && pp.files[0].content;
+    const c = cfp && await call({ type: "COMPILE", source: cfp, path: `/workspace/${b}.cfp`, stages: ["jmvm"], strictness: true });
+    const f = c && c.success && c.files.find((x) => x.stage === "jmvm");
+    if (!f) { check(`${rel}: preprocess + compile in the worker`, false, (pp.stdout || "") + (c ? c.stderr || c.error : "")); continue; }
+    const r = await call({ type: "RUN", contentOrPath: f.content, isPath: false, stdin: "" });
+    fs.writeFileSync(path.join(tmp, `${b}.spp`), src);
+    native(["compile-spp", path.join(tmp, `${b}.spp`), "--notypecheck"]);
+    const want = banner(native(["runfast", path.join(tmp, `${b}.jmvm`)], ""));
+    const got = banner(Buffer.from(r.output, "latin1").toString("utf8"));
+    check(`${rel}: output equal to native ./compile-spp (${r.metrics.res})`, JSON.stringify(got) === JSON.stringify(want), `${JSON.stringify(got).slice(0, 200)} tegen ${JSON.stringify(want).slice(0, 200)}`);
   }
 
   // 3. Tekst die alleen als tekst bestaat (een bewerkt .jmvm-tabblad): jmvm2jvb.

@@ -2057,7 +2057,7 @@ window.WEBSAPL_TREE = [
         "path": "docs/haskell_lite_guide.md",
         "type": "file",
         "ext": ".md",
-        "size": 18759,
+        "size": 18826,
         "isBinary": false
       },
       {
@@ -2393,7 +2393,7 @@ window.WEBSAPL_TREE = [
         "path": "factsheets/haskell_lite.html",
         "type": "file",
         "ext": ".html",
-        "size": 33079,
+        "size": 33363,
         "isBinary": false
       },
       {
@@ -2473,7 +2473,7 @@ window.WEBSAPL_TREE = [
         "path": "factsheets/sapl_jmvm_clean_haskell_factsheet.html",
         "type": "file",
         "ext": ".html",
-        "size": 109628,
+        "size": 110055,
         "isBinary": false
       },
       {
@@ -3249,7 +3249,7 @@ window.WEBSAPL_TREE = [
         "path": "hlite/hs2spp.jvb",
         "type": "file",
         "ext": ".jvb",
-        "size": 1335128,
+        "size": 1364632,
         "isBinary": true
       }
     ],

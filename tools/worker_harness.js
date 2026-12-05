@@ -6,6 +6,11 @@
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+// Node 26 sometimes hangs in process.exit: it waits for a V8 worker thread
+// stuck in the concurrent baseline compiler (Sparkplug), a deadlock at
+// shutdown. Seen 5 December 2026 in notebook_nb_test.js (all checks passed,
+// then no exit). Compiling baseline code on the main thread avoids it.
+require("v8").setFlagsFromString("--no-concurrent-sparkplug");
 
 const repo = path.resolve(__dirname, "..", "..");
 const engineDir = path.join(repo, "websapl", "engine");

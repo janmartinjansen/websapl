@@ -94,6 +94,11 @@ const ENTRIES = [
   { src: "sapl_compiler/saplcomp.jvb", dst: "engine/saplcomp.jvb" },   // het binaire laadformaat (laadformaat/)
   { src: "sapl_compiler/saplcomp_module.jmvm", dst: "engine/saplcomp_module.jmvm" },
   { src: "sapl_compiler/saplcomp_module.jvb", dst: "engine/saplcomp_module.jvb" },   // het binaire laadformaat (laadformaat/)
+  // Toolchain v2 (the bytecode stage and .spp preprocessing in the worker).
+  // toolchain/build/ is not in git: it is built from toolchain/seed/ and is
+  // deterministic, see ensureToolchainBuild.
+  { src: "toolchain/build/core.jvb", dst: "engine/core.jvb" },
+  { src: "toolchain/build/spp_frontend.jvb", dst: "engine/spp_frontend.jvb" },
   // retag2wasm in de browser (sapl2wasm.html, 24 november 2026): de generator (sapl2c.cfp met
   // sapl2wasm.cfp; sapl2c.jmvm staat in git, de .jvb is afgeleid) en de lader. De runtime
   // (engine/r2w/rt.js, rt.wasm) is geen kopie maar met emcc gebouwd: zie checkR2wRuntime.
@@ -388,6 +393,7 @@ function jvbHash(buf) {
 // .jvb geschreven door de REPL zelf) heeft geen .jmvm ernaast en dus geen
 // SRC-sectie: daar valt niets te controleren.
 function checkJvbSource(src) {
+  if (src.startsWith("toolchain/build/")) return;   // no .jmvm: see ensureToolchainBuild
   const jvb = fs.readFileSync(path.join(REPO, src));
   const jmvmPath = path.join(REPO, src.replace(/\.jvb$/, ".jmvm"));
   if (src.startsWith("repl_sapl/build/modules/") && !fs.existsSync(jmvmPath)) return;
@@ -420,7 +426,35 @@ function ensureJvb(src) {
   console.log(`gemaakt   ${src}  (uit ${path.relative(REPO, jmvmPath)}, afgeleid)`);
 }
 
+// toolchain/build/ (Toolchain v2) is not in git; like ./compile, build it
+// (bash toolchain/build.sh --no-check, from the committed seed) when it is
+// missing or older than a .spp/.jvb under toolchain/. The build is
+// deterministic, so the copies in WebSapl match any fresh build.
+let toolchainChecked = false;
+function ensureToolchainBuild() {
+  if (toolchainChecked) return;
+  toolchainChecked = true;
+  const core = path.join(REPO, "toolchain/build/core.jvb");
+  let stale = !fs.existsSync(core);
+  if (!stale) {
+    const t = fs.statSync(core).mtimeMs;
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const f = path.join(d, e.name);
+        if (e.isDirectory()) { if (e.name !== "build") walk(f); }
+        else if (/\.(spp|jvb)$/.test(e.name) && fs.statSync(f).mtimeMs > t) stale = true;
+      }
+    };
+    walk(path.join(REPO, "toolchain"));
+  }
+  if (!stale) return;
+  const r = require("child_process").spawnSync("bash", ["toolchain/build.sh", "--no-check"], { cwd: REPO, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`toolchain/build.sh failed:\n${r.stderr}`);
+  console.log("built     toolchain/build/ (bash toolchain/build.sh --no-check)");
+}
+
 function expected(entry) {
+  if (entry.src.startsWith("toolchain/build/")) ensureToolchainBuild();
   if (entry.src.endsWith(".jvb")) { ensureJvb(entry.src); checkJvbSource(entry.src); }
   const buf = fs.readFileSync(path.join(REPO, entry.src));
   if (!entry.rewrite) return buf;

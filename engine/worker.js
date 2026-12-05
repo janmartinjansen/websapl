@@ -43,7 +43,15 @@ let retaglinkBytecode = null;
 // VFS staat; de VM herkent het formaat aan de extensie.
 const enginePath = { saplcomp: "/saplcomp.jvb", retagcomp: "/retagcomp.jvb", driver: "/driver.jvb",
   lamlift: "/lamlift.jvb", typecheck: "/typecheck.jvb", saplcomp_module: "/saplcomp_module.jvb",
-  retaglink: "/retaglink.jvb" };
+  retaglink: "/retaglink.jvb", core: "/core.jvb", spp_frontend: "/spp_frontend.jvb" };
+// Toolchain v2 (toolchain/, since 5 December 2026 also behind ./compile and
+// ./compile-spp): core.jvb generates the bytecode (stage "jmvm") and
+// spp_frontend.jvb preprocesses .spp, both through their stdin protocol. The
+// intermediate stages, the type warnings, the REPL and the module build still
+// use the legacy tools. Without these two files the worker falls back to gen1
+// and driver.jvb, as before.
+let coreBytecode = null;
+let sppFrontendBytecode = null;
 // Alleen een echt .jvb-bestand (begint met "JVB0"): een server die voor een
 // ontbrekend bestand een HTML-pagina teruggeeft, mag geen .jvb opleveren.
 function isJvb(bytes) {
@@ -363,6 +371,9 @@ async function initEngineJmvm(data) {
     retaglinkBytecode = await fetchEngine("retaglink");
   }
 
+  coreBytecode = data.coreBase64 ? await asJvb(base64ToUint8Array(data.coreBase64)) : await fetchEngine("core");
+  sppFrontendBytecode = data.sppFrontendBase64 ? await asJvb(base64ToUint8Array(data.sppFrontendBase64)) : await fetchEngine("spp_frontend");
+
   jmvmModule = await createJMVMModule({
     noInitialRun: true,
     locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM + "?v=" + Date.now() : (prefix || "") + p)
@@ -463,8 +474,15 @@ async function runCompilerStage(flattenedSource, stageFlag, outPath) {
   const toJvb = stageFlag === "jmvm" || stageFlag === "jmvm_nostrict";
   const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
   const genFlag = toJvb ? stageFlag.replace("jmvm", "jvb") : stageFlag;
+  // The bytecode comes from Toolchain v2 (core.jvb), like ./compile; the
+  // target jvb-legacy keeps the "res:" line. Stdin: input, output, target,
+  // flags, and three empty lines (no external defs/typedefs/CAFs).
+  const v2 = toJvb && coreBytecode !== null;
+  const compiler = v2 ? enginePath.core : enginePath.saplcomp;
   let compilerOutput = [];
-  let stdinBuffer = `/tmp/in.cfp\n${genPath}\n${genFlag}\n`.split("");
+  let stdinBuffer = (v2
+    ? `/tmp/in.cfp\n${genPath}\njvb-legacy\n${stageFlag === "jmvm_nostrict" ? "no-strict" : ""}\n\n\n\n`
+    : `/tmp/in.cfp\n${genPath}\n${genFlag}\n`).split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -485,7 +503,7 @@ async function runCompilerStage(flattenedSource, stageFlag, outPath) {
   });
 
   // Mount files
-  instance.FS.writeFile(enginePath.saplcomp, saplcompBytecode);
+  instance.FS.writeFile(compiler, v2 ? coreBytecode : saplcompBytecode);
   instance.FS.writeFile("/tmp/in.cfp", flattenedSource);
 
   // Ensure output dir exists
@@ -497,7 +515,7 @@ async function runCompilerStage(flattenedSource, stageFlag, outPath) {
   } catch (_) {}
 
   try {
-    instance.callMain([enginePath.saplcomp]);
+    instance.callMain([compiler]);
   } catch (e) {
     // normal VM exit throws in Emscripten
   }
@@ -761,14 +779,18 @@ function mkdirsFor(fs, filePath) {
 // REPL-turn geeft er een mee.
 async function preprocessSpp(source, srcPath, tag = "") {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
-  if (!driverBytecode) throw new Error("Sapl+ preprocessor (driver.jmvm) kon niet geladen worden.");
+  // An ordinary .spp goes through the v2 frontend (spp_frontend.jvb, mode
+  // "full", as ./compile-spp); a REPL turn (with a tag) keeps driver.jvb.
+  const v2 = tag === "" && sppFrontendBytecode !== null;
+  if (!v2 && !driverBytecode) throw new Error("Sapl+ preprocessor (driver.jmvm) kon niet geladen worden.");
+  const preprocessor = v2 ? enginePath.spp_frontend : enginePath.driver;
 
   const startTime = performance.now();
   const baseName = srcPath.split("/").pop().replace(/\.spp$/, "");
   const outPath = `/tmp/${baseName}.cfp`;
 
   let compilerOutput = [];
-  let stdinBuffer = `/tmp/in.spp\n${outPath}\n${tag}\n`.split("");
+  let stdinBuffer = (v2 ? `/tmp/in.spp\n${outPath}\nfull\n\n\n` : `/tmp/in.spp\n${outPath}\n${tag}\n`).split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -788,7 +810,7 @@ async function preprocessSpp(source, srcPath, tag = "") {
     }
   });
 
-  instance.FS.writeFile(enginePath.driver, driverBytecode);
+  instance.FS.writeFile(preprocessor, v2 ? sppFrontendBytecode : driverBytecode);
 
   // Mount every #import dependency at the SAME repo-root-relative path
   // driver.jmvm's own expandImports (preprocess/importexpand.cfp) will
@@ -812,7 +834,7 @@ async function preprocessSpp(source, srcPath, tag = "") {
   instance.FS.writeFile("/tmp/in.spp", source);
 
   try {
-    instance.callMain([enginePath.driver]);
+    instance.callMain([preprocessor]);
   } catch (e) {
     // normal VM exit throws in Emscripten
   }
@@ -1112,6 +1134,46 @@ async function runSaplcompModuleStage(moduleSource, stage, outPath, defsContents
 }
 
 /**
+ * Toolchain v2 (core.jvb) on one input: a module (.cfp) against the
+ * defs/typedefs of its dependencies, or linked Retag text. Stdin protocol:
+ * input, output, target, flags, defs paths, typedefs paths, CAF paths (the
+ * last three space-separated). target "jvb-legacy" writes a .jvb; its text
+ * (as the other routes give it) comes from takeJvbOutput.
+ */
+async function runCoreStage(input, inPath, target, outPath, defsContents = [], typedefsContents = []) {
+  const defsPaths = defsContents.map((_, i) => `/tmp/deps/d${i}.defs.txt`);
+  const typedefsPaths = typedefsContents.map((_, i) => `/tmp/deps/d${i}.typedefs.txt`);
+  const toJvb = target === "jvb-legacy";
+  const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
+  const stdinBuffer = `${inPath}\n${genPath}\n${target}\n\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
+  let stdinIndex = 0;
+  const compilerOutput = [];
+  const instance = await createJMVMModule({
+    noInitialRun: true,
+    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
+    stdin: () => (stdinIndex < stdinBuffer.length ? stdinBuffer[stdinIndex++].charCodeAt(0) : null),
+    stdout: (c) => compilerOutput.push(String.fromCharCode(c)),
+    stderr: (c) => compilerOutput.push(String.fromCharCode(c))
+  });
+  instance.FS.writeFile(enginePath.core, coreBytecode);
+  mkdirsFor(instance.FS, inPath);
+  instance.FS.writeFile(inPath, input);
+  mkdirsFor(instance.FS, "/tmp/deps/x");
+  defsContents.forEach((c, i) => instance.FS.writeFile(defsPaths[i], c));
+  typedefsContents.forEach((c, i) => instance.FS.writeFile(typedefsPaths[i], c));
+  mkdirsFor(instance.FS, genPath);
+  try {
+    instance.callMain([enginePath.core]);
+  } catch (e) {
+    // normal VM exit throws in Emscripten
+  }
+  const outExists = instance.FS.analyzePath(genPath).exists;
+  let content = "";
+  if (outExists) content = toJvb ? await takeJvbOutput(instance, genPath, outPath) : instance.FS.readFile(genPath, { encoding: "utf8" });
+  return { success: outExists, content, output: compilerOutput.join("") };
+}
+
+/**
  * Meerdere modules' retag-tekst linken+snoeien vanaf een entry-functie
  * (retaglink.jmvm's 3-regelige stdin-protocol: bestanden spatie-
  * gescheiden, doelbestand, entry-naam).
@@ -1245,16 +1307,27 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
     // een externe naam zonder argumenten (bv. een CAF uit een andere module)
     // een onbekende variabele ("findArgStrict: unknown variable"). Zelfde
     // fix als build_modules.py, 5 oktober 2026; test: tools/modules_test.js.
-    const defsRes = depMods.length
+    // With Toolchain v2 (core.jvb) the defs, typedefs and Retag of each
+    // module come from core; linking stays with retaglink (v2 has no linker
+    // on Retag level), and core compiles the linked Retag below.
+    const v2 = coreBytecode !== null;
+    const modIn = `/tmp/mods/${i}.in.cfp`;
+    const defsRes = v2
+      ? await runCoreStage(src, modIn, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents)
+      : depMods.length
       ? await runSaplcompModuleStage(src, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents)
       : await runCompilerStage(src, "defs", `/tmp/mods/${i}.defs.txt`);
     if (!defsRes.success) throw new Error(`defs-extractie mislukt voor ${mod}:\n${defsRes.output}`);
     defsCache[mod] = defsRes.content;
 
-    const typedefsRes = await runCompilerStage(src, "typedefs", `/tmp/mods/${i}.typedefs.txt`);
+    const typedefsRes = v2
+      ? await runCoreStage(src, modIn, "typedefs", `/tmp/mods/${i}.typedefs.txt`)
+      : await runCompilerStage(src, "typedefs", `/tmp/mods/${i}.typedefs.txt`);
     if (!typedefsRes.success) throw new Error(`typedefs-extractie mislukt voor ${mod}:\n${typedefsRes.output}`);
     typedefsCache[mod] = typedefsRes.content;
-    const retagRes = await runSaplcompModuleStage(src, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents);
+    const retagRes = v2
+      ? await runCoreStage(src, modIn, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents)
+      : await runSaplcompModuleStage(src, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents);
     log += retagRes.output;
     if (!retagRes.success) throw new Error(`retag-compilatie mislukt voor ${mod}:\n${retagRes.output}`);
     retagCache[mod] = retagRes.content;
@@ -1266,7 +1339,9 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
   log += linkRes.output;
   if (!linkRes.success) throw new Error(`linken mislukt:\n${linkRes.output}`);
 
-  const compRes = await runRetagCompStage(linkRes.content, outPath);
+  const compRes = coreBytecode !== null
+    ? await runCoreStage(linkRes.content, "/tmp/linked.retag.txt", "jvb-legacy", outPath)
+    : await runRetagCompStage(linkRes.content, outPath);
   if (!compRes.success) throw new Error(`retagcomp mislukt:\n${compRes.output}`);
   log += `build_modules: klaar -- ${outPath}\n`;
 
