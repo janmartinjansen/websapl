@@ -1,6 +1,6 @@
 // Het rekenproces (fase 3, stap 2 van docs/2026-10-28_fase3_code_verhuizen_plan.md)
 // in de browser: notebooks/rekenen_op_server.spp in headless Chrome, tegen
-// server/rekenen/host.js --code. De cel stuurt R.bron (de pagina vult de
+// server/rekenen/host.js --code. De cel stuurt R.source (de pagina vult de
 // definitiecellen in), klikken laat fib 27 op het rekenproces uitrekenen.
 // Dan een gewijzigde definitie die niet opnieuw is uitgevoerd: het
 // rekenproces krijgt (na opnieuw verbinden) de nieuwe tekst, de cel pakt nog
@@ -56,9 +56,9 @@ async function pagina(wsUrl) {
   // geëscapet: door het rekenproces en door de pagina voor :nbmsg).
   const nbTekst = fs.readFileSync(path.join(repo, "notebooks", "rekenen_op_server.spp"), "utf8")
     .replace("ws://localhost:8091/", `ws://localhost:${HOST_PORT}/`)
-    .replace('import "lib/text.spp" as T', 'import "lib/text.spp" as T\nimport "lib/verbinding.spp" as V\n\nlastig n = strappend (V.vanTekens (Cons \'r\' (Cons 10 (Cons \'s\' (Cons 9 (Cons 92 (Cons \'t\' Nil))))))) (strappend " é " (T.showInt n))')
-    .replace("  (_ -> D.Reply m [])\n\nontvang", '  (D.Key k -> D.Reply "bezig" [R.reken "tekst" (lastig 7)])\n  (_ -> D.Reply m [])\n\nontvang')
-    .replace("  (R.Uitkomst id t -> ", '  (R.Uitkomst id t -> if (id == "tekst") (strappend "tekst:" (unpack t)) (')
+    .replace('import "lib/text.spp" as T', 'import "lib/text.spp" as T\nimport "lib/connection.spp" as V\n\nlastig n = strappend (V.fromChars (Cons \'r\' (Cons 10 (Cons \'s\' (Cons 9 (Cons 92 (Cons \'t\' Nil))))))) (strappend " é " (T.showInt n))')
+    .replace("  (_ -> D.Reply m [])\n\nontvang", '  (D.Key k -> D.Reply "bezig" [R.compute "tekst" (lastig 7)])\n  (_ -> D.Reply m [])\n\nontvang')
+    .replace("  (R.Result id t -> ", '  (R.Result id t -> if (id == "tekst") (strappend "tekst:" (unpack t)) (')
     .replace('(T.showInt (unpack t)))', '(T.showInt (unpack t))))');
   for (const f of NB_FILES) fs.writeFileSync(f, nbTekst);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "nbreken-"));
@@ -84,7 +84,7 @@ async function pagina(wsUrl) {
     // Het rekenproces krijgt een andere fib dan de cel heeft (zoals na een
     // gewijzigde cel die bij de client niet opnieuw is uitgevoerd): de
     // uitgaande bron aanpassen en de verbinding verbreken; na het opnieuw
-    // verbinden stuurt de cel R.bron opnieuw.
+    // verbinden stuurt de cel R.source opnieuw.
     const gewijzigd = await A.ev(`(() => {
       const send = WebSocket.prototype.send;
       WebSocket.prototype.send = function (d) {
@@ -97,7 +97,7 @@ async function pagina(wsUrl) {
     check("een andere fib voor het rekenproces, verbinding verbroken", gewijzigd === true);
     check("opnieuw verbonden, de nieuwe bron is gecompileerd", await A.waitFor(`/klaar: klik/.test(${BEELD})`, 30000), await A.beeld());
     await A.ev(klik);
-    check("klik: een fout over fib/taak, geen verkeerde uitkomst", await A.waitFor(`/fout: .*anders dan toen/.test(${BEELD})`, 30000) && !/fib 27 = /.test(await A.beeld()), await A.beeld());
+    check("klik: een fout over fib/taak, geen verkeerde uitkomst", await A.waitFor(`/fout: .*differs from when/.test(${BEELD})`, 30000) && !/fib 27 = /.test(await A.beeld()), await A.beeld());
     console.log(`      ${await A.beeld()}`);
     A.ws.close();
   } catch (e) {

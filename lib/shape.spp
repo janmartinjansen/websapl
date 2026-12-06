@@ -1,21 +1,21 @@
-// lib/shape.spp -- de vorm van een waarde tijdens het draaien (15 oktober 2026).
-// Plan: docs/2026-10-15_notebook_integraal_plan.md, fase A.
+// lib/shape.spp -- the shape of a value at run time (15 October 2026).
+// Plan: docs/2026-10-15_notebook_integraal_plan.md, phase A.
 //
-// Gebruik:  import "lib/shape.spp" as Sh
-//           ::Klant = { !naam : String, !lid : Bool }
-//           Sh.ofCon Klant                -- TRec "Klant" [Field "naam" TStr, Field "lid" TBool]
-//           Sh.ofValue (Klant "Jan" True) -- idem, via de constructor van de waarde
-//           Sh.showAs (Sh.ofCon Klant) k  -- tonen volgens de vorm (een Bool als True)
-//           Sh.make Klant ["Jan", True]   -- een record uit een lijst velden
+// Use:  import "lib/shape.spp" as Sh
+//       ::Customer = { !name : String, !member : Bool }
+//       Sh.ofCon Customer                -- TRec "Customer" [Field "name" TStr, Field "member" TBool]
+//       Sh.ofValue (Customer "Jan" True) -- the same, through the constructor of the value
+//       Sh.showAs (Sh.ofCon Customer) k  -- show by the shape (a Bool as True)
+//       Sh.make Customer ["Jan", True]   -- a record from a list of fields
 //
-// De vorm van een record komt uit `__fields_<Naam>`, dat de preprocessor bij
-// elk record maakt (preprocess/records.cfp), en wordt met `lookup` gevonden.
-// Een somtype (23 oktober 2026) wordt TSum, met per constructor een Alt; de
-// constructors geeft de VM (lookup "@meta:type:<naam>"), de veldtypen van een
-// getypeerde ADT (fase D2) `__alts_<Type>` (preprocess/records.cfp). Een
-// ongetypeerd veld is TUnknown "". Een Bool
-// heeft geen eigen tag in de VM (True is 1), dus alleen de vorm weet dat een
-// veld een Bool is.
+// The shape of a record comes from `__fields_<Name>`, which the preprocessor
+// makes for every record (preprocess/records.cfp), and is found with
+// `lookup`. A sum type (23 October 2026) becomes TSum, with an Alt per
+// constructor; the VM gives the constructors (lookup "@meta:type:<name>"),
+// `__alts_<Type>` (preprocess/records.cfp) the field types of a typed ADT
+// (phase D2). An untyped field is TUnknown "". A Bool
+// has no tag of its own in the VM (True is 1), so only the shape knows that a
+// field is a Bool.
 module Shape
 import "lib/text.spp" as T
 
@@ -23,21 +23,21 @@ import "lib/text.spp" as T
 
 ::Ty = TInt | TFloat | TStr | TBool | TChar | TList !elem | TRec !name fields | TSum !name alts | TUnknown !name
 
-// Een constructor van een somtype; alts van een TSum is lui, zoals fields.
+// A constructor of a sum type; alts of a TSum is lazy, like fields.
 ::Alt = Alt !name fields
 
-// fields van een TRec is lui: een record mag (via een lijst) naar zichzelf verwijzen.
+// fields of a TRec is lazy: a record may refer to itself (through a list).
 ::Field = Field !name !ty
 
-// == Een vorm vinden ==========================================================
+// == Finding a shape =========================================================
 
-// Uit de constructor van een record (`Klant`, een functiewaarde): funcName
-// geeft "__con_Klant".
+// From the constructor of a record (`Customer`, a function value): funcName
+// gives "__con_Customer".
 ofCon c = ofName (conName (funcName c))
 
 conName s = if (T.startsWith "__con_" s) (T.drop 6 s) s
 
-// Uit een waarde.
+// From a value.
 ofValue v = ofValueTid v (typeId v)
 
 ofValueTid v tid =
@@ -47,22 +47,22 @@ ofValueTid v tid =
   (if (tid == 3) TStr
   (if (tid == 0 - 1) TChar (TUnknown "")))))
 
-// Een record heet als zijn constructor; een somtype zoeken we op type-id.
+// A record is named after its constructor; a sum type is looked up by type id.
 ofAdtValue con tid = if (typeId (lookup (fieldsName con)) == 4) (ofName con) (ofTypeInfo con (T.split '\t' (lookup (T.append "@meta:type:" (T.showInt tid)))))
 
-// Een record of somtype op naam; anders TUnknown.
+// A record or sum type by name; otherwise TUnknown.
 ofName name = ofNameH name (lookup (fieldsName name))
 
-// De naam van de veldtabel. Bij een record uit een module heet de
-// constructor `Module__Naam` en de tabel `module____fields_Naam`
-// (preprocess/modules.cfp; zoals nbFieldsName in lib/notebook_glue.cfp).
-// Tot 26 oktober 2026 werd alleen `__fields_<Naam>` gezocht, en was een
-// record uit een module voor Sh.input een onbekende vorm.
+// The name of the field table. For a record from a module the constructor
+// is called `Module__Name` and the table `module____fields_Name`
+// (preprocess/modules.cfp; like nbFieldsName in lib/notebook_glue.cfp).
+// Until 26 October 2026 only `__fields_<Name>` was looked for, and a record
+// from a module was an unknown shape for Sh.input.
 fieldsName name = if (typeId (lookup (T.append "__fields_" name)) == 4) (T.append "__fields_" name) (fieldsMod name (lastSep name (strlen name - 2)))
 
 fieldsMod name !i = if (i <= 0) (T.append "__fields_" name) (T.concat [lowerFirst (T.slice 0 i name), "____fields_", T.slice (i + 2) (strlen name - i - 2) name])
 
-// De plek van de laatste "__" in s (zoekend vanaf i omlaag), of -1.
+// The position of the last "__" in s (searching down from i), or -1.
 lastSep s !i = if (i < 1) (0 - 1) (if ((strat i s == '_') /\ (strat (i + 1) s == '_')) i (lastSep s (i - 1)))
 
 lowerFirst s = if (strlen s == 0) s (T.append (T.fromChar (lowerC (strat 0 s))) (T.slice 1 (strlen s - 1) s))
@@ -71,7 +71,7 @@ lowerC c = if ((c >= 'A') /\ (c <= 'Z')) (c + 32) c
 
 ofNameH name h = if (typeId h == 4) (TRec name (fieldsFrom (applyDynamic h Nil))) (ofTypeInfo name (T.split '\t' (lookup (T.append "@meta:type:" name))))
 
-// "Naam\tCon\tariteit\t..." (vm/meta.h); een onbekend type is "".
+// "Name\tCon\tarity\t..." (vm/meta.h); an unknown type is "".
 ofTypeInfo name info =
   case info
     (Cons tn rest -> if (T.isEmpty tn) (TUnknown name) (TSum tn (altsFor tn rest (lookup (T.append "__alts_" tn)))))
@@ -79,12 +79,12 @@ ofTypeInfo name info =
 
 altsFor tn cons h = if (typeId h == 4) (mapL altOf (T.split ';' (applyDynamic h Nil))) (plainAlts cons)
 
-// "Cirkel,r,Float" (preprocess/records.cfp)
+// "Circle,r,Float" (preprocess/records.cfp)
 altOf s = case (T.split ',' s) (Cons c rest -> Alt c (altFields rest)) (Nil -> Alt "" Nil)
 
 altFields ws = case ws (Cons n r -> case r (Cons ty r2 -> Cons (Field n (if (T.equal ty "?") (TUnknown "") (parseTy ty))) (altFields r2)) (Nil -> Nil)) (Nil -> Nil)
 
-// Zonder veldtypen: per veld TUnknown.
+// Without field types: TUnknown per field.
 plainAlts cons = case cons (Cons c r -> case r (Cons a r2 -> Cons (Alt c (unknownFields (T.readInt a))) (plainAlts r2)) (Nil -> Nil)) (Nil -> Nil)
 
 unknownFields !n = if (n <= 0) Nil (Cons (Field "" (TUnknown "")) (unknownFields (n - 1)))
@@ -93,7 +93,7 @@ fieldsFrom ps = case ps (Nil -> Nil) (Cons p rest -> Cons (fieldOf p) (fieldsFro
 
 fieldOf p = case p (Cons n r -> case r (Cons ty r2 -> Field n (parseTy ty)) (Nil -> Field n (TUnknown ""))) (Nil -> Field "" (TUnknown ""))
 
-// Een typenaam zoals in een recorddeclaratie.
+// A type name as in a record declaration.
 parseTy s =
   if (T.equal s "Int") TInt
   (if (T.equal s "Float") TFloat
@@ -104,7 +104,7 @@ parseTy s =
 
 isListName s = (strlen s >= 2) /\ (strat 0 s == '[') /\ (strat (strlen s - 1) s == ']')
 
-// == Over een vorm ============================================================
+// == About a shape ===========================================================
 
 isRec ty = case ty (TRec n fs -> True) (_ -> False)
 
@@ -120,7 +120,7 @@ altFieldsOf a = case a (Alt n fs -> fs)
 
 altNames ty = mapL altName (alts ty)
 
-// De velden van constructor `con` van een somtype.
+// The fields of constructor `con` of a sum type.
 altFieldsFor ty con = altFieldsIn con (alts ty)
 
 altFieldsIn con as = case as (Nil -> Nil) (Cons a rest -> if (T.equal (altName a) con) (altFieldsOf a) (altFieldsIn con rest))
@@ -145,35 +145,35 @@ tyName ty =
     (TSum n as -> n)
     (TUnknown n -> if (T.isEmpty n) "?" n)
 
-// == Waarden maken ============================================================
+// == Making values ===========================================================
 
-// Een waarde als een willekeurig type doorgeven (alleen voor de typechecker:
-// een lijst velden van verschillende typen, zoals voor make).
+// Pass a value on as any type (only for the type checker: a list of fields
+// of different types, as for make).
 ::Dyn = Dyn x
 
 dyn x = getField (Dyn x) 0
 
-// make Klant ["Jan", True]: de constructor toegepast op de velden. De lijst
-// wordt eerst helemaal opgebouwd (applyDynamic forceert de staart niet).
+// make Customer ["Jan", True]: the constructor applied to the fields. The
+// list is built completely first (applyDynamic does not force the tail).
 make c vs = applyDynamic c (strictList vs)
 
 strictList xs = revL (revL xs Nil) Nil
 
 revL xs acc = case xs (Nil -> acc) (Cons y ys -> revL ys (Cons y acc))
 
-// Tekst omzetten volgens een vorm (voor CSV); een fout zegt wat er mis is.
+// Converting text by a shape (for CSV); an error says what is wrong.
 fromText ty s =
   case ty
-    (TInt -> if (isIntText s) (dyn (T.readInt s)) (error (T.concat ["geen geheel getal: \"", s, "\""])))
-    (TFloat -> if (isNumText s) (dyn (T.readFloat s)) (error (T.concat ["geen getal: \"", s, "\""])))
+    (TInt -> if (isIntText s) (dyn (T.readInt s)) (error (T.concat ["not a whole number: \"", s, "\""])))
+    (TFloat -> if (isNumText s) (dyn (T.readFloat s)) (error (T.concat ["not a number: \"", s, "\""])))
     (TStr -> dyn s)
     (TBool -> boolText s)
     (TSum n as -> conText ty (T.trim s))
-    (TChar -> if (strlen s == 1) (dyn (strat 0 s)) (error (T.concat ["geen teken: \"", s, "\""])))
-    (_ -> error (T.concat ["kan geen ", tyName ty, " uit tekst maken: \"", s, "\""]))
+    (TChar -> if (strlen s == 1) (dyn (strat 0 s)) (error (T.concat ["not a character: \"", s, "\""])))
+    (_ -> error (T.concat ["cannot make a ", tyName ty, " from text: \"", s, "\""]))
 
-// Een constructor zonder velden op naam (een CSV-kolom van type Kleur).
-conText ty s = if (nullaryIn s (alts ty)) (lookup s) (error (T.concat ["geen ", tyName ty, ": \"", s, "\""]))
+// A constructor without fields by name (a CSV column of type Colour).
+conText ty s = if (nullaryIn s (alts ty)) (lookup s) (error (T.concat ["not a ", tyName ty, ": \"", s, "\""]))
 
 nullaryIn s as = case as (Nil -> False) (Cons a rest -> if (T.equal (altName a) s) (isNil (altFieldsOf a)) (nullaryIn s rest))
 
@@ -181,22 +181,22 @@ isNil xs = case xs (Nil -> True) (_ -> False)
 
 boolText s =
   let t = T.toLower (T.trim s) in
-  if (T.equal t "true" \/ T.equal t "1" \/ T.equal t "ja") (dyn True)
-  (if (T.equal t "false" \/ T.equal t "0" \/ T.equal t "nee") (dyn False) (error (T.concat ["geen Bool: \"", s, "\""])))
+  if (T.equal t "true" \/ T.equal t "1" \/ T.equal t "yes" \/ T.equal t "ja") (dyn True)
+  (if (T.equal t "false" \/ T.equal t "0" \/ T.equal t "no" \/ T.equal t "nee") (dyn False) (error (T.concat ["not a Bool: \"", s, "\""])))
 
-// Een geheel getal: optioneel '-', dan minstens één cijfer.
+// A whole number: an optional '-', then at least one digit.
 isIntText s = isIntT (T.trim s)
 
 isIntT t = if (strlen t == 0) False (if (strat 0 t == '-') (digitsAt t 1 (strlen t) False) (digitsAt t 0 (strlen t) False))
 
 digitsAt t !i !n seen = if (i >= n) seen (if (T.isDigit (strat i t)) (digitsAt t (i + 1) n True) False)
 
-// Een getal: een geheel getal, of met een punt en/of een exponent.
+// A number: a whole number, or with a point and/or an exponent.
 isNumText s = isNumT (T.trim s)
 
 isNumT t = if (strlen t == 0) False (numFrom t (if (strat 0 t == '-') 1 0) (strlen t) False False False)
 
-// d: een cijfer gezien; p: een punt gezien; e: een exponent gezien.
+// d: a digit seen; p: a point seen; e: an exponent seen.
 numFrom t !i !n d p e =
   if (i >= n) d
   (if (T.isDigit (strat i t)) (numFrom t (i + 1) n True p e)
@@ -210,9 +210,9 @@ notB b = if b False True
 
 isBoolText s = let t = T.toLower (T.trim s) in T.equal t "true" \/ T.equal t "false"
 
-// == Tonen volgens een vorm ===================================================
+// == Showing by a shape ======================================================
 
-// v heeft per tak een ander type: via dyn, anders weigert de typechecker showAs.
+// v has a different type per branch: through dyn, or the type checker refuses showAs.
 showAs ty v =
   case ty
     (TInt -> T.showInt (dyn v))
@@ -225,8 +225,8 @@ showAs ty v =
     (TSum n as -> showAlt (altFieldsFor ty (constrName v)) v)
     (TUnknown n -> showPlain v)
 
-// Een constructor met velden als `Cirkel 1.5 Rood` (velden met haakjes als
-// ze een spatie bevatten).
+// A constructor with fields like `Circle 1.5 Red` (fields in parentheses
+// when they contain a space).
 showAlt fs v = T.join " " (Cons (constrName v) (mapL paren (showArgs fs v 0)))
 
 showArgs fs v !i = case fs (Nil -> Nil) (Cons f rest -> Cons (showAs (fieldTy f) (getField v i)) (showArgs rest v (i + 1)))
@@ -246,17 +246,17 @@ ofPlainTid v tid =
 
 mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (mapL f ys))
 
-// == Invoer uit een formulier (interactieve cellen) ===========================
-
-// Een `D.Input veld tekst` (lib/display.spp) toepassen op een waarde: het
-// veld met die naam van een record (of van de huidige constructor van een
-// somtype) wordt de tekst, omgezet volgens zijn type. Veld "" is de hele
-// waarde: een getal, tekst, of de naam van een constructor van een somtype;
-// velden met dezelfde naam en hetzelfde type houden dan hun waarde, de rest
-// krijgt een standaardwaarde (0, 0.0, "", False, 'a', [], de eerste
-// constructor zonder velden). Een fout als het niet kan.
+// == Input from a form (interactive cells) ===================================
 //
-//   update ev m = case ev (D.Input veld s -> Sh.input veld s m) (_ -> m)
+// Apply a `D.Input field text` (lib/display.spp) to a value: the field with
+// that name of a record (or of the current constructor of a sum type)
+// becomes the text, converted by its type. Field "" is the whole value: a
+// number, text, or the name of a constructor of a sum type; fields with the
+// same name and the same type then keep their value, the rest gets a default
+// value (0, 0.0, "", False, 'a', [], the first constructor without fields).
+// An error when it is not possible.
+//
+//   update ev m = case ev (D.Input field s -> Sh.input field s m) (_ -> m)
 input field s v = inputAs (ofValue v) field s v
 
 inputAs ty field s v =
@@ -264,14 +264,14 @@ inputAs ty field s v =
   (case ty
     (TRec n fs -> setNamed v fs field s)
     (TSum n as -> setNamed v (altFieldsFor ty (constrName v)) field s)
-    (_ -> error (T.concat ["geen veld ", field, " in een ", tyName ty])))
+    (_ -> error (T.concat ["no field ", field, " in a ", tyName ty])))
 
 inputWhole ty s v = case ty (TSum n as -> switchTo ty (T.trim s) v) (_ -> fromText ty s)
 
 setNamed v fs field s = setAt v (indexOfField field fs 0) fs s
 
 setAt v !i fs s =
-  if (i < 0) (error (T.concat ["geen veld met die naam in ", constrName v]))
+  if (i < 0) (error (T.concat ["no field with that name in ", constrName v]))
   (make (lookup (constrName v)) (replaceAt i (fromText (fieldTy (nthL i fs)) s) (fieldValues v 0 (lenL fs))))
 
 indexOfField name fs !i = case fs (Nil -> 0 - 1) (Cons f rest -> if (T.equal (fieldName f) name) i (indexOfField name rest (i + 1)))
@@ -284,16 +284,16 @@ nthL !i xs = case xs (Cons y ys -> if (i == 0) y (nthL (i - 1) ys))
 
 lenL xs = case xs (Nil -> 0) (Cons y ys -> 1 + lenL ys)
 
-// Een andere constructor van een somtype.
+// Another constructor of a sum type.
 switchTo ty con v = switchFields con (altFieldsFor ty con) (altFieldsFor ty (constrName v)) v (hasAlt con (alts ty))
 
 hasAlt con as = case as (Nil -> False) (Cons a rest -> if (T.equal (altName a) con) True (hasAlt con rest))
 
 switchFields con newFs oldFs v known =
-  if (known == False) (error (T.concat ["geen constructor ", con]))
+  if (known == False) (error (T.concat ["no constructor ", con]))
   (case newFs (Nil -> lookup con) (_ -> make (lookup con) (mapL (carryOver oldFs v) newFs)))
 
-// Een veld met dezelfde naam en hetzelfde type houdt zijn waarde.
+// A field with the same name and the same type keeps its value.
 carryOver oldFs v f = carryFrom oldFs v f 0
 
 carryFrom fs v f !i =
@@ -310,6 +310,6 @@ defaultOf ty =
     (TChar -> dyn 'a')
     (TList e -> dyn Nil)
     (TSum n as -> firstNullary n as)
-    (_ -> error (T.concat ["geen standaardwaarde voor ", tyName ty]))
+    (_ -> error (T.concat ["no default value for ", tyName ty]))
 
-firstNullary n as = case as (Nil -> error (T.concat ["geen standaardwaarde voor ", n])) (Cons a rest -> if (isNil (altFieldsOf a)) (lookup (altName a)) (firstNullary n rest))
+firstNullary n as = case as (Nil -> error (T.concat ["no default value for ", n])) (Cons a rest -> if (isNil (altFieldsOf a)) (lookup (altName a)) (firstNullary n rest))

@@ -43,8 +43,8 @@ shape__dyn x = getField (Shape__Dyn x) 0
 shape__make c vs = applyDynamic c (shape__strictList vs)
 shape__strictList xs = shape__revL (shape__revL xs Nil) Nil
 shape__revL xs acc = case xs (Nil -> acc) (Cons y ys -> shape__revL ys (Cons y acc))
-shape__fromText ty s = case ty (Shape__TInt -> if (shape__isIntText s) (shape__dyn (text__readInt s)) (error (text__concat (Cons "geen geheel getal: \"" (Cons s (Cons "\"" Nil)))))) (Shape__TFloat -> if (shape__isNumText s) (shape__dyn (text__readFloat s)) (error (text__concat (Cons "geen getal: \"" (Cons s (Cons "\"" Nil)))))) (Shape__TStr -> shape__dyn s) (Shape__TBool -> shape__boolText s) (Shape__TSum n as -> shape__conText ty (text__trim s)) (Shape__TChar -> if (__deepEq (strlen s) 1) (shape__dyn (strat 0 s)) (error (text__concat (Cons "geen teken: \"" (Cons s (Cons "\"" Nil)))))) (_ -> error (text__concat (Cons "kan geen " (Cons (shape__tyName ty) (Cons " uit tekst maken: \"" (Cons s (Cons "\"" Nil)))))))
-shape__conText ty s = if (shape__nullaryIn s (shape__alts ty)) (lookup s) (error (text__concat (Cons "geen " (Cons (shape__tyName ty) (Cons ": \"" (Cons s (Cons "\"" Nil)))))))
+shape__fromText ty s = case ty (Shape__TInt -> if (shape__isIntText s) (shape__dyn (text__readInt s)) (error (text__concat (Cons "not a whole number: \"" (Cons s (Cons "\"" Nil)))))) (Shape__TFloat -> if (shape__isNumText s) (shape__dyn (text__readFloat s)) (error (text__concat (Cons "not a number: \"" (Cons s (Cons "\"" Nil)))))) (Shape__TStr -> shape__dyn s) (Shape__TBool -> shape__boolText s) (Shape__TSum n as -> shape__conText ty (text__trim s)) (Shape__TChar -> if (__deepEq (strlen s) 1) (shape__dyn (strat 0 s)) (error (text__concat (Cons "not a character: \"" (Cons s (Cons "\"" Nil)))))) (_ -> error (text__concat (Cons "cannot make a " (Cons (shape__tyName ty) (Cons " from text: \"" (Cons s (Cons "\"" Nil)))))))
+shape__conText ty s = if (shape__nullaryIn s (shape__alts ty)) (lookup s) (error (text__concat (Cons "not a " (Cons (shape__tyName ty) (Cons ": \"" (Cons s (Cons "\"" Nil)))))))
 shape__nullaryIn s as = case as (Nil -> 0) (Cons a rest -> if (text__equal (shape__altName a) s) (shape__isNil (shape__altFieldsOf a)) (shape__nullaryIn s rest))
 shape__isNil xs = case xs (Nil -> 1) (_ -> 0)
 shape__boolText s = __mlibshapespp_shape__boolText__pat0 s
@@ -66,10 +66,10 @@ shape__showPlain v = shape__ofPlainTid v (typeId v)
 shape__ofPlainTid v tid = if (__deepEq tid 1) (text__showInt (shape__dyn v)) (if (__deepEq tid 2) (ftoa (shape__dyn v)) (if (__deepEq tid 3) (shape__dyn v) (if (__deepEq tid (0 - 1)) (text__fromChar (shape__dyn v)) (if (tid > 4) (constrName v) "<fn>"))))
 shape__mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (shape__mapL f ys))
 shape__input field s v = shape__inputAs (shape__ofValue v) field s v
-shape__inputAs ty field s v = if (text__isEmpty field) (shape__inputWhole ty s v) (case ty (Shape__TRec n fs -> shape__setNamed v fs field s) (Shape__TSum n as -> shape__setNamed v (shape__altFieldsFor ty (constrName v)) field s) (_ -> error (text__concat (Cons "geen veld " (Cons field (Cons " in een " (Cons (shape__tyName ty) Nil)))))))
+shape__inputAs ty field s v = if (text__isEmpty field) (shape__inputWhole ty s v) (case ty (Shape__TRec n fs -> shape__setNamed v fs field s) (Shape__TSum n as -> shape__setNamed v (shape__altFieldsFor ty (constrName v)) field s) (_ -> error (text__concat (Cons "no field " (Cons field (Cons " in a " (Cons (shape__tyName ty) Nil)))))))
 shape__inputWhole ty s v = case ty (Shape__TSum n as -> shape__switchTo ty (text__trim s) v) (_ -> shape__fromText ty s)
 shape__setNamed v fs field s = shape__setAt v (shape__indexOfField field fs 0) fs s
-shape__setAt v !i fs s = if (i < 0) (error (text__concat (Cons "geen veld met die naam in " (Cons (constrName v) Nil)))) (shape__make (lookup (constrName v)) (shape__replaceAt i (shape__fromText (shape__fieldTy (shape__nthL i fs)) s) (shape__fieldValues v 0 (shape__lenL fs))))
+shape__setAt v !i fs s = if (i < 0) (error (text__concat (Cons "no field with that name in " (Cons (constrName v) Nil)))) (shape__make (lookup (constrName v)) (shape__replaceAt i (shape__fromText (shape__fieldTy (shape__nthL i fs)) s) (shape__fieldValues v 0 (shape__lenL fs))))
 shape__indexOfField name fs !i = case fs (Nil -> 0 - 1) (Cons f rest -> if (text__equal (shape__fieldName f) name) i (shape__indexOfField name rest (i + 1)))
 shape__fieldValues v !i n = if (i >= n) Nil (Cons (getField v i) (shape__fieldValues v (i + 1) n))
 shape__replaceAt !i x xs = case xs (Nil -> Nil) (Cons y ys -> if (__deepEq i 0) (Cons x ys) (Cons y (shape__replaceAt (i - 1) x ys)))
@@ -77,11 +77,11 @@ shape__nthL !i xs = case xs (Cons y ys -> if (__deepEq i 0) y (shape__nthL (i - 
 shape__lenL xs = case xs (Nil -> 0) (Cons y ys -> 1 + shape__lenL ys)
 shape__switchTo ty con v = shape__switchFields con (shape__altFieldsFor ty con) (shape__altFieldsFor ty (constrName v)) v (shape__hasAlt con (shape__alts ty))
 shape__hasAlt con as = case as (Nil -> 0) (Cons a rest -> if (text__equal (shape__altName a) con) 1 (shape__hasAlt con rest))
-shape__switchFields con newFs oldFs v known = if (__deepEq known 0) (error (text__concat (Cons "geen constructor " (Cons con Nil)))) (case newFs (Nil -> lookup con) (_ -> shape__make (lookup con) (shape__mapL (shape__carryOver oldFs v) newFs)))
+shape__switchFields con newFs oldFs v known = if (__deepEq known 0) (error (text__concat (Cons "no constructor " (Cons con Nil)))) (case newFs (Nil -> lookup con) (_ -> shape__make (lookup con) (shape__mapL (shape__carryOver oldFs v) newFs)))
 shape__carryOver oldFs v f = shape__carryFrom oldFs v f 0
 shape__carryFrom fs v f !i = case fs (Nil -> shape__defaultOf (shape__fieldTy f)) (Cons g rest -> if (if (text__equal (shape__fieldName g) (shape__fieldName f)) (text__equal (shape__tyName (shape__fieldTy g)) (shape__tyName (shape__fieldTy f))) 0) (getField v i) (shape__carryFrom rest v f (i + 1)))
-shape__defaultOf ty = case ty (Shape__TInt -> shape__dyn 0) (Shape__TFloat -> shape__dyn 0.0) (Shape__TStr -> shape__dyn "") (Shape__TBool -> shape__dyn 0) (Shape__TChar -> shape__dyn 'a') (Shape__TList e -> shape__dyn Nil) (Shape__TSum n as -> shape__firstNullary n as) (_ -> error (text__concat (Cons "geen standaardwaarde voor " (Cons (shape__tyName ty) Nil))))
-shape__firstNullary n as = case as (Nil -> error (text__concat (Cons "geen standaardwaarde voor " (Cons n Nil)))) (Cons a rest -> if (shape__isNil (shape__altFieldsOf a)) (lookup (shape__altName a)) (shape__firstNullary n rest))
+shape__defaultOf ty = case ty (Shape__TInt -> shape__dyn 0) (Shape__TFloat -> shape__dyn 0.0) (Shape__TStr -> shape__dyn "") (Shape__TBool -> shape__dyn 0) (Shape__TChar -> shape__dyn 'a') (Shape__TList e -> shape__dyn Nil) (Shape__TSum n as -> shape__firstNullary n as) (_ -> error (text__concat (Cons "no default value for " (Cons (shape__tyName ty) Nil))))
+shape__firstNullary n as = case as (Nil -> error (text__concat (Cons "no default value for " (Cons n Nil)))) (Cons a rest -> if (shape__isNil (shape__altFieldsOf a)) (lookup (shape__altName a)) (shape__firstNullary n rest))
 __deepEq x y = __deepEqDispatch (typeId x) (typeId y) x y
 __deepEqDispatch tx ty x y = if (tx != ty) (__deepEqMixed tx ty x y) (if (tx == 1) (if (x == y) 1 0) (if (tx == 2) (if (x == y) 1 0) (if (tx == 3) (__deepEqStr x y) (if (tx > 4) (__deepEqConstr x y) (if (x == y) 1 0)))))
 __deepEqMixed tx ty x y = if ((tx + ty) == 0) (if ((tx * ty) == (0 - 1)) (if (x == y) 1 0) 0) 0
@@ -91,5 +91,5 @@ __deepEqConstrCheck cx cy x y = if (__deepEqStr cx cy == 0) 0 (__deepEqConstrFie
 __deepEqConstrFields x y i n = if (i == n) 1 (__deepEqConstrFieldsStep x y i n)
 __deepEqConstrFieldsStep x y i n = if (__deepEq (getField x i) (getField y i) == 0) 0 (__deepEqConstrFields x y (i + 1) n)
 __deepNeq x y = if (__deepEq x y == 1) 0 1
-__mlibshapespp_shape__boolText__pat0 s = let t = text__toLower (text__trim s) in if (if (if (text__equal t "true") 1 (text__equal t "1")) 1 (text__equal t "ja")) (shape__dyn 1) (if (if (if (text__equal t "false") 1 (text__equal t "0")) 1 (text__equal t "nee")) (shape__dyn 0) (error (text__concat (Cons "geen Bool: \"" (Cons s (Cons "\"" Nil))))))
+__mlibshapespp_shape__boolText__pat0 s = let t = text__toLower (text__trim s) in if (if (if (if (text__equal t "true") 1 (text__equal t "1")) 1 (text__equal t "yes")) 1 (text__equal t "ja")) (shape__dyn 1) (if (if (if (if (text__equal t "false") 1 (text__equal t "0")) 1 (text__equal t "no")) 1 (text__equal t "nee")) (shape__dyn 0) (error (text__concat (Cons "not a Bool: \"" (Cons s (Cons "\"" Nil))))))
 __mlibshapespp_shape__isBoolText__pat1 s = let t = text__toLower (text__trim s) in text__equal t "true" \/ text__equal t "false"

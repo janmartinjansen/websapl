@@ -7,7 +7,7 @@
 // Two (or more) tabs each run a task. Their shares live on a server: the
 // real server/shares.spp, the same pure `S.step` that runs behind the host
 // (server/gastheer/host.js). Tabs and server talk with the lines of
-// lib/verbinding.spp (`lees`, `schrijf`, `update`, `ok`, `conflict`), the
+// lib/connection.spp (`lees`, `schrijf`, `update`, `ok`, `conflict`), the
 // value as W.packT. The messages do not go over a network but through a
 // queue you see and deliver yourself (or automatically): so you can make a
 // conflict by letting two tabs write before anything is delivered.
@@ -32,8 +32,8 @@ module TaskSim
 import "lib/list.spp" as L
 import "lib/text.spp" as T
 import "lib/display.spp" as D
-import "lib/waarden.spp" as W
-import "lib/verbinding.spp" as V
+import "lib/values.spp" as W
+import "lib/connection.spp" as V
 import "server/shares.spp" as S
 import "lib/ui.spp" as U
 import "lib/task.spp" as K
@@ -80,7 +80,7 @@ serverShare sh =
 // the local driver applies.
 handlerText ty f evText valueText =
   case (f (W.unpackT eventType evText) (W.unpackT ty valueText))
-    (K.Applied x2 -> S.Verwerkt (W.packT ty (if (T.equal ty "Task") x2 (V.heel x2))))
+    (K.Applied x2 -> S.Verwerkt (W.packT ty (if (T.equal ty "Task") x2 (V.whole x2))))
     (K.Refused m -> S.Geweigerd m)
 
 // The type of an event on the wire (only a label: both sides are this program).
@@ -89,10 +89,10 @@ eventType = "Event"
 // The server checks nothing here (every value is fine).
 valid text = ""
 
-// What goes over the wire is data (V.heel), with its type; except the state
+// What goes over the wire is data (V.whole), with its type; except the state
 // of a task (K.sharedTask): that has functions inside (the continuations)
 // and goes with pack (functions by name).
-packValue sh x = W.packT (K.shareType sh) (if (K.isTaskShare sh) x (V.heel x))
+packValue sh x = W.packT (K.shareType sh) (if (K.isTaskShare sh) x (V.whole x))
 
 allShares tabs = unique (L.concatMap tabShares tabs) Nil
 
@@ -139,7 +139,7 @@ afterTab tab w =
 
 notIn bs b = hasShare (K.shareName b) bs == False
 
-readMessage !s b = ToServer s (V.lees (K.shareName b))
+readMessage !s b = ToServer s (V.read (K.shareName b))
 
 sharesOf w = case w (World srv shs tabs q log au -> shs)
 
@@ -174,16 +174,16 @@ writesTo name x = T.equal (target x) name
 notWritingTo name x = writesTo name x == False
 
 writeMessage !s w x = case x
-  (K.Write n v val by -> ToServer s (V.schrijf n v (packValue (shareWith n (sharesOf w)) val)))
-  (K.Emit sh e by -> ToServer s (V.regel ["schrijf", K.shareName sh, "0", S.soortGebeurtenis, V.esc (W.packT eventType (V.heel e))]))
+  (K.Write n v val by -> ToServer s (V.write n v (packValue (shareWith n (sharesOf w)) val)))
+  (K.Emit sh e by -> ToServer s (V.line ["schrijf", K.shareName sh, "0", S.soortGebeurtenis, V.esc (W.packT eventType (V.whole e))]))
 
 // A line from the server for this tab.
 receive line tab w =
-  case (V.antwoord line)
+  case (V.answer line)
     (V.Update b v text -> afterTab (withValue b v (unpackFor b text w) tab) w)
     (V.Ok b v -> afterTab (confirmed b v tab) w)
     (V.Conflict b v text -> afterTab (conflicted b v (unpackFor b text w) tab) w)
-    (V.Fout m -> afterTab (refused m tab) w)
+    (V.Error m -> afterTab (refused m tab) w)
     (_ -> w)
 
 unpackFor b text w = W.unpackT (K.shareType (shareWith b (sharesOf w))) text
@@ -291,7 +291,7 @@ toServer !s line w =
       (Stepped srv2 out -> World srv2 shs tabs (L.append q (L.concatMap serverOut out)) (logServer out log) au))
 
 // `to 1,2 <message>` becomes a message per tab; `bewaar` only in the log.
-serverOut l = if (T.startsWith "to " l) (L.map (toSession (V.naVeld 2 l)) (L.map V.leesGetal (T.split ',' (V.nde 1 (V.velden 2 l))))) Nil
+serverOut l = if (T.startsWith "to " l) (L.map (toSession (V.afterField 2 l)) (L.map V.readNum (T.split ',' (V.nth 1 (V.fields 2 l))))) Nil
 
 toSession line !s = ToTab s line
 

@@ -1,15 +1,15 @@
-// lib/taxi_minimal.spp -- het voorbeeld `taxi_minimal` van C2Sketch
-// (docs/examples/taxi_minimal.md daar) als data, met het scenario uit dat
-// document en twee agents (fase 4, stap 1 van
+// lib/taxi_minimal.spp -- the example `taxi_minimal` of C2Sketch
+// (docs/examples/taxi_minimal.md there) as data, with the scenario from that
+// document and two agents (phase 4, step 1 of
 // docs/2026-10-29_fase4_top_laag_plan.md).
 //
 //   import "lib/c2sketch.spp" as C
 //   import "lib/taxi_minimal.spp" as X
-//   C.speel X.model (C.begin X.model) X.scenario
+//   C.play X.model (C.initial X.model) X.scenario
 //
-// Tom Traveler komt aan op het vliegveld en wil naar zijn hotel; Carrie
-// Cabby staat met haar taxi in de taxizone. De namen volgen de definities
-// (zie het plan, "Namen genormaliseerd"): `TaxiCarrie.direct_audio`,
+// Tom Traveler arrives at the airport and wants to go to his hotel; Carrie
+// Cabby waits with her taxi in the taxi zone. The names follow the
+// definitions (see the plan, "Namen genormaliseerd"): `TaxiCarrie.direct_audio`,
 // `TaxiCarrie.BackSeat`, `acquire_customers`.
 module Taxi_minimal
 import "lib/list.spp" as L
@@ -21,93 +21,93 @@ tom = "TomTraveler"
 
 carrie = "TaxiCarrie"
 
-oorTom = "TomTraveler.direct_audio"
+earTom = "TomTraveler.direct_audio"
 
-oorCarrie = "TaxiCarrie.direct_audio"
+earCarrie = "TaxiCarrie.direct_audio"
 
-achterbank = "TaxiCarrie.BackSeat"
+backSeat = "TaxiCarrie.BackSeat"
 
-vliegveld = "AirportTaxiZone"
+airport = "AirportTaxiZone"
 
 hotel = "TomsHotel"
 
-onderweg = "InTransit"
+inTransit = "InTransit"
 
 model =: C.Model "examples.taxi_minimal"
-  [C.Actor tom "Tom Traveler" [] [vliegveld],
-   C.Actor carrie "Carrie Cabby in her taxi" [] [vliegveld]]
-  [C.Locatie vliegveld "Airport Taxi zone" "",
-   C.Locatie hotel "Tom's hotel" "",
-   C.Locatie onderweg "In transit" "",
-   C.Locatie achterbank "Backseat of Carrie's taxi" carrie]
-  [C.Ruimte oorTom "Tom's direct audio",
-   C.Ruimte oorCarrie "Carrie's direct audio"]
-  [C.Taak "go_to_hotel" "Go to hotel" [tom] []
-     [C.Taak "arrange_taxi_ride" "Arrange taxi ride" []
-        [C.InfoReq "request_channel" C.Schrijf oorCarrie,
-         C.InfoReq "confirm_channel" C.Lees oorTom] [],
-      C.Taak "ride_to_hotel" "Ride to hotel" []
-        [C.InfoReq "notification_channel" C.Lees oorTom] []],
-   C.Taak "provide_taxi_service" "Provide taxi service" [carrie] []
-     [C.Taak "position_for_pickup" "Position taxi for pickup" [] [] [],
-      C.Taak "acquire_customers" "Acquire customers" []
-        [C.InfoReq "request_channel" C.Lees oorCarrie,
-         C.InfoReq "confirm_channel" C.Schrijf oorTom] [],
-      C.Taak "transport_customer" "Transport customer" []
-        [C.InfoReq "notify_channel" C.Schrijf oorTom] []]]
+  [C.Actor tom "Tom Traveler" [] [airport],
+   C.Actor carrie "Carrie Cabby in her taxi" [] [airport]]
+  [C.Location airport "Airport Taxi zone" "",
+   C.Location hotel "Tom's hotel" "",
+   C.Location inTransit "In transit" "",
+   C.Location backSeat "Backseat of Carrie's taxi" carrie]
+  [C.Space earTom "Tom's direct audio",
+   C.Space earCarrie "Carrie's direct audio"]
+  [C.Task "go_to_hotel" "Go to hotel" [tom] []
+     [C.Task "arrange_taxi_ride" "Arrange taxi ride" []
+        [C.InfoReq "request_channel" C.Write earCarrie,
+         C.InfoReq "confirm_channel" C.Read earTom] [],
+      C.Task "ride_to_hotel" "Ride to hotel" []
+        [C.InfoReq "notification_channel" C.Read earTom] []],
+   C.Task "provide_taxi_service" "Provide taxi service" [carrie] []
+     [C.Task "position_for_pickup" "Position taxi for pickup" [] [] [],
+      C.Task "acquire_customers" "Acquire customers" []
+        [C.InfoReq "request_channel" C.Read earCarrie,
+         C.InfoReq "confirm_channel" C.Write earTom] [],
+      C.Task "transport_customer" "Transport customer" []
+        [C.InfoReq "notify_channel" C.Write earTom] []]]
 
-// Het scenario van C2Sketch, met de tijden van daar (5-7 en 9 ontbreken).
+// The scenario of C2Sketch, with the times from there (5-7 and 9 are missing).
 scenario =
-  [C.Info 1 tom oorCarrie "Please take me to the hotel",
-   C.Info 2 carrie oorTom "Sure, get in",
-   C.Verplaats 3 tom vliegveld achterbank,
-   C.Verplaats 4 carrie vliegveld onderweg,
-   C.Verplaats 8 carrie onderweg hotel,
-   C.Info 10 carrie oorTom "We have arrived",
-   C.Verplaats 11 tom achterbank hotel,
-   C.Info 12 tom oorCarrie "Thanks for the ride. Bye"]
+  [C.Info 1 tom earCarrie "Please take me to the hotel",
+   C.Info 2 carrie earTom "Sure, get in",
+   C.Move 3 tom airport backSeat,
+   C.Move 4 carrie airport inTransit,
+   C.Move 8 carrie inTransit hotel,
+   C.Info 10 carrie earTom "We have arrived",
+   C.Move 11 tom backSeat hotel,
+   C.Info 12 tom earCarrie "Thanks for the ride. Bye"]
 
 // == Agents ==================================================================
 //
-// Elke agent kijkt naar de stand en geeft wat hij nu doet (of niets). Ze
-// pakken ook hun taken op en ronden ze af, wat het scenario hierboven niet
-// doet.
+// Every agent looks at the state and gives what it does now (or nothing).
+// They also take up their tasks and finish them, which the scenario above
+// does not do.
 
-agentTom m s = tomDoet s (C.klok s + 1) (C.directOp s tom)
+agentTom m s = tomActs s (C.clock s + 1) (C.directlyAt s tom)
 
-tomDoet s t op =
-  if (nogNietGezegd s tom oorCarrie)
-    [C.StartTaak t tom "go_to_hotel/arrange_taxi_ride", C.Info t tom oorCarrie "Please take me to the hotel"]
-  (if (gehoord s oorTom "Sure, get in" /\ L.elem vliegveld op)
-    [C.RondAf t tom "go_to_hotel/arrange_taxi_ride", C.StartTaak t tom "go_to_hotel/ride_to_hotel",
-     C.Verplaats t tom vliegveld achterbank]
-  (if (gehoord s oorTom "We have arrived" /\ L.elem achterbank op)
-    [C.Verplaats t tom achterbank hotel]
-  (if (L.elem hotel op /\ (gehoord s oorCarrie "Thanks for the ride. Bye" == False))
-    [C.Info t tom oorCarrie "Thanks for the ride. Bye", C.RondAf t tom "go_to_hotel/ride_to_hotel"]
+tomActs s t at =
+  if (notYetSaid s tom earCarrie)
+    [C.StartTask t tom "go_to_hotel/arrange_taxi_ride", C.Info t tom earCarrie "Please take me to the hotel"]
+  (if (heard s earTom "Sure, get in" /\ L.elem airport at)
+    [C.Finish t tom "go_to_hotel/arrange_taxi_ride", C.StartTask t tom "go_to_hotel/ride_to_hotel",
+     C.Move t tom airport backSeat]
+  (if (heard s earTom "We have arrived" /\ L.elem backSeat at)
+    [C.Move t tom backSeat hotel]
+  (if (L.elem hotel at /\ (heard s earCarrie "Thanks for the ride. Bye" == False))
+    [C.Info t tom earCarrie "Thanks for the ride. Bye", C.Finish t tom "go_to_hotel/ride_to_hotel"]
   [])))
 
-agentCarrie m s = carrieDoet s (C.klok s + 1) (C.directOp s carrie) (L.elem achterbank (C.directOp s tom))
+agentCarrie m s = carrieActs s (C.clock s + 1) (C.directlyAt s carrie) (L.elem backSeat (C.directlyAt s tom))
 
-carrieDoet s t op tomAchterin =
-  if (gehoord s oorCarrie "Please take me to the hotel" /\ nogNietGezegd s carrie oorTom)
-    [C.StartTaak t carrie "provide_taxi_service/acquire_customers", C.Info t carrie oorTom "Sure, get in"]
-  (if (tomAchterin /\ L.elem vliegveld op)
-    [C.RondAf t carrie "provide_taxi_service/acquire_customers",
-     C.StartTaak t carrie "provide_taxi_service/transport_customer",
-     C.Verplaats t carrie vliegveld onderweg]
-  (if (tomAchterin /\ L.elem onderweg op)
-    [C.Verplaats t carrie onderweg hotel]
-  (if (tomAchterin /\ L.elem hotel op /\ (gehoord s oorTom "We have arrived" == False))
-    [C.Info t carrie oorTom "We have arrived"]
-  (if (L.elem hotel op /\ (tomAchterin == False) /\ C.isBezigDoor carrie (C.statusVan s "provide_taxi_service/transport_customer"))
-    [C.RondAf t carrie "provide_taxi_service/transport_customer"]
+carrieActs s t at tomInBack =
+  if (heard s earCarrie "Please take me to the hotel" /\ notYetSaid s carrie earTom)
+    [C.StartTask t carrie "provide_taxi_service/acquire_customers", C.Info t carrie earTom "Sure, get in"]
+  (if (tomInBack /\ L.elem airport at)
+    [C.Finish t carrie "provide_taxi_service/acquire_customers",
+     C.StartTask t carrie "provide_taxi_service/transport_customer",
+     C.Move t carrie airport inTransit]
+  (if (tomInBack /\ L.elem inTransit at)
+    [C.Move t carrie inTransit hotel]
+  (if (tomInBack /\ L.elem hotel at /\ (heard s earTom "We have arrived" == False))
+    [C.Info t carrie earTom "We have arrived"]
+  (if (L.elem hotel at /\ (tomInBack == False) /\ C.isBusyBy carrie (C.statusOf s "provide_taxi_service/transport_customer"))
+    [C.Finish t carrie "provide_taxi_service/transport_customer"]
   []))))
 
-berichtenIn s r = L.concatMap (\x -> if (C.inRuimte x == r) (C.berichten x) []) (C.inhoud s)
+messagesIn s r = L.concatMap (\x -> if (C.inSpace x == r) (C.messages x) []) (C.contents s)
 
-gehoord s r x = L.any (\b -> C.tekst b == x) (berichtenIn s r)
+heard s r x = L.any (\b -> C.text b == x) (messagesIn s r)
 
-nogNietGezegd s a r = L.all (\b -> C.van b != a) (berichtenIn s r)
+notYetSaid s a r = L.all (\b -> C.sender b != a) (messagesIn s r)
 
 agents = [agentTom, agentCarrie]

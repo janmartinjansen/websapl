@@ -1,19 +1,19 @@
-// lib/display.spp -- rijke weergave voor de notebook (26 september 2026).
-// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, deel 2.3 en 3.
+// lib/display.spp -- rich display for the notebook (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, parts 2.3 and 3.
 //
-// Een notebookcel die een `Display`-waarde oplevert, wordt als tekst,
-// tabel, Markdown of plaatje getoond in plaats van via showVal. Een eigen
-// type krijgt een rijke weergave met een haak `render_<Constructor> x`
-// die een Display teruggeeft (zelfde conventie als `show_<Constructor>`).
+// A notebook cell that gives a `Display` value is shown as text, a table,
+// Markdown or a picture instead of through showVal. An own type gets a rich
+// display with a hook `render_<Constructor> x` that returns a Display (the
+// same convention as `show_<Constructor>`).
 //
-// Deze module bevat alleen het type en bouwfuncties. Het afdrukken naar de
-// notebookpagina (en de terugval op showVal) gebeurt in
-// lib/notebook_glue.cfp, dat bij het hoofdprogramma hoort: showVal staat in
-// repl/stddyn.cfp, dat geen module kan zijn (het gebruikt #import).
+// This module holds only the type and the builder functions. Printing to the
+// notebook page (and the fallback to showVal) happens in
+// lib/notebook_glue.cfp, which belongs to the main program: showVal is in
+// repl/stddyn.cfp, which cannot be a module (it uses #import).
 //
-// Plaatjes zijn lijsten `Graphics`-waarden uit grafisch/graphics.cfp
-// (`import "grafisch/graphics.cfp" as G`, dan G.GraphDisc, G.Pt, ...), in
-// WebSapl's coördinaten: x en y van -1.0 tot 1.0, (0,0) in het midden.
+// Pictures are lists of `Graphics` values from grafisch/graphics.cfp
+// (`import "grafisch/graphics.cfp" as G`, then G.GraphDisc, G.Pt, ...), in
+// WebSapl's coordinates: x and y from -1.0 to 1.0, (0,0) in the middle.
 module Display
 import "grafisch/graphics.cfp" as G
 
@@ -21,47 +21,47 @@ import "grafisch/graphics.cfp" as G
            | DInteractive !ms model update view | DColumn !ds | DConnected !url model update view
            | DUi !json | DFields !con !rows
 
-// Een gebeurtenis voor een interactieve cel (zie hieronder): een klik in het
-// plaatje (x en y van -1.0 tot 1.0, zoals de Graphics-waarden), een toets
-// (de naam zoals de browser hem geeft: "a", "ArrowLeft", " ", "Enter"), een
-// tik van de klok (ms sinds de cel begon) of een invoer: een wijziging in een
-// formulier dat `view` toont (D.form, D.slider, D.choice), met de naam van
-// het veld ("" voor de hele waarde: een schuifbalk, een keuzelijst, de
-// constructor van een somtype) en de nieuwe waarde als tekst. Sh.input
-// (lib/shape.spp) past zo'n invoer toe op een record of somtype.
-// Een verbonden cel (D.connected, hieronder) krijgt daarnaast Connected
-// (de verbinding is open), Message (een regel van de server) en
+// An event for an interactive cell (see below): a click in the picture (x
+// and y from -1.0 to 1.0, like the Graphics values), a key (the name as the
+// browser gives it: "a", "ArrowLeft", " ", "Enter"), a tick of the clock (ms
+// since the cell started) or an input: a change in a form that `view` shows
+// (D.form, D.slider, D.choice), with the name of the field ("" for the whole
+// value: a slider, a choice list, the constructor of a sum type) and the new
+// value as text. Sh.input (lib/shape.spp) applies such an input to a record
+// or sum type.
+// A connected cell (D.connected, below) also gets Connected (the connection
+// is open), Message (a line from the server) and
 // Disconnected.
 ::Event = Click !x !y | Key !k | Tick !ms | Input !field !value | Message !line | Connected | Disconnected
 
-// == Bouwfuncties ============================================================
+// == Builder functions =======================================================
 
 text s = DText s
 
 markdown s = DMarkdown s
 
-// table ["x", "x^2"] [[1, 1], [2, 4]]: koppen zijn strings, cellen mogen
-// elke waarde zijn (getoond via showVal).
+// table ["x", "x^2"] [[1, 1], [2, 4]]: headers are strings, cells may be any
+// value (shown through showVal).
 table headers rows = DTable headers rows
 
 picture gs = DGraphics gs
 
-// Meer weergaven onder elkaar: D.column [D.form m, D.picture ...].
+// Several displays one below the other: D.column [D.form m, D.picture ...].
 column ds = DColumn ds
 
-// Een lijst records als tabel: de veldnamen als kop, een Bool-veld als
-// True/False. Het tekenen (met __fields_<Naam>) doet lib/notebook_glue.cfp,
-// zodat deze module zonder lib/shape.spp kan (die maakte elke eerste
-// notebookrun ~14% trager, 15 oktober 2026).
+// A list of records as a table: the field names as the header, a Bool field
+// as True/False. The drawing (with __fields_<Name>) is done by
+// lib/notebook_glue.cfp, so this module can do without lib/shape.spp (which
+// made every first notebook run ~14% slower, 15 October 2026).
 records xs = DRecords xs
 
-// Staafdiagram van een lijst getallen (Int of Float, niet negatief).
+// Bar chart of a list of numbers (Int or Float, not negative).
 bar values = DGraphics (Cons baseLine (barsFrom 0 (listLen values) (maxOf values) values))
 
-// Lijngrafiek van een lijst getallen.
+// Line chart of a list of numbers.
 lineChart values = DGraphics (Cons baseLine (Cons (G.GraphPolyLine 11 (linePoints 0 (listLen values) (minOf values) (maxOf values) values)) Nil))
 
-// Voor lib/notebook_glue.cfp: de tekst die WebSapl's graphics-renderer leest.
+// For lib/notebook_glue.cfp: the text that WebSapl's graphics renderer reads.
 graphicsText gs = G.graphicsout gs
 
 // The UI of a task (lib/ui.spp, lib/task.spp): the JSON of a Ui tree, shown
@@ -70,26 +70,26 @@ graphicsText gs = G.graphicsout gs
 // `Input "!<task id>" <label>` (see Task.cellStep).
 uiTree json = DUi json
 
-// == Invoer: formulieren (fase C van docs/2026-10-15_notebook_integraal_plan.md)
+// == Input: forms (phase C of docs/2026-10-15_notebook_integraal_plan.md)
 //
-// Een formulier toont een waarde om te bewerken. De notebookpagina koppelt
-// het aan de definitie die het laatste argument noemt:
+// A form shows a value to edit. The notebook page ties it to the definition
+// that the last argument names:
 //
-//   opties = Opties 3 10 True        -- ::Opties = { !min : Int, !max : Int, !aan : Bool }
-//   D.form opties                    -- een veld per recordveld
+//   options = Options 3 10 True      -- ::Options = { !min : Int, !max : Int, !on : Bool }
+//   D.form options                   -- a field per record field
 //
 //   n = 5
-//   D.slider 0 100 n                 -- een schuifbalk (Int of Float)
-//   kleur = "rood"
-//   D.choice ["rood", "groen"] kleur -- een keuzelijst (strings)
+//   D.slider 0 100 n                 -- a slider (Int or Float)
+//   colour = "red"
+//   D.choice ["red", "green"] colour -- a choice list (strings)
 //
-// Een wijziging schrijft de pagina terug in de brontekst van die definitie
-// (`opties = Opties 4 10 True`) en voert het notebook opnieuw uit: alleen
-// wat ervan afhangt. De waarde staat dus in het bestand.
+// A change writes the page back into the source text of that definition
+// (`options = Options 4 10 True`) and runs the notebook again: only what
+// depends on it. So the value is in the file.
 //
-// De bouwers maken alleen de waarde; lib/notebook_glue.cfp schrijft er het
-// protocol voor de pagina van (`@@form`, zie daar), met de veldtypen uit
-// __fields_<Naam> (preprocess/records.cfp).
+// The builders only make the value; lib/notebook_glue.cfp writes the
+// protocol for the page from it (`@@form`, see there), with the field types
+// from __fields_<Name> (preprocess/records.cfp).
 form v = DForm v
 
 slider lo hi v = DSlider lo hi v
@@ -103,55 +103,55 @@ choice opts v = DChoice opts v
 // `Input name value`.
 fields con rows = DFields con rows
 
-// == Interactieve cellen (fase E van docs/2026-10-15_notebook_integraal_plan.md)
+// == Interactive cells (phase E of docs/2026-10-15_notebook_integraal_plan.md)
 //
-// Een cel met een eigen model dat reageert op gebeurtenissen, zoals in Elm:
+// A cell with a model of its own that reacts to events, as in Elm:
 //
 //   D.interactive model0 update view
 //     update :: Event -> model -> model
-//     view   :: model -> Display       (een plaatje, tabel, tekst, ...)
+//     view   :: model -> Display       (a picture, table, text, ...)
 //
-// De cel toont `view model0`. Een klik in de uitvoer of een toets (als de
-// uitvoer de focus heeft) gaat naar de sessie: die rekent `update` uit en
-// tekent `view` opnieuw. Het model blijft in de sessie (niet in het bestand):
-// de cel opnieuw draaien begint weer bij model0.
+// The cell shows `view model0`. A click in the output or a key (when the
+// output has the focus) goes to the session: it computes `update` and draws
+// `view` again. The model stays in the session (not in the file): running
+// the cell again starts at model0 again.
 //
 //   D.animated ms model0 update view
 //
-// doet hetzelfde, en geeft daarnaast elke `ms` milliseconden een `Tick`
-// (de volgende tik pas als de vorige getekend is).
+// does the same, and also gives a `Tick` every `ms` milliseconds (the next
+// tick only once the previous one is drawn).
 //
-// Toont `view` een formulier, dan wordt een wijziging een `Input veld
-// waarde` voor update (en niet, zoals in een gewone cel, een wijziging in de
-// brontekst). Met lib/shape.spp:
+// When `view` shows a form, a change becomes an `Input field value` for
+// update (and not, as in an ordinary cell, a change in the source text).
+// With lib/shape.spp:
 //
-//   update ev m = case ev (Input veld s -> Sh.input veld s m) (_ -> m)
-//   view m = D.column [D.form m, D.picture (teken m)]
+//   update ev m = case ev (Input field s -> Sh.input field s m) (_ -> m)
+//   view m = D.column [D.form m, D.picture (draw m)]
 interactive model update view = DInteractive 0 model update view
 
 animated ms model update view = DInteractive ms model update view
 
-// == Verbonden cellen (fase 1 van docs/2026-10-25_client_server_ontwerp.md)
+// == Connected cells (phase 1 of docs/2026-10-25_client_server_ontwerp.md)
 //
 //   D.connected url model0 update view
-//     update :: Event -> model -> Reply     (D.Reply model2 berichten)
+//     update :: Event -> model -> Reply     (D.Reply model2 messages)
 //
-// Als D.interactive, maar de pagina opent een WebSocket naar `url` (de
-// gastheer, server/gastheer/host.js) en geeft update ook Connected, Message
-// <regel> en Disconnected. Update geeft het nieuwe model en een lijst regels
-// die de pagina naar de server stuurt (D.Reply m [] als er niets te sturen
-// is). Het protocol en de hulpjes: lib/verbinding.spp.
+// Like D.interactive, but the page opens a WebSocket to `url` (the host,
+// server/gastheer/host.js) and also gives update Connected, Message <line>
+// and Disconnected. Update gives the new model and a list of lines that the
+// page sends to the server (D.Reply m [] when there is nothing to send).
+// The protocol and the helpers: lib/connection.spp.
 connected url model update view = DConnected url model update view
 
 ::Reply = Reply !model msgs
 
-// Voor lib/notebook_glue.cfp: update van een verbonden cel als gewone update
-// (gebeurtenis en model naar model); `send` krijgt de berichten.
+// For lib/notebook_glue.cfp: update of a connected cell as an ordinary
+// update (event and model to model); `send` gets the messages.
 connStep send u ev m = connStepR send (u ev m)
 
 connStepR send r = case r (Reply m2 msgs -> send msgs <#> m2)
 
-// == Rekenwerk voor de diagrammen ============================================
+// == Computation for the charts ==============================================
 
 toF v = if (typeId v == 2) v (itof v)
 

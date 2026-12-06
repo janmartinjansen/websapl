@@ -16,11 +16,11 @@ list__foldl f !acc xs = case xs (Nil -> acc) (Cons y ys -> list__foldl f (f acc 
 list__foldr f z xs = case xs (Nil -> z) (Cons y ys -> f y (list__foldr f z ys))
 list__concat xss = list__foldr list__append Nil xss
 list__concatMap f xs = case xs (Nil -> Nil) (Cons y ys -> list__append (f y) (list__concatMap f ys))
-list__head xs = case xs (Cons y ys -> y) (Nil -> error "List.head: lege lijst")
-list__tail xs = case xs (Cons y ys -> ys) (Nil -> error "List.tail: lege lijst")
-list__last xs = case xs (Cons y ys -> case ys (Nil -> y) (_ -> list__last ys)) (Nil -> error "List.last: lege lijst")
+list__head xs = case xs (Cons y ys -> y) (Nil -> error "List.head: empty list")
+list__tail xs = case xs (Cons y ys -> ys) (Nil -> error "List.tail: empty list")
+list__last xs = case xs (Cons y ys -> case ys (Nil -> y) (_ -> list__last ys)) (Nil -> error "List.last: empty list")
 list__isEmpty xs = case xs (Nil -> 1) (_ -> 0)
-list__nth n xs = case xs (Cons y ys -> if (__deepEq n 0) y (list__nth (n - 1) ys)) (Nil -> error "List.nth: index te groot")
+list__nth n xs = case xs (Cons y ys -> if (__deepEq n 0) y (list__nth (n - 1) ys)) (Nil -> error "List.nth: index too large")
 list__take n xs = if (n <= 0) Nil (list__takePos n xs)
 list__takePos n xs = case xs (Nil -> Nil) (Cons y ys -> Cons y (list__take (n - 1) ys))
 list__drop n xs = if (n <= 0) xs (list__dropPos n xs)
@@ -32,8 +32,8 @@ list__findIndex p xs = list__findIndexFrom 0 p xs
 list__findIndexFrom !i p xs = case xs (Nil -> 0 - 1) (Cons y ys -> if (p y) i (list__findIndexFrom (i + 1) p ys))
 list__sum xs = list__foldl __lam_mliblistspp_1 0 xs
 list__product xs = list__foldl __lam_mliblistspp_2 1 xs
-list__maximum xs = case xs (Cons y ys -> list__foldl __lam_mliblistspp_3 y ys) (Nil -> error "List.maximum: lege lijst")
-list__minimum xs = case xs (Cons y ys -> list__foldl __lam_mliblistspp_4 y ys) (Nil -> error "List.minimum: lege lijst")
+list__maximum xs = case xs (Cons y ys -> list__foldl __lam_mliblistspp_3 y ys) (Nil -> error "List.maximum: empty list")
+list__minimum xs = case xs (Cons y ys -> list__foldl __lam_mliblistspp_4 y ys) (Nil -> error "List.minimum: empty list")
 list__any p xs = case xs (Nil -> 0) (Cons y ys -> if (p y) 1 (list__any p ys))
 list__all p xs = case xs (Nil -> 1) (Cons y ys -> if (p y) (list__all p ys) 0)
 list__and xs = list__all __lam_mliblistspp_5 xs

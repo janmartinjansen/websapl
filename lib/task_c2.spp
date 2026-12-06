@@ -7,11 +7,11 @@
 //   import "lib/taxi_minimal.spp" as X
 //   Sim.cell [("Tom", TC.actorTask X.model X.tom), ("Carrie", TC.actorTask X.model X.carrie)]
 //
-// The state of the model (C.Stand) is a share that takes events
-// (K.shareWithEvents): over the wire goes a C.Gebeurtenis, not the whole
+// The state of the model (C.State) is a share that takes events
+// (K.shareWithEvents): over the wire goes a C.Event, not the whole
 // state. Whoever keeps the share (the server, or the local driver) applies
-// C.controle (may this actor do this?) and then C.pas, or refuses with the
-// message of C.controle. That is a check of the model, not security: who the
+// C.check (may this actor do this?) and then C.perform, or refuses with the
+// message of C.check. That is a check of the model, not security: who the
 // actor is, the tab says itself.
 //
 // Per actor there is an ordinary task: what they see (their place, their
@@ -30,11 +30,11 @@ import "lib/task.spp" as K
 
 // == The state as a share =====================================================
 
-stateShare m = K.shareWithEvents "state" (Sh.ofValue (C.begin m)) (C.begin m) (handle m)
+stateShare m = K.shareWithEvents "state" (Sh.ofValue (C.initial m)) (C.initial m) (handle m)
 
-handle m ev s = handleWith ev s (C.controle m ev s)
+handle m ev s = handleWith ev s (C.check m ev s)
 
-handleWith ev s c = if (T.isEmpty c) (K.Applied (C.pas ev s)) (K.Refused c)
+handleWith ev s c = if (T.isEmpty c) (K.Applied (C.perform ev s)) (K.Refused c)
 
 // == The screen of an actor ===================================================
 
@@ -50,14 +50,14 @@ stateOf pr = case pr ((s, t) -> s)
 
 textOf pr = case pr ((s, t) -> t)
 
-time s = C.klok s + 1
+time s = C.clock s + 1
 
 // All buttons there can be for this actor; the guard (on the state and the
 // message) says which are enabled now.
 buttons m a =
-  L.concat [L.concatMap (taskButtons m a) (L.map C.bladId (C.takenlijst m a)),
+  L.concat [L.concatMap (taskButtons m a) (L.map C.leafId (C.taskList m a)),
             L.map (sayButton m a) (writeSpaces m a),
-            L.map (goButton m a) (L.map C.locNaam (C.locaties m))]
+            L.map (goButton m a) (L.map C.locName (C.locations m))]
 
 taskButtons m a id =
   [K.OnAction (T.append "Start " id) (can (mayStart id)) (act m a (startEv a id)),
@@ -74,37 +74,37 @@ can p w = K.hasValue w /\ p (stateOf (K.valueGet w)) (textOf (K.valueGet w))
 // when it was refused).
 act m a makeEv pr = K.andThen (K.send (stateShare m) (makeEv (stateOf pr) (textOf pr))) (screen m a)
 
-mayStart id s t = C.isOpen (C.statusVan s id)
+mayStart id s t = C.isOpen (C.statusOf s id)
 
-mayFinish a id s t = C.isBezigDoor a (C.statusVan s id)
+mayFinish a id s t = C.isBusyBy a (C.statusOf s id)
 
 // Say something in a space: there is a message, and the actor is busy with a
-// task that writes in that space (stricter than C.controle, which counts
+// task that writes in that space (stricter than C.check, which counts
 // every task on the task list; see the frozen lib/top_c2.spp).
-maySay m a r s t = (T.isEmpty (T.trim t) == False) /\ L.any (busyWriting a r s) (C.takenlijst m a)
+maySay m a r s t = (T.isEmpty (T.trim t) == False) /\ L.any (busyWriting a r s) (C.taskList m a)
 
-busyWriting a r s b = C.isBezigDoor a (C.statusVan s (C.bladId b)) /\ L.any (writesIn r) (C.infoReqs (C.bladTaak b))
+busyWriting a r s b = C.isBusyBy a (C.statusOf s (C.leafId b)) /\ L.any (writesIn r) (C.infoReqs (C.leafTask b))
 
-writesIn r q = C.schrijft q /\ T.equal (C.ruimte q) r
+writesIn r q = C.writes q /\ T.equal (C.space q) r
 
-mayGo a l s t = (L.isEmpty (C.directOp s a) == False) /\ (L.any (T.equal l) (C.directOp s a) == False)
+mayGo a l s t = (L.isEmpty (C.directlyAt s a) == False) /\ (L.any (T.equal l) (C.directlyAt s a) == False)
 
-startEv a id s t = C.StartTaak (time s) a id
+startEv a id s t = C.StartTask (time s) a id
 
-finishEv a id s t = C.RondAf (time s) a id
+finishEv a id s t = C.Finish (time s) a id
 
 sayEv a r s t = C.Info (time s) a r t
 
-goEv a l s t = C.Verplaats (time s) a (firstOf (C.directOp s a)) l
+goEv a l s t = C.Move (time s) a (firstOf (C.directlyAt s a)) l
 
 firstOf xs = case xs (Cons x r -> x) (Nil -> "")
 
 // The spaces a task of this actor can write in (or read).
-writeSpaces m a = unique (L.concatMap (spacesOf C.schrijft) (C.takenlijst m a)) Nil
+writeSpaces m a = unique (L.concatMap (spacesOf C.writes) (C.taskList m a)) Nil
 
-readSpaces m a = unique (L.concatMap (spacesOf C.leest) (C.takenlijst m a)) Nil
+readSpaces m a = unique (L.concatMap (spacesOf C.reads) (C.taskList m a)) Nil
 
-spacesOf p b = L.map C.ruimte (L.filter p (C.infoReqs (C.bladTaak b)))
+spacesOf p b = L.map C.space (L.filter p (C.infoReqs (C.leafTask b)))
 
 unique xs acc = case xs (Nil -> acc) (Cons x r -> unique r (if (L.any (T.equal x) acc) acc (L.append acc [x])))
 
@@ -113,13 +113,13 @@ unique xs acc = case xs (Nil -> acc) (Cons x r -> unique r (if (L.any (T.equal x
 // Plain text, one line per item (the renderer shows it as is).
 showFor m a s =
   T.join K.nl
-    (L.concat [[T.concat ["Time ", T.showInt (C.klok s), " · ", C.toonPlek m s a], "Tasks:"],
-               L.map (\l -> T.append "- " (T.trim l)) (C.toonBoom m s a),
+    (L.concat [[T.concat ["Time ", T.showInt (C.clock s), " · ", C.showPlace m s a], "Tasks:"],
+               L.map (\l -> T.append "- " (T.trim l)) (C.showTree m s a),
                ["Spaces you read:"],
                L.map (showSpace s) (readSpaces m a)])
 
 showSpace s r = T.concat ["- ", r, ": ", T.join " | " (L.map showMessage (messagesIn s r))]
 
-showMessage b = T.concat [C.van b, ": ", C.tekst b]
+showMessage b = T.concat [C.sender b, ": ", C.text b]
 
-messagesIn s r = L.concatMap (\x -> if (T.equal (C.inRuimte x) r) (C.berichten x) Nil) (C.inhoud s)
+messagesIn s r = L.concatMap (\x -> if (T.equal (C.inSpace x) r) (C.messages x) Nil) (C.contents s)

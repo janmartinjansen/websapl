@@ -6,7 +6,7 @@ stats__len xs = stats__lenAcc xs 0
 stats__lenAcc xs !n = case xs (Nil -> n) (Cons y ys -> stats__lenAcc ys (n + 1))
 stats__sumF xs = stats__sumAcc xs 0.0
 stats__sumAcc xs !acc = case xs (Nil -> acc) (Cons y ys -> stats__sumAcc ys (acc + stats__toF y))
-stats__nonEmpty name xs = case xs (Nil -> error (stats__strcatS "Stats." (stats__strcatS name ": lege lijst"))) (_ -> xs)
+stats__nonEmpty name xs = case xs (Nil -> error (stats__strcatS "Stats." (stats__strcatS name ": empty list"))) (_ -> xs)
 stats__strcatS a b = stats__strcatFill b (strlen a) (stats__strcatFill a 0 (strcreate (strlen a + strlen b)))
 stats__strcatFill s !off !t = stats__strcatAt s off 0 (strlen s) t
 stats__strcatAt s !off !i !n !t = if (i >= n) t (stats__strcatAt s off (i + 1) n (update (strat i s) (off + i) t))
@@ -17,7 +17,7 @@ stats__merge xs ys = case xs (Nil -> ys) (Cons a as -> stats__mergeCons a as ys)
 stats__mergeCons a as ys = case ys (Nil -> Cons a as) (Cons b bs -> if (a <= b) (Cons a (stats__merge as ys)) (Cons b (stats__merge (Cons a as) bs)))
 stats__takeL n xs = if (n <= 0) Nil (case xs (Nil -> Nil) (Cons y ys -> Cons y (stats__takeL (n - 1) ys)))
 stats__dropL n xs = if (n <= 0) xs (case xs (Nil -> Nil) (Cons y ys -> stats__dropL (n - 1) ys))
-stats__nthL i xs = case xs (Cons y ys -> if (__deepEq i 0) y (stats__nthL (i - 1) ys)) (Nil -> error "Stats: index te groot")
+stats__nthL i xs = case xs (Cons y ys -> if (__deepEq i 0) y (stats__nthL (i - 1) ys)) (Nil -> error "Stats: index too large")
 stats__mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (stats__mapL f ys))
 stats__zipWithL f xs ys = case xs (Nil -> Nil) (Cons a as -> case ys (Nil -> Nil) (Cons b bs -> Cons (f a b) (stats__zipWithL f as bs)))
 stats__count xs = stats__len xs

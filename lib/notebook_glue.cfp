@@ -1,45 +1,44 @@
-// lib/notebook_glue.cfp -- de uitvoer van notebookcellen (26 september 2026).
-// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, deel 3.
+// lib/notebook_glue.cfp -- the output of notebook cells (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 3.
 //
-// Wordt niet door de gebruiker geïmporteerd: de notebookpagina
-// (websapl/notebook.html) maakt van een notebook één Sapl+-programma met
-// deze kop
+// Not imported by the user: the notebook page (websapl/notebook.html) makes
+// one Sapl+ program of a notebook with this header
 //
 //   #import "repl/stddyn.cfp"
 //   #import "lib/notebook_glue.cfp"
 //   import "lib/display.spp" as D
 //   import "grafisch/graphics.cfp" as G
 //
-// daarna de definitiecellen, een `__cellN = <expressie>` per
-// expressiecel, en `start = nbCell 1 __cell1 <#> nbCell 2 __cell2 <#> ... 0`.
+// then the definition cells, a `__cellN = <expression>` per expression cell,
+// and `start = nbCell 1 __cell1 <#> nbCell 2 __cell2 <#> ... 0`.
 //
-// Protocol op stdout, per expressiecel:
+// Protocol on stdout, per expression cell:
 //   @@begin N
-//   @@<soort>            (value, text, markdown, table, graphics of form)
-//   <inhoud>
+//   @@<kind>             (value, text, markdown, table, graphics or form)
+//   <content>
 //   @@end N
-// Stopt een cel met `error`, dan ontbreekt haar @@end: de pagina markeert
-// die cel en de cellen erna als niet uitgevoerd. Een tabel: koppen en
-// cellen gescheiden door een tab, één rij per regel.
+// When a cell stops with `error`, its @@end is missing: the page marks that
+// cell and the cells after it as not run. A table: headers and cells
+// separated by a tab, one row per line.
 //
-// De alias `D` (en de constructornamen `Display__...`, uit `module
-// Display`) zijn dus een vaste afspraak met notebook.js.
+// The alias `D` (and the constructor names `Display__...`, from `module
+// Display`) are thus a fixed agreement with notebook.js.
 
 nbCell n v = nbMark "@@begin " n <#> nbRender v <#> nbMark "@@end " n
 
-// Weergave op type (notebookplan fase 3, 5 oktober 2026): notebook_core.js
-// typeert elke expressiecel; bevat het type `Bool`, dan wordt de cel
-// `nbCellT n "<type>" v` (een bool is in de VM gewoon 1/0). Zelfde grenzen
-// als nbShow: lijsten na 100 elementen afgekapt, 40 niveaus diep.
+// Display by type (notebook plan phase 3, 5 October 2026): notebook_core.js
+// types every expression cell; when the type contains `Bool`, the cell
+// becomes `nbCellT n "<type>" v` (a bool is just 1/0 in the VM). The same
+// limits as nbShow: lists cut off after 100 elements, 40 levels deep.
 nbCellT n ty v = nbMark "@@begin " n <#> nbValueT ty v <#> nbMark "@@end " n
 
 nbValueT ty v = printString "@@value" <#> nbNl <#> printString (nbShowT 40 ty v) <#> nbNl
 
-// Sinds 10 oktober 2026 roept de REPL dit aan, met `tbl` (per import het
-// modulevoorvoegsel en de alias, "list L text T"), `cur` (de huidige
-// adressen van de functies van de sessie, voor "(oude versie)") en het type van de cel
-// (of ""). Een functie: `<fn:L.map/2> :: <type>` (prelude: showValX); een
-// type met Bool: als nbCellT; de rest als nbCell.
+// Since 10 October 2026 the REPL calls this, with `tbl` (per import the
+// module prefix and the alias, "list L text T"), `cur` (the current
+// addresses of the session's functions, for "(old version)") and the type of
+// the cell (or ""). A function: `<fn:L.map/2> :: <type>` (prelude: showValX);
+// a type with Bool: as nbCellT; the rest as nbCell.
 nbCellX tbl cur n ty v = nbMark "@@begin " n <#> nbValueX tbl cur ty v <#> nbMark "@@end " n
 
 nbValueX tbl cur ty v =
@@ -67,8 +66,8 @@ nbNl = writeChar 1 10
 
 nbTab = writeChar 1 9
 
-// Een Display-waarde herkennen we aan de naam: een `case` op een waarde van
-// een ander type zou stil op tagnummer matchen (tags zijn per ADT).
+// A Display value is recognized by its name: a `case` on a value of another
+// type would silently match on the tag number (tags are per ADT).
 nbRender v =
   if (typeId v > TYPE_FUNC) (nbRenderAdt v (constrName v)) (nbValue v)
 
@@ -78,7 +77,7 @@ nbRenderAdt v name =
 nbRenderHook v h =
   if (typeId h == TYPE_FUNC) (nbRenderChecked v (applyDynamic h (Cons v Nil))) (nbValue v)
 
-// Een render_-haak die geen Display teruggeeft: dan toch gewoon showVal.
+// A render_ hook that does not return a Display: then just showVal after all.
 nbRenderChecked v d =
   if (typeId d > TYPE_FUNC) (nbRenderCheckedName v d (constrName d)) (nbValue v)
 
@@ -104,47 +103,47 @@ nbDisplay d =
 
 nbFieldRows rows = case rows (Nil -> 0) (Cons r rest -> nbLine (Cons "field" r) <#> nbFieldRows rest)
 
-// D.column: elk onderdeel met zijn eigen @@-kop (de pagina toont ze onder
-// elkaar).
+// D.column: every part with its own @@ header (the page shows them one below
+// the other).
 nbColumn ds = case ds (Nil -> 0) (Cons d rest -> nbRender d <#> nbColumn rest)
 
-// == Interactieve cellen (D.interactive, D.animated; fase E) ==================
-// De REPL roept per expressiecel nbCellI aan, met een sleutel `tok` die de
-// sessie uitdeelt (repl_sapl/mini_repl.spp, nbBatchSrc). Een gewone cel geeft
-// Nil terug, een interactieve [tok, stapper]. De stapper is een functie van
-// een gebeurtenis als tekst (velden gescheiden door een tab, zoals bij de
-// formulieren geëscapet: "click\t0.25\t-0.5", "key\ta", "tick\t120"): hij
-// rekent `update` en `view` uit, tekent de cel opnieuw en geeft de volgende
-// stapper terug. De REPL bewaart hem (`:nbmsg tok gebeurtenis`).
-// Protocol voor de pagina:
+// == Interactive cells (D.interactive, D.animated; phase E) ===================
+// The REPL calls nbCellI per expression cell, with a key `tok` that the
+// session hands out (repl_sapl/mini_repl.spp, nbBatchSrc). An ordinary cell
+// returns Nil, an interactive one [tok, stepper]. The stepper is a function
+// of an event as text (fields separated by a tab, escaped as for the forms:
+// "click\t0.25\t-0.5", "key\ta", "tick\t120"): it computes `update` and
+// `view`, draws the cell again and returns the next stepper. The REPL keeps
+// it (`:nbmsg tok event`).
+// Protocol for the page:
 //   @@begin n
 //   @@interactive
 //   <tok> <ms>
-//   (de weergave van `view model`, zoals een gewone cel)
+//   (the display of `view model`, as for an ordinary cell)
 //   @@end n
-// Een fout in update of view: @@begin n met de melding (zonder @@end), en het
-// model blijft wat het was.
-// De typechecker (met de kop van de sessie ervoor) meldt hier bewust drie
-// dingen: een "oneindig type" bij nbStepNext/nbStepFail (een stapper geeft een
-// stapper terug: zonder wikkeltype niet uit te drukken), bij nbInterFirst
-// een lijst met een string en een functie (de grens naar de REPL, die er
-// alleen Cons/Nil van leest), en bij nbCellIV `Str met Display` (`v` is elke
-// waarde, alleen een Display als hij interactief is; tot 24 oktober 2026
-// verborgen doordat nbInterStart zelf al niet typeerde).
-// Eerst @@begin, dan pas de waarde uitrekenen (zoals nbCellX): een fout in de
-// cel hoort binnen de cel (de pagina wijst er een trap mee aan).
-// Het model bewaren (fase F, docs/2026-10-23_waarden_bewaren_plan.md §11):
-// `mp` het bestand ("" = niet bewaren), `nm` de naam (`@m<hash van de
-// celtekst>`), `mh` de hash van de cel met alles waar ze van afhangt, `mr` 1
-// als de REPL het bewaarde model mag terugzetten (een verse sessie: de cel
-// had nog geen stapper; opnieuw uitvoeren begint wel bij model0).
+// An error in update or view: @@begin n with the message (without @@end), and
+// the model stays what it was.
+// The type checker (with the session's header in front) reports three things
+// here on purpose: an "infinite type" for nbStepNext/nbStepFail (a stepper
+// returns a stepper: not expressible without a wrapper type), for
+// nbInterFirst a list with a string and a function (the boundary to the
+// REPL, which only reads Cons/Nil of it), and for nbCellIV `Str with Display`
+// (`v` is any value, a Display only when it is interactive; until 24 October
+// 2026 hidden because nbInterStart itself did not type).
+// First @@begin, only then compute the value (like nbCellX): an error in the
+// cell belongs inside the cell (the page points at it with a trap).
+// Keeping the model (phase F, docs/2026-10-23_waarden_bewaren_plan.md §11):
+// `mp` the file ("" = do not keep), `nm` the name (`@m<hash of the cell
+// text>`), `mh` the hash of the cell with everything it depends on, `mr` 1
+// when the REPL may restore the kept model (a fresh session: the cell had no
+// stepper yet; running it again does start at model0).
 nbCellI tbl cur n tok ty mp nm mh mr v = nbMark "@@begin " n <#> nbCellIV tbl cur n tok ty mp nm mh mr v
 
 nbCellIV tbl cur n tok ty mp nm mh mr v = if (nbIsInteractive v) (nbInterStart n tok mp nm mh mr v) (nbValueX tbl cur ty v <#> nbMark "@@end " n <#> Nil)
 
-// De cellen van een run op volgorde uitrekenen (elke cel drukt af) en de
-// interactieve verzamelen; de hele lijst is uitgerekend zodra er een eerste
-// cel is (nbCollectKeep is strikt in de rest).
+// Compute the cells of a run in order (every cell prints) and collect the
+// interactive ones; the whole list is computed as soon as there is a first
+// cell (nbCollectKeep is strict in the rest).
 nbCollect cs = case cs (Nil -> Nil) (Cons c r -> nbCollectOne c r)
 
 nbCollectOne !c r = nbCollectKeep c (nbCollect r)
@@ -153,11 +152,11 @@ nbCollectKeep c !rest = case c (Nil -> rest) (Cons t x -> Cons c rest)
 
 nbIsInteractive v = if (typeId v > TYPE_FUNC) (strEqual (constrName v) "Display__DInteractive" \/ strEqual (constrName v) "Display__DConnected") False
 
-// `kop`: wat er na de sleutel op de regel van @@interactive staat: de ms van
-// de klok, en bij een verbonden cel (D.connected) "0 <url>". Een verbonden
-// cel krijgt als update D.connStep: die schrijft de berichten van update
-// als `@@send <tok> <bericht>` (geëscapet), voor de pagina, die ze naar de
-// WebSocket stuurt.
+// `ms`: what follows the key on the line of @@interactive: the ms of the
+// clock, and for a connected cell (D.connected) "0 <url>". A connected cell
+// gets D.connStep as update: it writes the messages of update as
+// `@@send <tok> <message>` (escaped), for the page, which sends them to the
+// WebSocket.
 nbInterStart n tok mp nm mh mr v =
   case v
     (D.DInteractive ms m u vw -> nbInterBegin n tok (list2str (itoa ms)) u vw (MS mp nm mh (nbModelFirst mp nm mh)) (nbModelStart mp nm mh mr m))
@@ -165,11 +164,11 @@ nbInterStart n tok mp nm mh mr v =
 
 nbSends tok msgs = case msgs (Nil -> 0) (Cons x r -> printString "@@send " <#> printString tok <#> printString " " <#> printString (nbEsc x) <#> nbNl <#> nbSends tok r)
 
-// Het eerste beeld; het startmodel meteen bewaren (ook model0: anders bracht
-// een verse sessie na "opnieuw uitvoeren" het oude model terug).
+// The first picture; keep the start model right away (model0 too: otherwise
+// a fresh session brought back the old model after "run again").
 nbInterBegin n tok ms u vw sv !m = nbInterBody tok ms m vw <#> nbMark "@@end " n <#> nbInterFirst n tok ms m u vw (nbModelSave sv m)
 
-// `!sv2`: meteen bewaren (anders pas bij de volgende gebeurtenis).
+// `!sv2`: keep right away (otherwise only at the next event).
 nbInterFirst n tok ms m u vw !sv2 = Cons tok (Cons (nbStepper n tok ms m u vw sv2) Nil)
 
 nbInterShow n tok ms m vw = nbMark "@@begin " n <#> nbInterBody tok ms m vw <#> nbMark "@@end " n
@@ -178,21 +177,21 @@ nbInterBody tok ms m vw = printString "@@interactive" <#> nbNl <#> printString t
 
 nbStepper n tok ms m u vw sv ev = try (nbStepOk n tok ms u vw sv (u (nbEvent ev) m)) (nbStepFail n tok ms m u vw sv)
 
-// `!m2`: het nieuwe model meteen uitrekenen (binnen de try), zodat een lange
-// reeks gebeurtenissen geen keten van uitstellen opbouwt.
+// `!m2`: compute the new model right away (inside the try), so a long series
+// of events does not build up a chain of delays.
 nbStepOk n tok ms u vw sv !m2 = nbInterShow n tok ms m2 vw <#> nbStepNext n tok ms m2 u vw (nbModelSave sv m2)
 
 nbStepNext n tok ms m u vw !sv2 = nbStepper n tok ms m u vw sv2
 
 nbStepFail n tok ms m u vw sv msg = nbMark "@@begin " n <#> printString msg <#> nbNl <#> nbStepper n tok ms m u vw sv
 
-// -- Het model bewaren --------------------------------------------------------
-// Een bestand `<map>/<nm>.<mh>.val` met een kopregel `jmvm-waarde <nm> <mh>`
-// en de tekst van packMax (zoals een `=:`-waarde, dus de motoren bewaren en
-// verplaatsen het net zo). Na elke geslaagde stap, alleen als de tekst
-// veranderde (vergeleken met de vorige, in het geheugen); geschreven met een
-// regel `@@saved <nm> <mh> <pad>`. MS: pad, naam, hash, de laatst bewaarde
-// tekst ("" = nog niets; "-" = te groot).
+// -- Keeping the model --------------------------------------------------------
+// A file `<dir>/<nm>.<mh>.val` with a header line `jmvm-waarde <nm> <mh>` and
+// the text of packMax (like a `=:` value, so the engines keep and move it the
+// same way). After every successful step, only when the text changed
+// (compared with the previous one, in memory); written with a line
+// `@@saved <nm> <mh> <path>`. MS: path, name, hash, the last kept text
+// ("" = nothing yet; "-" = too large).
 ::MS = MS mp nm mh last
 
 nbModelMax = 1000000
@@ -208,19 +207,19 @@ nbModelSaveT mp nm mh last t =
   (if (strEqual t last) (MS mp nm mh last)
   (writeFile mp (strcat (nbModelHdr nm mh) t) <#> printString (strcat "@@saved " (strcat nm (strcat " " (strcat mh (strcat " " (strcat mp "\n")))))) <#> MS mp nm mh t))
 
-nbModelBig mp nm mh last = if (strEqual last "-") (MS mp nm mh last) (printString (strcat "@@savefailed " (strcat nm " te groot\n")) <#> MS mp nm mh "-")
+nbModelBig mp nm mh last = if (strEqual last "-") (MS mp nm mh last) (printString (strcat "@@savefailed " (strcat nm " too large\n")) <#> MS mp nm mh "-")
 
-// Wat er al in het bestand staat (zonder kopregel), zodat het startmodel niet
-// opnieuw geschreven wordt als het teruggezet is of niet veranderde.
+// What is in the file already (without the header line), so the start model
+// is not written again when it was restored or did not change.
 nbModelFirst mp nm mh = if (strlen mp == 0) "" (nbModelBody (nbModelHdr nm mh) (readFile mp))
 
 nbModelBody hdr content = if (nbStarts hdr content) (strslice content (strlen hdr) (strlen content)) ""
 
 nbStarts hdr s = (strlen s >= strlen hdr) /\ strEqual (strslice s 0 (strlen hdr)) hdr
 
-// Het startmodel: het bewaarde als dat er is en mag, anders model0. Een
-// bewaard model dat niet terug te lezen is (een functie die er niet meer is):
-// `@@restorefailed`, en dan model0.
+// The start model: the kept one when there is one and that is allowed,
+// otherwise model0. A kept model that cannot be read back (a function that
+// no longer exists): `@@restorefailed`, and then model0.
 nbModelStart mp nm mh mr m = if ((mr == 0) \/ (strlen mp == 0)) m (nbModelFrom nm m (nbModelBody (nbModelHdr nm mh) (readFile mp)))
 
 nbModelFrom nm m t = if (strlen t == 0) m (try (nbModelRestored nm (unpack t)) (nbModelRestoreErr nm m))
@@ -231,7 +230,7 @@ nbModelRestoreErr nm m msg = printString (strcat "@@restorefailed " (strcat nm (
 
 nbEvent ev = nbEventF (nbTabFields ev)
 
-nbEventF fs = case fs (Nil -> error "lege gebeurtenis") (Cons k r -> nbEventK k r)
+nbEventF fs = case fs (Nil -> error "empty event") (Cons k r -> nbEventK k r)
 
 nbEventK k r =
   if (strEqual k "click") (D.Click (atof (nbNth 0 r)) (atof (nbNth 1 r)))
@@ -241,7 +240,7 @@ nbEventK k r =
   (if (strEqual k "message") (D.Message (nbNth 0 r))
   (if (strEqual k "connected") D.Connected
   (if (strEqual k "disconnected") D.Disconnected
-  (error (strcat "onbekende gebeurtenis: " k))))))))
+  (error (strcat "unknown event: " k))))))))
 
 nbNth !i fs = case fs (Nil -> "") (Cons f r -> if (i == 0) f (nbNth (i - 1) r))
 
@@ -249,7 +248,7 @@ nbInt s = if (strlen s == 0) 0 (if (strat 0 s == '-') (0 - nbDigits s 1 (strlen 
 
 nbDigits s !i !n !acc = if (i >= n) acc (nbDigits s (i + 1) n (acc * 10 + (strat i s - '0')))
 
-// Velden gescheiden door een tab, met \t, \n en \\ (zoals nbEsc).
+// Fields separated by a tab, with \t, \n and \\ (like nbEsc).
 nbTabFields s = nbTabFrom s 0 (strlen s) Nil
 
 nbTabFrom s !i !n acc =
@@ -260,26 +259,26 @@ nbTabFrom s !i !n acc =
 
 nbUnesc c = if (c == 't') 9 (if (c == 'n') 10 c)
 
-// (de prelude van de REPL heeft geen reverse)
+// (the REPL's prelude has no reverse)
 nbRev xs acc = case xs (Nil -> acc) (Cons x r -> nbRev r (Cons x acc))
 
-// == Formulieren (D.form, D.slider, D.choice; lib/display.spp) ==============
-// Protocol na `@@form`: één regel per onderdeel, velden gescheiden door een
-// tab (\t, \n en \\ in een waarde geëscapet; websapl/js/notebook_core.js
+// == Forms (D.form, D.slider, D.choice; lib/display.spp) =====================
+// Protocol after `@@form`: one line per part, fields separated by a tab
+// (\t, \n and \\ escaped in a value; websapl/js/notebook_core.js
 // parseForm):
 //   record <Constructor>
-//   sum <Constructor> <Type>           een waarde van een somtype (zie onder)
-//   alt <Constructor> (<naam> <soort> <opties> <standaard>)*
-//   field <naam> <soort> <waarde> <opties>
-//                                      soort: int float str bool char con other
-//   value <soort> <waarde>             een losse waarde (geen record)
-//   slider <soort> <waarde> <lo> <hi>
-//   choice <waarde> <optie> <optie> ...
-// Een record herkennen we aan __fields_<Naam> (preprocess/records.cfp): de
-// veldtypen staan daar als tekst, want een Bool heeft geen eigen tag.
-// Soort `con`: een veld van een opsommingstype (alleen constructors zonder
-// velden, ::Kleur = Rood | Groen); <opties> zijn dan de constructors,
-// gescheiden door een spatie, anders leeg.
+//   sum <Constructor> <Type>           a value of a sum type (see below)
+//   alt <Constructor> (<name> <kind> <options> <default>)*
+//   field <name> <kind> <value> <options>
+//                                      kind: int float str bool char con other
+//   value <kind> <value>               a single value (not a record)
+//   slider <kind> <value> <lo> <hi>
+//   choice <value> <option> <option> ...
+// A record is recognized by __fields_<Name> (preprocess/records.cfp): the
+// field types are there as text, because a Bool has no tag of its own.
+// Kind `con`: a field of an enumeration type (only constructors without
+// fields, ::Colour = Red | Green); <options> are then the constructors,
+// separated by a space, otherwise empty.
 nbForm v = if (typeId v > TYPE_FUNC) (nbFormAdt v (constrName v) (lookup (nbFieldsName (constrName v)))) (nbFormValue v)
 
 nbFormAdt v name h =
@@ -292,15 +291,15 @@ nbFormFields v !i fs = case fs (Nil -> 0) (Cons p rest -> nbFormField v i p <#> 
 
 nbFormField v !i p = case p (Cons n r -> case r (Cons ty r2 -> nbLine (Cons "field" (Cons n (Cons (nbFieldKind ty) (Cons (nbRecCell v i ty) (Cons (nbEnumOpts ty) Nil)))))))
 
-// == Somtypen (23 oktober 2026) ==============================================
-// Een waarde van een somtype als formulier: eerst een keuze van de
-// constructor, dan de velden van de gekozen constructor. Kan voor een
-// opsommingstype (::Kleur = Rood | Groen) en voor een ADT met getypeerde
-// velden (fase D2, ::Vorm = Cirkel { !r : Float } | Leeg); de veldtypen staan
-// in __alts_<Type> (preprocess/records.cfp, "Cirkel,r,Float;Leeg"). Een type
-// uit een module (Mod__Kleur) of een ander somtype: alleen de waarde.
-// De constructors van een type geeft de VM: lookup "@meta:type:<id of naam>"
-// is "Naam\tCon\tariteit\t..." (vm/meta.h), of "" als het type er niet is.
+// == Sum types (23 October 2026) =============================================
+// A value of a sum type as a form: first a choice of the constructor, then
+// the fields of the chosen constructor. Possible for an enumeration type
+// (::Colour = Red | Green) and for an ADT with typed fields (phase D2,
+// ::Shape = Circle { !r : Float } | Empty); the field types are in
+// __alts_<Type> (preprocess/records.cfp, "Circle,r,Float;Empty"). A type
+// from a module (Mod__Colour) or another sum type: only the value.
+// The VM gives the constructors of a type: lookup "@meta:type:<id or name>"
+// is "Name\tCon\tarity\t..." (vm/meta.h), or "" when the type does not exist.
 nbTypeInfo key = nbTabFields (lookup (strcat "@meta:type:" key))
 
 nbInfoName info = case info (Nil -> "") (Cons n r -> n)
@@ -319,7 +318,7 @@ nbHasModule name = nbHasModuleFrom name 0 (strlen name)
 
 nbHasModuleFrom name !i !n = if (i + 1 >= n) False (if ((strat i name == '_') /\ (strat (i + 1) name == '_')) True (nbHasModuleFrom name (i + 1) n))
 
-// Een eigen type (geen module) met minstens één constructor.
+// An own type (not a module) with at least one constructor.
 nbOwnType info = (strlen (nbInfoName info) > 0) /\ (nbHasModule (nbInfoName info) == False) /\ nbNotEmpty (nbInfoCons info)
 
 nbNotEmpty xs = case xs (Nil -> False) (_ -> True)
@@ -333,7 +332,7 @@ nbFormSumA v con info h =
   (if (typeId h == TYPE_FUNC) (nbFormSumAlts v con (nbInfoName info) (nbParseAlts (applyDynamic h Nil)))
   (if (nbAllNullary (nbInfoCons info)) (nbFormSumAlts v con (nbInfoName info) (nbEnumAlts (nbInfoCons info))) (nbFormValue v)))
 
-// Alternatieven: per constructor de naam en de velden [[veld, type], ...].
+// Alternatives: per constructor the name and the fields [[field, type], ...].
 ::NbAlt = NbAlt !con fields
 
 nbAltCon a = case a (NbAlt c fs -> c)
@@ -357,13 +356,13 @@ nbAltSpecs fs = case fs (Nil -> Nil) (Cons p rest -> Cons (nbPairFst p) (Cons (n
 
 nbAltFields con alts = case alts (Nil -> Nil) (Cons a rest -> if (strEqual (nbAltCon a) con) (nbAltFs a) (nbAltFields con rest))
 
-// De soort van een veldtype: zoals nbKindOfTy, en `con` voor een
-// opsommingstype.
+// The kind of a field type: like nbKindOfTy, and `con` for an enumeration
+// type.
 nbFieldKind ty = nbFieldKindK ty (nbKindOfTy ty)
 
 nbFieldKindK ty k = if (strEqual k "other") (if (nbIsEnum (nbTypeInfoOf ty)) "con" k) k
 
-// Alleen een kale typenaam (geen [Int], Tree a, a) kan een opsommingstype zijn.
+// Only a bare type name (not [Int], Tree a, a) can be an enumeration type.
 nbTypeInfoOf ty = if (nbPlainTypeName ty) (nbTypeInfo ty) Nil
 
 nbPlainTypeName ty = (strlen ty > 0) /\ (strat 0 ty >= 'A') /\ (strat 0 ty <= 'Z') /\ nbNoSpace ty 0 (strlen ty)
@@ -376,9 +375,9 @@ nbEnumOptsI info = if (nbIsEnum info) (nbJoinSp (nbInfoCons info)) ""
 
 nbJoinSp cs = case cs (Nil -> "") (Cons p rest -> case rest (Nil -> nbPairFst p) (_ -> strcat (nbPairFst p) (strcat " " (nbJoinSp rest))))
 
-// Een standaardwaarde (als Sapl-tekst) voor een veld bij het wisselen van
-// constructor; "" als er geen is (een typevariabele, een lijst). Een eigen
-// somtype met een constructor zonder velden (Tree a: Leaf) krijgt die.
+// A default value (as Sapl text) for a field when switching constructor; ""
+// when there is none (a type variable, a list). An own sum type with a
+// constructor without fields (Tree a: Leaf) gets that one.
 nbDefault ty =
   if (strEqual ty "Int") "0"
   (if (strEqual ty "Float") "0.0"
@@ -395,7 +394,7 @@ nbNullaryOf info = if (nbOwnType info) (nbFirstNullary (nbInfoCons info)) ""
 
 nbFirstNullary cs = case cs (Nil -> "") (Cons p rest -> if (strEqual (nbPairSnd p) "0") (nbPairFst p) (nbFirstNullary rest))
 
-// s gesplitst op teken c (zonder escapes).
+// s split on character c (without escapes).
 nbSplit c s = nbSplitFrom c s 0 0 (strlen s)
 
 nbSplitFrom c s !start !i !n =
@@ -413,11 +412,11 @@ nbKindOfTy ty =
   (if (strEqual ty "Bool") "bool"
   (if (strEqual ty "Char") "char" "other"))))
 
-// Een waarde als tekst: een string zoals hij is, een teken als zichzelf.
+// A value as text: a string as it is, a character as itself.
 nbPlain x = if (typeId x == TYPE_STRING) x (if (typeId x == TYPE_CHAR) (list2str (Cons x Nil)) (nbShow x))
 
-// Veld i van een record als tekst; een Bool-veld als True/False. In een eigen
-// functie, zoals nbFieldAt (getField + eval niet midden in een strcat).
+// Field i of a record as text; a Bool field as True/False. In a function of
+// its own, like nbFieldAt (getField + eval not in the middle of a strcat).
 nbRecCell !v !i ty = if (strEqual ty "Bool") (showBoolVal (getField v i)) (nbPlain (getField v i))
 
 nbLine xs = printString (nbTabbed xs) <#> nbNl
@@ -433,28 +432,28 @@ nbEscChar c rest =
   (if (c == 9) (Cons 92 (Cons 't' rest))
   (if (c == 10) (Cons 92 (Cons 'n' rest)) (Cons c rest)))
 
-// D.records xs: een tabel met de veldnamen als kop.
-// __fields_<Naam> van een record; bij een record uit een module heet de
-// constructor `Module__Naam` en de functie `module____fields_Naam`
-// (preprocess/modules.cfp: functies krijgen de modulenaam met een kleine
-// letter ervoor, constructors de modulenaam zelf). Tot 25 oktober 2026 werd
-// alleen de eerste vorm gezocht, en toonden D.records en D.form een record
-// uit een module als gewone waarde.
-// De naam, niet de functie zelf: een functie zonder argumenten die een
-// functie teruggeeft, wordt daar meteen uitgerekend (dan kwam de lijst
-// velden terug in plaats van de functie).
+// D.records xs: a table with the field names as the header.
+// __fields_<Name> of a record; for a record from a module the constructor is
+// called `Module__Name` and the function `module____fields_Name`
+// (preprocess/modules.cfp: functions get the module name with a lower-case
+// letter in front, constructors the module name itself). Until 25 October
+// 2026 only the first form was looked for, and D.records and D.form showed a
+// record from a module as an ordinary value.
+// The name, not the function itself: a function without arguments that
+// returns a function is computed right away there (then the list of fields
+// came back instead of the function).
 nbFieldsName name = if (typeId (lookup (strcat "__fields_" name)) == TYPE_FUNC) (strcat "__fields_" name) (nbFieldsMod name (nbLastSep name (strlen name - 2)))
 
 nbFieldsMod name !i = if (i <= 0) (strcat "__fields_" name) (strcat (nbLowerFirst (strslice name 0 i)) (strcat "____fields_" (strslice name (i + 2) (strlen name))))
 
-// De plek van de laatste "__" in s (zoekend vanaf i omlaag), of -1.
+// The position of the last "__" in s (searching down from i), or -1.
 nbLastSep s !i = if (i < 1) (0 - 1) (if ((strat i s == '_') /\ (strat (i + 1) s == '_')) i (nbLastSep s (i - 1)))
 
 nbLowerFirst s = if (strlen s == 0) s (strcat (list2str (Cons (nbLowerC (strat 0 s)) Nil)) (strslice s 1 (strlen s)))
 
 nbLowerC c = if ((c >= 'A') /\ (c <= 'Z')) (c + 32) c
 
-nbRecords xs = case xs (Nil -> printString "@@text" <#> nbNl <#> printString "(geen rijen)" <#> nbNl) (Cons r rest -> nbRecordsH xs (lookup (nbFieldsName (constrName r))))
+nbRecords xs = case xs (Nil -> printString "@@text" <#> nbNl <#> printString "(no rows)" <#> nbNl) (Cons r rest -> nbRecordsH xs (lookup (nbFieldsName (constrName r))))
 
 nbRecordsH xs h = if (typeId h == TYPE_FUNC) (nbRecordsF xs (applyDynamic h Nil)) (nbValue xs)
 
@@ -485,11 +484,11 @@ nbCellText c = if (typeId c == TYPE_STRING) c (nbShow c)
 
 nbValue v = printString "@@value" <#> nbNl <#> printString (nbShow v) <#> nbNl
 
-// showVal, maar met grenzen, zodat een oneindige waarde de pagina niet laat
-// hangen: elke lijst (op elk niveau) na 100 elementen afgekapt, en na 40
-// niveaus diep "...". Verder als showVal (repl/stddyn.cfp): show_-haken,
-// tupels als (a, b), modulenamen zonder voorvoegsel (displayConName).
-// (Tot 27 september 2026 alleen de buitenste lijst; `[L.from 1]` hing.)
+// showVal, but with limits, so an infinite value does not make the page
+// hang: every list (at every level) cut off after 100 elements, and "..."
+// after 40 levels deep. Otherwise like showVal (repl/stddyn.cfp): show_
+// hooks, tuples as (a, b), module names without a prefix (displayConName).
+// (Until 27 September 2026 only the outer list; `[L.from 1]` hung.)
 nbShow v = nbShowD 40 v
 
 nbShowD d v = if (d == 0) "..." (nbShowTid d v (typeId v))
@@ -503,10 +502,10 @@ nbShowAdt d v name =
 
 nbShowHook d v name h = if (typeId h == TYPE_FUNC) (applyDynamic h (Cons v Nil)) (nbShowGeneric d v name (getConstrArity v))
 
-// Een record (er is een __fields_<Naam>, preprocess/records.cfp) als
-// `Naam { veld = waarde, ... }`, met een Bool-veld als True/False (15 oktober
-// 2026; in een cel maakt de preprocessor geen show_<Naam>, want de cel
-// definieert geen showVal).
+// A record (there is a __fields_<Name>, preprocess/records.cfp) as
+// `Name { field = value, ... }`, with a Bool field as True/False (15 October
+// 2026; in a cell the preprocessor makes no show_<Name>, because the cell
+// defines no showVal).
 nbShowGeneric d v name arity = nbShowRec d v name arity (lookup (nbFieldsName name))
 
 nbShowRec d v name arity h =
@@ -530,9 +529,9 @@ nbFields d v i n =
   if (i >= n) ""
   (if (i == n - 1) (nbFieldAt d v i) (strcat (nbFieldAt d v i) (strcat ", " (nbFields d v (i + 1) n))))
 
-// Een veld in een eigen functie (11 oktober 2026, zoals showFieldAt in de
-// prelude): de getField + eval niet met al een argument van strcat in het
-// frame, anders past `eval` een gedeeltelijke toepassing in het veld toe.
+// A field in a function of its own (11 October 2026, like showFieldAt in the
+// prelude): the getField + eval not with an argument of strcat already in
+// the frame, otherwise `eval` applies a partial application in the field.
 nbFieldAt d !v !i = nbShowD d (getField v i)
 
 nbItems d k xs =

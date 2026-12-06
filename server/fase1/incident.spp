@@ -9,13 +9,13 @@
 // kanten dezelfde typetekst gebruiken (W.packT vergelijkt het type als
 // tekst: "[Incident.Incident]" hier, en niet "[I.Incident]" in de module die importeert).
 module Incident
-import "lib/waarden.spp" as W
-import "lib/verbinding.spp" as V
+import "lib/values.spp" as W
+import "lib/connection.spp" as V
 
 ::Incident = { !nr : Int, !plaats : Str, !ernst : Int, !status : Str }
 
-// Eerst V.heel: alleen data over de lijn (zie lib/verbinding.spp).
-pakken xs = W.packT "[Incident.Incident]" (V.heel xs)
+// Eerst V.whole: alleen data over de lijn (zie lib/connection.spp).
+pakken xs = W.packT "[Incident.Incident]" (V.whole xs)
 
 uitpakken s = W.unpackT "[Incident.Incident]" s
 

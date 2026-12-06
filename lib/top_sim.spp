@@ -4,7 +4,7 @@
 // Twee (of meer) tabbladen voeren elk een taak uit (lib/top.spp). Hun
 // gedeelde data (bronnen) staat op een server: de echte server/shares.spp,
 // dezelfde pure `S.step` die achter de gastheer (server/gastheer/host.js)
-// draait. Tabbladen en server praten met de regels van lib/verbinding.spp
+// draait. Tabbladen en server praten met de regels van lib/connection.spp
 // (`lees`, `schrijf`, `update`, `ok`, `conflict`), met de waarde als W.packT.
 // De berichten gaan niet over een netwerk maar door een wachtrij die je
 // ziet en zelf bezorgt (of automatisch): zo kun je een botsing maken door
@@ -31,8 +31,8 @@ module TopSim
 import "lib/list.spp" as L
 import "lib/text.spp" as T
 import "lib/display.spp" as D
-import "lib/waarden.spp" as W
-import "lib/verbinding.spp" as V
+import "lib/values.spp" as W
+import "lib/connection.spp" as V
 import "server/shares.spp" as S
 import "lib/top.spp" as Top
 import "lib/codehash.spp" as CH
@@ -74,7 +74,7 @@ stapServer regel srv = case srv (Server sh bw -> case (S.step regel sh) (S.Stap 
 
 bewaarUit uit bw = case uit (Nil -> bw) (Cons l rest -> bewaarUit rest (if (T.startsWith "bewaar " l) (bewaarRegel l bw) bw))
 
-bewaarRegel l bw = let naam = V.nde 1 (V.velden 2 l) in L.append (L.filter (nietBewaardAls naam) bw) [Bewaard naam l]
+bewaarRegel l bw = let naam = V.nth 1 (V.fields 2 l) in L.append (L.filter (nietBewaardAls naam) bw) [Bewaard naam l]
 
 nietBewaardAls naam b = case b (Bewaard n r -> T.equal n naam == False)
 
@@ -173,7 +173,7 @@ naTab tab w =
 
 nietIn bs b = heeftBron (Top.naamVan b) bs == False
 
-leesBericht !s b = NaarServer s (V.lees (Top.naamVan b))
+leesBericht !s b = NaarServer s (V.read (Top.naamVan b))
 
 bronnenVan w = case w (Wereld srv bs tabs rij log a au cd -> bs)
 
@@ -209,38 +209,38 @@ schrijftOp naam x = T.equal (opBron x) naam
 schrijftNietOp naam x = schrijftOp naam x == False
 
 schrijfBericht !s w x = let bs = bronnenVan w, cd = codeVan w in case x
-  (Top.Schrijf n v val van -> NaarServer s (V.schrijf n v (inpakken cd (Top.typeVan (bronMet n bs)) val)))
-  (Top.Gebeurt b e van -> NaarServer s (V.regel ["schrijf", Top.naamVan b, "0", S.soortGebeurtenis, V.esc (W.packT typeGebeurtenis (V.heel e))]))
+  (Top.Schrijf n v val van -> NaarServer s (V.write n v (inpakken cd (Top.typeVan (bronMet n bs)) val)))
+  (Top.Gebeurt b e van -> NaarServer s (V.line ["schrijf", Top.naamVan b, "0", S.soortGebeurtenis, V.esc (W.packT typeGebeurtenis (V.whole e))]))
 
-// Wat er over de draad gaat, is data (V.heel), behalve de stand van een
+// Wat er over de draad gaat, is data (V.whole), behalve de stand van een
 // taak: die bevat functies (de voortzettingen). Die gaat met pack, en met
 // Code opHash met CH.packH: elke functie met de hash van haar code, zodat
 // een lopende taak na een nieuwe versie van de code de oude versie houdt
 // (trede 7; fase 3 van het client-server-ontwerp).
-alsData ty val = if (T.equal ty "Taak") val (V.heel val)
+alsData ty val = if (T.equal ty "Taak") val (V.whole val)
 
 // Uitpakken gaat voor een taak altijd met CH.unpackH: een tekst zonder
 // hashes leest die zoals unpack (op naam), een tekst met hashes met precies
 // die code. Of er hashes in staan, besliste wie de stand schreef.
-inpakken cd ty val = if (T.equal ty "Taak" /\ codeOpHash cd) (T.concat [W.kop, ty, Top.nl, CH.packH val]) (W.packT ty (alsData ty val))
+inpakken cd ty val = if (T.equal ty "Taak" /\ codeOpHash cd) (T.concat [W.header, ty, Top.nl, CH.packH val]) (W.packT ty (alsData ty val))
 
 uitpakkenTekst ty tekst =
-  if (T.equal ty "Taak") (uitpakkenH ty tekst (W.regelEind tekst 6 (strlen tekst))) (W.unpackT ty tekst)
+  if (T.equal ty "Taak") (uitpakkenH ty tekst (W.lineEnd tekst 6 (strlen tekst))) (W.unpackT ty tekst)
 
 uitpakkenH ty tekst !e =
-  if (W.zelfdeType ty (W.typeOf tekst)) (CH.unpackH (strslice tekst (e + 1) (strlen tekst)))
-  (error (T.concat ["unpackT: verwacht ", ty, ", gevonden ", W.typeOf tekst]))
+  if (W.sameType ty (W.typeOf tekst)) (CH.unpackH (strslice tekst (e + 1) (strlen tekst)))
+  (error (T.concat ["unpackT: expected ", ty, ", found ", W.typeOf tekst]))
 
 codeOpHash cd = case cd (Code h d k -> h)
 
 // Een regel van de server voor dit tabblad.
 ontvang regel tab w =
   case tab (Tab n s t bs k o wa ->
-    case (V.antwoord regel)
+    case (V.answer regel)
       (V.Update b v tekst -> naTab (metWaarde b v (uitpakken b tekst w) tab) w)
       (V.Ok b v -> naTab (bevestigd b v tab) w)
       (V.Conflict b v tekst -> naTab (gebotst b v (uitpakken b tekst w) tab) w)
-      (V.Fout m -> naTab (geweigerd m tab) w)
+      (V.Error m -> naTab (geweigerd m tab) w)
       (_ -> w))
 
 uitpakken b tekst w = uitpakkenTekst (Top.typeVan (bronMet b (bronnenVan w))) tekst
@@ -429,7 +429,7 @@ naarServer !s regel w =
       (NaStap srv2 uit -> Wereld srv2 bs tabs (L.append rij (L.concatMap serverUit uit)) (logServer uit log) a au cd))
 
 // `to 1,2 <bericht>` wordt een bericht per tabblad; `bewaar` alleen in het log.
-serverUit l = if (T.startsWith "to " l) (L.map (naarSessie (V.naVeld 2 l)) (L.map V.leesGetal (T.split ',' (V.nde 1 (V.velden 2 l))))) Nil
+serverUit l = if (T.startsWith "to " l) (L.map (naarSessie (V.afterField 2 l)) (L.map V.readNum (T.split ',' (V.nth 1 (V.fields 2 l))))) Nil
 
 naarSessie regel !s = NaarTab s regel
 

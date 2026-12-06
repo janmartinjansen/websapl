@@ -1,29 +1,29 @@
-// lib/codehash.spp -- pack/unpack met een code-hash per functie (28 oktober 2026).
-// Plan: docs/2026-10-28_fase3_code_verhuizen_plan.md, stap 1.
+// lib/codehash.spp -- pack/unpack with a code hash per function (28 October 2026).
+// Plan: docs/2026-10-28_fase3_code_verhuizen_plan.md, step 1.
 //
-// Gebruik:  import "lib/codehash.spp" as CH
-//           s = CH.packH x        -- zoals pack, met `naam#<hash>` bij elke functie
-//           CH.unpackH s          -- zoals unpack, met de versie die bij de hash past
+// Use:  import "lib/codehash.spp" as CH
+//       s = CH.packH x        -- like pack, with `name#<hash>` for every function
+//       CH.unpackH s          -- like unpack, with the version that fits the hash
 //
-// Een ingepakte waarde noemt functies op naam. Leest een ander programma (of
-// een latere REPL-sessie) haar terug, dan kan die naam bij andere code horen.
-// packH zet achter elke functie een hash over haar code; unpackH zoekt onder
-// de versies met die naam de versie met precies die code, en geeft anders een
-// fout ("functie f is anders dan toen deze waarde werd ingepakt").
+// A packed value names functions by name. When another program (or a later
+// REPL session) reads it back, that name may belong to other code. packH puts
+// a hash of its code after every function; unpackH looks among the versions
+// with that name for the version with exactly that code, and otherwise gives
+// an error ("function f differs from when this value was packed").
 //
-// De hash gaat over de geladen code, niet over de bron of de namen: alle
-// functies die vanaf de functie bereikbaar zijn, in een vaste volgorde (de
-// eerste keer dat de doorloop er een tegenkomt, krijgt ze het volgende
-// nummer, en een verwijzing telt als dat nummer). Per functie de instructies
-// die vanaf haar ingang bereikbaar zijn; string-literals, typen en CAF's (via
-// de functie die hem vult: `pushfunc f; create; setcaf k`) op inhoud. Zo telt
-// ook een gewijzigde aangeroepen functie mee, en recursie vanzelf.
+// The hash is over the loaded code, not over the source or the names: all
+// functions reachable from the function, in a fixed order (the first time
+// the walk meets one, it gets the next number, and a reference counts as
+// that number). Per function the instructions reachable from its entry;
+// string literals, types and CAFs (through the function that fills it:
+// `pushfunc f; create; setcaf k`) by content. So a changed called function
+// counts too, and recursion by itself.
 //
-// De VM levert alleen de bouwstenen (vm/dynamics.h): `packMax (0 - 2) x`
-// schrijft elke functie als `naam:adres`, `unpack` leest `naam:adres` als
-// precies die ingang, `lookup "@meta:code:<a>"` geeft de woorden van een
-// functie (de opcodes zoals vóór makeCode) en `lookup "@meta:string:<k>"`
-// een string-literal. Alles hier is gewoon Sapl, zonder stdlib.
+// The VM gives only the building blocks (vm/dynamics.h): `packMax (0 - 2) x`
+// writes every function as `name:address`, `unpack` reads `name:address` as
+// exactly that entry, `lookup "@meta:code:<a>"` gives the words of a function
+// (the opcodes as before makeCode) and `lookup "@meta:string:<k>"` a string
+// literal. Everything here is plain Sapl, without stdlib.
 module CodeHash
 
 ::ChL = ChNil | ChCons x xs
@@ -35,27 +35,27 @@ module CodeHash
 ::ChSt = ChSt ctx last memo chosen
 ::ChRw = ChRw text st
 
-// == De ingangen ===============================================================
+// == The entry points ==========================================================
 
-// pack met een hash achter elke functie (`naam#<16 hex>`), per naam en ingang
-// alleen als het adres anders is dan de vorige keer in de tekst.
+// pack with a hash after every function (`name#<16 hex>`), per name and entry
+// only when the address differs from the previous time in the text.
 packH x = chRewrite 0 (packMax (0 - 2) x)
 
-// unpack met de versie die bij de hash past (zie boven). Een tekst zonder
-// hashes leest zoals unpack.
+// unpack with the version that fits the hash (see above). A text without
+// hashes reads like unpack.
 unpackH t = unpack (chRewrite 1 t)
 
-// De code-hash van de functie-ingang op adres a (16 hex).
+// The code hash of the function entry at address a (16 hex).
 hashAt !a = chHex (chHashOf (chNewCtx a) a)
 
-// == Getallen en tekst ===========================================================
+// == Numbers and text ============================================================
 
 chTwo31 = 65536 * 32768
 chTwo32 = 65536 * 65536
 
-// Een woord uit een array van 4 bytes: native 0..2^32-1, op wasm (long van
-// 32 bits) negatief vanaf 2^31; chU maakt er 0..2^32-1 van, chW een getal
-// met teken (een sprong terug).
+// A word from an array of 4 bytes: natively 0..2^32-1, on wasm (32-bit long)
+// negative from 2^31; chU makes 0..2^32-1 of it, chW a signed number (a jump
+// back).
 chU !w = if (w < 0) (w + chTwo32) w
 chS !u = if (u >= chTwo31) (u - chTwo32) u
 chW j !k = chS (chU (get k j))
@@ -67,10 +67,10 @@ chNumAt t !i !e !acc = if (i >= e) acc (chNumAt t (i + 1) e (acc * 10 + (ord (st
 chStrEq a b = if (strlen a == strlen b) (chStrEqAt a b 0 (strlen a)) False
 chStrEqAt a b !i !n = if (i >= n) True (if (strat i a == strat i b) (chStrEqAt a b (i + 1) n) False)
 
-// De eerste positie van teken c in t vanaf i (vóór e), of e.
+// The first position of character c in t from i (before e), or e.
 chFind t c !i !e = if (i >= e) e (if (strat i t == c) i (chFind t c (i + 1) e))
 
-// == Een hash: twee banen van 31 bits ============================================
+// == A hash: two lanes of 31 bits ================================================
 
 chP1 = 2147483647
 chP2 = 2147483629
@@ -84,10 +84,10 @@ chMixStrAt !h s !i !n = if (i >= n) (chMix h 256) (chMixStrAt (chMix h (ord (str
 chHex h = case h (ChH a b -> strappend (chHex8 a 8 "") (chHex8 b 8 ""))
 chHex8 !x !k acc = if (k == 0) acc (chHex8 (x / 16) (k - 1) (strappend (strslice chDigits (x % 16) (x % 16 + 1)) acc))
 
-// == Bomen: op getal en op tekst =================================================
+// == Trees: by number and by text ================================================
 
-// Op getal; de sleutel eerst verhaspeld, zodat oplopende adressen geen
-// scheve boom geven.
+// By number; the key scrambled first, so increasing addresses do not give a
+// skewed tree.
 chScr !k = (k * 1103515245 + 12345) % chTwo31
 
 chIGet t !k d = chIGetH t (chScr k) k d
@@ -104,7 +104,7 @@ chIPutN !h !k v !h2 !k2 v2 l r =
   (if (h > h2) (ChNode h2 k2 v2 l (chIPutH r h k v))
   (if (k == k2) (ChNode h2 k2 v l r) (ChNode h2 k2 v2 l (chIPutH r h k v))))
 
-// Op tekst (de hash van de VM, lookup "@meta:hash:").
+// By text (the VM's hash, lookup "@meta:hash:").
 chSKey s = lookup (strappend "@meta:hash:" s)
 chSGet t s d = chSGetH t (chSKey s) s d
 chSGetH t !h s d = case t (ChSLeaf -> d) (ChSNode h2 k2 v l r -> chSGetN h s d h2 k2 v l r)
@@ -123,10 +123,10 @@ chSPutN !h s v !h2 k2 v2 l r =
 chRev xs = chRevAcc xs ChNil
 chRevAcc xs acc = case xs (ChNil -> acc) (ChCons x r -> chRevAcc r (ChCons x acc))
 
-// == De code van één functie =====================================================
+// == The code of one function ====================================================
 
-// Per aanroep van packH/unpackH (niet als CAF: een REPL-stuk erbij verandert
-// het programma): het eind van de code, en lui wie elke CAF vult.
+// Per call of packH/unpackH (not as a CAF: a REPL chunk added changes the
+// program): the end of the code, and lazily who fills each CAF.
 chNewCtx x = let !e = lookup "@meta:codeend" in ChCtx e (chCafScan e)
 
 chCafScan !e = let j = lookup (strappend "@meta:code:0:" (chNum e)) in chCafWalk j 0 (strlen j) (0 - 1) (0 - 1) ChLeaf
@@ -147,14 +147,14 @@ chTerminal !op !sub =
   (if (op == chOp_JMP) True (if (op == chOp_STOP) True (if (op == chOp_JMPT) True
   (if (op == chOp__AUX) (sub == chAux_GoJMP) False))))))
 
-// Het aantal sprongen vanaf positie rp: rel*n (jmpt, jmptable) heeft er n.
+// The number of jumps from position rp: rel*n (jmpt, jmptable) has n of them.
 chRelCount j !o !op !sub !rp =
   if (op == chOp_JMPT) (chW j (o + rp - 1))
   (if (op == chOp__AUX) (if (sub == chAux_JMPTable) (chW j (o + rp - 1)) 1) 1)
 
-// De instructies (posities) die vanaf 0 bereikbaar zijn: doorlopen en
-// sprongen binnen het stuk. Een sprong of doorloop naar buiten wordt een
-// verwijzing naar een andere functie (zie chEmit).
+// The instructions (positions) reachable from 0: fall-through and jumps
+// within the piece. A jump or fall-through to outside becomes a reference to
+// another function (see chEmit).
 chReach j !n todo set = case todo (ChNil -> set) (ChCons o rest -> chReachAt j n o rest set)
 chReachAt j !n !o rest set =
   if (o < 0) (chReach j n rest set)
@@ -169,8 +169,8 @@ chSucc j !n !o !op !sub rest =
 
 chRels j !o !p !c rest = if (c == 0) rest (chRels j o (p + 1) (c - 1) (ChCons (o + chW j p) rest))
 
-// De woorden van de functie op adres s, als ChW (een woord) en ChR (een
-// andere functie), alleen de bereikbare instructies, in volgorde.
+// The words of the function at address s, as ChW (a word) and ChR (another
+// function), only the reachable instructions, in order.
 chDecode ctx !s =
   let j = lookup (strappend "@meta:code:" (chNum s)),
       !n = strlen j in
@@ -186,7 +186,7 @@ chEmitAt ctx j !s !n set !o !op !sub acc =
 chFirst !op = if (op == chOp__AUX) 2 1
 chOpHead !op !sub acc = if (op == chOp__AUX) (ChCons (ChW (chU sub)) (ChCons (ChW op) acc)) (ChCons (ChW op) acc)
 
-// Loopt een bereikbare instructie door voorbij het eind: de volgende functie.
+// When a reachable instruction runs on past the end: the next function.
 chFall ctx !s !n !o !len !op !sub acc =
   if (chTerminal op sub) acc
   (if (o + len < n) acc
@@ -211,12 +211,12 @@ chIsRelR !p !rp j !o !op !sub =
   if (rp == 0) False
   (if (p < rp) False (p < rp + chRelCount j o op sub rp))
 
-// Een sprong binnen de functie: de afstand; naar buiten: die functie.
+// A jump within the function: the distance; to outside: that function.
 chRelItem !s !n !t !w acc = if (t < 0) (ChCons (ChR (s + t)) acc) (if (t >= n) (ChCons (ChR (s + t)) acc) (ChCons (ChW (chU w)) acc))
 
-// == De hash van een functie =======================================================
+// == The hash of a function ========================================================
 
-// Een doorloop vanaf root; idx: adres -> nummer, byI: nummer -> adres.
+// A walk from root; idx: address -> number, byI: number -> address.
 chHashOf ctx !root = chWalk ctx (chIPut ChLeaf root 0) (chIPut ChLeaf 0 root) 1 0 chBegin
 
 chWalk ctx idx byI !cnt !i !h =
@@ -235,29 +235,29 @@ chWalkRef ctx idx byI !cnt !i !h rest !a !k =
   if (k >= 0) (chWalkItems ctx idx byI cnt i (chMix (chMix h (chTwo32 - 1)) k) rest)
   (chWalkItems ctx (chIPut idx a cnt) (chIPut byI cnt a) (cnt + 1) i (chMix (chMix h (chTwo32 - 1)) cnt) rest)
 
-// De hash van adres a als tekst, bewaard in memo (per aanroep van packH/unpackH).
+// The hash of address a as text, kept in memo (per call of packH/unpackH).
 chHashMemo ctx memo !a = chHashMemo2 ctx memo a (chIGet memo a "")
 chHashMemo2 ctx memo !a hx = if (strlen hx > 0) hx (chHex (chHashOf ctx a))
 
-// == De tekst herschrijven ===========================================================
+// == Rewriting the text ==============================================================
 
-// mode 0 (packH): `naam:adres` wordt `naam#hash` (of `naam` als dezelfde naam
-// en ingang het vorige keer ook dat adres hadden); mode 1 (unpackH):
-// `naam#hash` wordt `naam:adres` (de nieuwste versie met die hash), en een
-// latere `naam` zonder hash dezelfde versie.
+// mode 0 (packH): `name:address` becomes `name#hash` (or `name` when the same
+// name and entry had that address the previous time too); mode 1 (unpackH):
+// `name#hash` becomes `name:address` (the newest version with that hash), and
+// a later `name` without a hash the same version.
 chRewrite !mode t = chScan mode t 0 (strlen t) 0 0 False (ChSt (chNewCtx mode) ChSLeaf ChLeaf ChSLeaf) ChNil
 
-// Een token loopt tot een spatie; een string `s<es>:<len>:<bytes>` tot het
-// eind van zijn bytes (die spaties kunnen bevatten). names: hoeveel namen er
-// nog komen (na K of Q: type en constructor); fn: het volgende token is een
-// functienaam (na T, P of F).
+// A token runs up to a space; a string `s<es>:<len>:<bytes>` to the end of
+// its bytes (which may contain spaces). names: how many names are still to
+// come (after K or Q: type and constructor); fn: the next token is a function
+// name (after T, P or F).
 chScan !mode t !p !n !copied !names !fn st pieces =
   if (p >= n) (chJoin (chRev (ChCons (strslice t copied n) pieces)))
   (if (strat p t == ' ') (chScan mode t (p + 1) n copied names fn st pieces)
   (chScanTok mode t p (chFind t ' ' p n) n copied names fn st pieces))
 
 chScanTok !mode t !p !e !n !copied !names !fn st pieces =
-  if fn (chFunc mode t p e n copied st pieces (chIngang t e n))
+  if fn (chFunc mode t p e n copied st pieces (chEntry t e n))
   (if (names > 0) (chScan mode t e n copied (names - 1) False st pieces)
   (if (e == p + 1) (chOne mode t p e n copied st pieces (strat p t))
   (if (strat p t == 's') (chScan mode t (chStrEnd t p n) n copied 0 False st pieces)
@@ -271,18 +271,18 @@ chOne !mode t !p !e !n !copied st pieces !c =
   (if (c == 'F') (chScan mode t e n copied 0 True st pieces)
   (chScan mode t e n copied 0 False st pieces)))))
 
-// Het eind van een string-token: na `s<es>:<len>:` nog len * es bytes.
+// The end of a string token: after `s<es>:<len>:` another len * es bytes.
 chStrEnd t !p !n =
   let !c1 = chFind t ':' p n,
       !c2 = chFind t ':' (c1 + 1) n in
   c2 + 1 + chNumAt t (c1 + 1) c2 0 * chNumAt t (p + 1) c1 0
 
-// De ingang (S of L) na de functienaam.
-chIngang t !e !n = strslice t (chSkipSp t e n) (chSkipSp t e n + 1)
+// The entry (S or L) after the function name.
+chEntry t !e !n = strslice t (chSkipSp t e n) (chSkipSp t e n + 1)
 chSkipSp t !i !n = if (i >= n) n (if (strat i t == ' ') (chSkipSp t (i + 1) n) i)
 
-chFunc !mode t !p !e !n !copied st pieces ing =
-  let rw = (if (mode == 0) (chPackTok t p e st ing) (chUnpackTok t p e st ing)) in
+chFunc !mode t !p !e !n !copied st pieces entry =
+  let rw = (if (mode == 0) (chPackTok t p e st entry) (chUnpackTok t p e st entry)) in
   case rw (ChRw text st2 -> chScan mode t e n e 0 False st2 (ChCons text (ChCons (strslice t copied p) pieces)))
 
 chStCtx st = case st (ChSt c l m ch -> c)
@@ -290,42 +290,42 @@ chStLast st = case st (ChSt c l m ch -> l)
 chStMemo st = case st (ChSt c l m ch -> m)
 chStChosen st = case st (ChSt c l m ch -> ch)
 
-// packH: `naam:adres`.
-chPackTok t !p !e st ing = chPackTok2 t p e st ing (chFind t ':' p e)
-chPackTok2 t !p !e st ing !c =
+// packH: `name:address`.
+chPackTok t !p !e st entry = chPackTok2 t p e st entry (chFind t ':' p e)
+chPackTok2 t !p !e st entry !c =
   if (c >= e) (ChRw (strslice t p e) st)
-  (chPackTok3 (strslice t p c) (chNumAt t (c + 1) e 0) st ing)
-chPackTok3 naam !a st ing =
-  let key = strappend naam (strappend " " ing) in
-  if (chSGet (chStLast st) key (0 - 1) == a) (ChRw naam st)
-  (chPackTok4 naam a st key (chHashMemo (chStCtx st) (chStMemo st) a))
-chPackTok4 naam !a st key hx =
-  ChRw (strappend naam (strappend "#" hx))
+  (chPackTok3 (strslice t p c) (chNumAt t (c + 1) e 0) st entry)
+chPackTok3 name !a st entry =
+  let key = strappend name (strappend " " entry) in
+  if (chSGet (chStLast st) key (0 - 1) == a) (ChRw name st)
+  (chPackTok4 name a st key (chHashMemo (chStCtx st) (chStMemo st) a))
+chPackTok4 name !a st key hx =
+  ChRw (strappend name (strappend "#" hx))
        (ChSt (chStCtx st) (chSPut (chStLast st) key a) (chIPut (chStMemo st) a hx) (chStChosen st))
 
-// unpackH: `naam#hash` of `naam`.
-chUnpackTok t !p !e st ing = chUnpackTok2 t p e st ing (chFind t '#' p e)
-chUnpackTok2 t !p !e st ing !h =
-  if (h >= e) (chBare (strslice t p e) st ing)
-  (chHashed (strslice t p h) (strslice t (h + 1) e) st ing (lookup (strappend "@meta:faddrs:" (strslice t p h))))
+// unpackH: `name#hash` or `name`.
+chUnpackTok t !p !e st entry = chUnpackTok2 t p e st entry (chFind t '#' p e)
+chUnpackTok2 t !p !e st entry !h =
+  if (h >= e) (chBare (strslice t p e) st entry)
+  (chHashed (strslice t p h) (strslice t (h + 1) e) st entry (lookup (strappend "@meta:faddrs:" (strslice t p h))))
 
-chBare naam st ing = chBare2 naam st (chSGet (chStChosen st) (strappend naam (strappend " " ing)) (0 - 1))
-chBare2 naam st !a = if (a < 0) (ChRw naam st) (ChRw (strappend naam (strappend ":" (chNum a))) st)
+chBare name st entry = chBare2 name st (chSGet (chStChosen st) (strappend name (strappend " " entry)) (0 - 1))
+chBare2 name st !a = if (a < 0) (ChRw name st) (ChRw (strappend name (strappend ":" (chNum a))) st)
 
-// De versies (alle ingangen met die naam, in laadvolgorde): van nieuw naar oud.
-chHashed naam hx st ing cands =
-  if (strlen cands == 0) (ChRw naam st)
-  (chTry naam hx st (strappend naam (strappend " " ing)) cands (strlen cands - 1))
-chTry naam hx st key cands !k =
-  if (k < 0) (error (strappend "unpack: functie " (strappend naam " is anders dan toen deze waarde werd ingepakt (andere code)")))
-  (chTryAt naam hx st key cands k (chU (get k cands)))
-chTryAt naam hx st key cands !k !a = chTryHx naam hx st key cands k a (chHashMemo (chStCtx st) (chStMemo st) a)
-chTryHx naam hx st key cands !k !a h2 =
+// The versions (all entries with that name, in load order): from new to old.
+chHashed name hx st entry cands =
+  if (strlen cands == 0) (ChRw name st)
+  (chTry name hx st (strappend name (strappend " " entry)) cands (strlen cands - 1))
+chTry name hx st key cands !k =
+  if (k < 0) (error (strappend "unpack: function " (strappend name " differs from when this value was packed (other code)")))
+  (chTryAt name hx st key cands k (chU (get k cands)))
+chTryAt name hx st key cands !k !a = chTryHx name hx st key cands k a (chHashMemo (chStCtx st) (chStMemo st) a)
+chTryHx name hx st key cands !k !a h2 =
   let st2 = ChSt (chStCtx st) (chStLast st) (chIPut (chStMemo st) a h2) (chStChosen st) in
-  if (chStrEq hx h2) (ChRw (strappend naam (strappend ":" (chNum a))) (ChSt (chStCtx st2) (chStLast st2) (chStMemo st2) (chSPut (chStChosen st2) key a)))
-  (chTry naam hx st2 key cands (k - 1))
+  if (chStrEq hx h2) (ChRw (strappend name (strappend ":" (chNum a))) (ChSt (chStCtx st2) (chStLast st2) (chStMemo st2) (chSPut (chStChosen st2) key a)))
+  (chTry name hx st2 key cands (k - 1))
 
-// Strings samenvoegen, steeds twee aan twee (geen kwadratisch kopiëren).
+// Join strings, two by two each time (no quadratic copying).
 chJoin xs = case xs (ChNil -> "") (ChCons x r -> chJoin1 x r)
 chJoin1 x r = case r (ChNil -> x) (ChCons y s -> chJoin (chPairs (ChCons x r)))
 chPairs xs = case xs (ChNil -> ChNil) (ChCons a r -> chPairs1 a r)

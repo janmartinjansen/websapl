@@ -19,10 +19,10 @@
 // voor een nieuw incident, druk **d** (met de focus in de uitvoer) om het
 // eerste open incident te sluiten.
 //
-// Wat er over de lijn gaat, staat in `lib/verbinding.spp`; de typen deelt
+// Wat er over de lijn gaat, staat in `lib/connection.spp`; de typen deelt
 // de server met dit notebook via `server/fase1/incident.spp`.
 //%%
-import "lib/verbinding.spp" as V
+import "lib/connection.spp" as V
 import "server/fase1/incident.spp" as I
 import "lib/text.spp" as T
 
@@ -38,9 +38,9 @@ import "lib/text.spp" as T
 begin = Stand (0 - 1) [] [] False "nog niet verbonden"
 
 stap ev m = case ev
-  (D.Connected -> D.Reply (met m "verbonden") [V.lees "incidenten"])
+  (D.Connected -> D.Reply (met m "verbonden") [V.read "incidenten"])
   (D.Disconnected -> D.Reply (Stand (0 - 1) (lijst m) [] False "de verbinding is weg") [])
-  (D.Message r -> ontvang (V.antwoord r) m)
+  (D.Message r -> ontvang (V.answer r) m)
   (D.Click x y -> wijzig (plakAchter (lijst m) (nieuw (lijst m))) m)
   (D.Key k -> if (k == "d") (wijzig (sluitEerste (lijst m)) m) (D.Reply m []))
   (_ -> D.Reply m [])
@@ -53,13 +53,13 @@ wijzig xs m =
   (if (wacht m) (D.Reply (Stand (versie m) xs (verstuurd m) True "opslaan...") []) (stuur (versie m) xs))
 
 // De hele lijst opsturen, met de versie waarop hij gebaseerd is.
-stuur v xs = D.Reply (Stand v xs xs True "opslaan...") [V.schrijf "incidenten" v (I.pakken xs)]
+stuur v xs = D.Reply (Stand v xs xs True "opslaan...") [V.write "incidenten" v (I.pakken xs)]
 
 ontvang a m = case a
   (V.Update sh v t -> D.Reply (Stand v (I.uitpakken t) [] (wachtNaUpdate m) "bijgewerkt") [])
   (V.Ok sh v -> if (lijst m == verstuurd m) (D.Reply (Stand v (lijst m) [] False "opgeslagen") []) (stuur v (lijst m)))
   (V.Conflict sh v t -> D.Reply (Stand v (I.uitpakken t) [] False "conflict: een ander was eerder, dit is de stand van de server") [])
-  (V.Fout f -> D.Reply (Stand (versie m) (lijst m) [] False (strappend "fout: " f)) [])
+  (V.Error f -> D.Reply (Stand (versie m) (lijst m) [] False (strappend "fout: " f)) [])
   (_ -> D.Reply m [])
 
 // Na een update loopt een schrijfactie door (het ok komt nog), behalve bij

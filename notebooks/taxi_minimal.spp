@@ -25,9 +25,9 @@ model =: X.model
 // information spaces die hij leest (`<-`) of waarin hij schrijft (`->`).
 //%%
 D.table ["taak", "wie", "ruimtes"]
-  (L.map (\b -> [C.bladId b, T.join ", " (L.filter (\a -> C.voldoetAlle model a (C.eisen b)) (L.map C.actorNaam (C.actors model))),
-                 T.join ", " (L.map (\q -> T.concat [C.kanaal q, " ", C.toonRichting (C.richting q), " ", C.ruimte q]) (C.infoReqs (C.bladTaak b)))])
-         (C.bladen model))
+  (L.map (\b -> [C.leafId b, T.join ", " (L.filter (\a -> C.satisfiesAll model a (C.requirements b)) (L.map C.actorName (C.actors model))),
+                 T.join ", " (L.map (\q -> T.concat [C.channel q, " ", C.showDirection (C.direction q), " ", C.space q]) (C.infoReqs (C.leafTask b)))])
+         (C.leaves model))
 //%% [markdown]
 // ## Het scenario, stap voor stap
 //
@@ -40,13 +40,13 @@ D.table ["taak", "wie", "ruimtes"]
 //%%
 ::Speler = { !stap : Int, !agents : Bool }
 
-scenarioStanden =: C.speel model (C.begin model) X.scenario
+scenarioStanden =: C.play model (C.initial model) X.scenario
 
-agentStanden =: C.simuleer model X.agents 20 (C.begin model)
+agentStanden =: C.simulate model X.agents 20 (C.initial model)
 
 standen sp = if (agents sp) agentStanden scenarioStanden
 
-gebeurtenis sp i = if (agents sp) "" (if (i == 0) "begin" (C.toonGebeurtenis (L.nth (i - 1) X.scenario)))
+gebeurtenis sp i = if (agents sp) "" (if (i == 0) "begin" (C.showEvent (L.nth (i - 1) X.scenario)))
 
 speel ev sp = case ev
   (D.Click x y -> verder 1 sp)
@@ -64,25 +64,25 @@ beeld sp =
   let s = L.nth (stap sp) (standen sp) in
   D.column [
     D.markdown (T.concat ["**", if (agents sp) "agents" "scenario", "**, stap ", T.showInt (stap sp), " van ",
-                          T.showInt (L.length (standen sp) - 1), ", tijd ", T.showInt (C.klok s), ". ", gebeurtenis sp (stap sp)]),
-    D.table ["actor", "is op"] (L.map (\a -> [C.actorNaam a, T.join ", " (C.isOp model s (C.actorNaam a))]) (C.actors model)),
-    D.table ["ruimte", "berichten"] (L.map (\x -> [C.inRuimte x, T.join " | " (L.map (\b -> T.concat [C.van b, ": ", C.tekst b]) (C.berichten x))]) (C.inhoud s)),
-    D.text (T.unlines (L.concatMap (\a -> Cons (strappend "taken van " (C.actorNaam a)) (C.toonBoom model s (C.actorNaam a))) (C.actors model)))]
+                          T.showInt (L.length (standen sp) - 1), ", tijd ", T.showInt (C.clock s), ". ", gebeurtenis sp (stap sp)]),
+    D.table ["actor", "is op"] (L.map (\a -> [C.actorName a, T.join ", " (C.isAt model s (C.actorName a))]) (C.actors model)),
+    D.table ["ruimte", "berichten"] (L.map (\x -> [C.inSpace x, T.join " | " (L.map (\b -> T.concat [C.sender b, ": ", C.text b]) (C.messages x))]) (C.contents s)),
+    D.text (T.unlines (L.concatMap (\a -> Cons (strappend "taken van " (C.actorName a)) (C.showTree model s (C.actorName a))) (C.actors model)))]
 //%%
 D.interactive (Speler 0 False) speel beeld
 //%% [markdown]
 // ## Wat het model weigert
 //
-// `C.controle model gebeurtenis stand` geeft `""` als het model de
+// `C.check model gebeurtenis stand` geeft `""` als het model de
 // gebeurtenis toestaat, en anders waarom niet. Dit is wat een server in
 // stap 2 met een binnenkomende gebeurtenis doet. Verander gerust een
 // gebeurtenis en voer de cel opnieuw uit.
 //%%
 D.table ["gebeurtenis", "controle"]
-  (L.map (\ev -> [C.toonGebeurtenis ev, C.controle model ev (C.begin model)])
-    [C.Info 1 X.tom X.oorCarrie "Please take me to the hotel",
-     C.Info 1 X.tom X.oorTom "ik schrijf in mijn eigen oor",
-     C.Verplaats 1 X.tom X.hotel X.vliegveld,
-     C.StartTaak 1 X.tom "go_to_hotel/arrange_taxi_ride",
-     C.StartTaak 1 X.tom "provide_taxi_service/acquire_customers",
-     C.StartTaak 1 X.tom "go_to_hotel"])
+  (L.map (\ev -> [C.showEvent ev, C.check model ev (C.initial model)])
+    [C.Info 1 X.tom X.earCarrie "Please take me to the hotel",
+     C.Info 1 X.tom X.earTom "ik schrijf in mijn eigen oor",
+     C.Move 1 X.tom X.hotel X.airport,
+     C.StartTask 1 X.tom "go_to_hotel/arrange_taxi_ride",
+     C.StartTask 1 X.tom "provide_taxi_service/acquire_customers",
+     C.StartTask 1 X.tom "go_to_hotel"])

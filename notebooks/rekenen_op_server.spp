@@ -6,7 +6,7 @@
 // uitkomst terug. Het rekenproces is een eigen REPL in Sapl, native: voor
 // `fib` drie keer sneller dan de wasm in WebSapl, voor rekenwerk met veel
 // lijsten 1,1 tot 1,5 keer. Het krijgt eerst de definitiecellen
-// van dit notebook (`R.bron`) en compileert die; daarna pakt het de
+// van dit notebook (`R.source`) en compileert die; daarna pakt het de
 // berekening uit, met een hash per functie als controle.
 //
 // Start eerst het rekenproces (vanuit de repo-root; `--code`: het neemt code
@@ -22,7 +22,7 @@
 // hash per functie is het vangnet voor als dat niet zo is (een rekenproces
 // met andere code): dan een fout, nooit een verkeerde uitkomst.
 //%%
-import "lib/rekenen.spp" as R
+import "lib/compute.spp" as R
 import "lib/text.spp" as T
 
 fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
@@ -31,18 +31,18 @@ fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
 taak n = fib n
 
 stap ev m = case ev
-  (D.Connected -> D.Reply "verbonden; de definities gaan naar het rekenproces" [R.bron])
+  (D.Connected -> D.Reply "verbonden; de definities gaan naar het rekenproces" [R.source])
   (D.Disconnected -> D.Reply "de verbinding is weg" [])
-  (D.Message r -> D.Reply (ontvang (R.antwoord r) m) [])
-  (D.Click x y -> D.Reply "bezig met fib 27 ..." [R.reken "fib27" (taak 27)])
+  (D.Message r -> D.Reply (ontvang (R.answer r) m) [])
+  (D.Click x y -> D.Reply "bezig met fib 27 ..." [R.compute "fib27" (taak 27)])
   (_ -> D.Reply m [])
 
 ontvang a m = case a
-  (R.Klaar -> "klaar: klik om fib 27 op het rekenproces uit te rekenen")
-  (R.Uitkomst id t -> strappend "fib 27 = " (T.showInt (unpack t)))
-  (R.RekenFout id f -> strappend "fout: " f)
-  (R.BronFout c f -> strappend "een cel compileert niet op het rekenproces: " f)
-  (R.Fout f -> strappend "fout: " f)
+  (R.Ready -> "klaar: klik om fib 27 op het rekenproces uit te rekenen")
+  (R.Result id t -> strappend "fib 27 = " (T.showInt (unpack t)))
+  (R.ComputeError id f -> strappend "fout: " f)
+  (R.SourceError c f -> strappend "een cel compileert niet op het rekenproces: " f)
+  (R.Error f -> strappend "fout: " f)
   (_ -> m)
 
 beeld m = D.text m

@@ -1,0 +1,59 @@
+// lib/compute.spp -- have a computation done by a compute process
+// (phase 3, step 2 of docs/2026-10-28_fase3_code_verhuizen_plan.md,
+// 28 October 2026).
+//
+// Use:  import "lib/compute.spp" as R
+//
+// A connected cell (D.connected) talks to `server/rekenen/host.js --code`:
+//   1. on D.Connected it sends R.source: the page replaces that message by
+//      the definition cells of this notebook (what it also gives the REPL),
+//      and the compute process compiles them; it answers with R.Ready (or
+//      first R.SourceError per cell that does not compile);
+//   2. R.compute id e sends the computation e uncomputed (CH.packH, with a
+//      hash per function);
+//   3. the answer is R.Result id text, with `unpack text` the value (computed
+//      completely, only data), or R.ComputeError id msg.
+//
+// What the compute process must know is in a definition cell: the functions
+// that e calls. It does not know a helper from an expression cell (a lambda
+// or list comprehension there); so put the computation in a definition
+// (`job n = long n`) and call that. The page sends the definitions of the
+// last run, so normally both sides know the same code. When a definition at
+// the compute process differs after all (another notebook, or a compute
+// process that got something else), the hash gives a ComputeError, never a
+// wrong function.
+module Compute
+import "lib/codehash.spp" as CH
+import "lib/connection.spp" as V
+
+::list = Nil | Cons !x xs
+
+protocol = "jmvm-reken 1"
+
+// The field is lazy: so the computation goes along uncomputed.
+::Job = Job computation
+
+// == Making messages =========================================================
+
+// The page fills in the source (the notebook knows its own cells). The words
+// on the wire (`bron`, `reken`, `uitkomst`, ...) are Dutch and stay so.
+source = "bron"
+
+// compute "a" (long 30)
+compute id e = strappend "reken " (strappend id (strappend " " (V.esc (CH.packH (Job e)))))
+
+// == Reading messages ========================================================
+
+// The text in Result is unescaped already: ready for `unpack`.
+::Answer = Hello !proto | Ready | SourceError !cell !msg | Result !id !text
+           | ComputeError !id !msg | Error !msg | Unknown !line
+
+answer s =
+  let w = V.firstWord s in
+  if (V.strEqual w "uitkomst") (Result (V.nth 1 (V.fields 2 s)) (V.unesc (V.afterField 2 s)))
+  (if (V.strEqual w "rekenfout") (ComputeError (V.nth 1 (V.fields 2 s)) (V.afterField 2 s))
+  (if (V.strEqual w "klaar") Ready
+  (if (V.strEqual w "bronfout") (SourceError (V.readNum (V.nth 1 (V.fields 2 s))) (V.afterField 2 s))
+  (if (V.strEqual w "fout") (Error (V.afterField 1 s))
+  (if (V.strEqual w "hallo") (Hello (V.afterField 1 s))
+  (Unknown s))))))

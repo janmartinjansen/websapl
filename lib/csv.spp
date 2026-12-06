@@ -1,23 +1,23 @@
-// lib/csv.spp -- CSV lezen (26 september 2026).
-// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, deel 2.3.
+// lib/csv.spp -- reading CSV (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 2.3.
 //
-// Gebruik:  import "lib/csv.spp" as C
-//           rijen = C.read "notebooks/data/fruit.csv"
-//           C.column "prijs" rijen            -- ["1.20", "0.45", ...]
-//           C.floats (C.column "prijs" rijen)  -- [1.2, 0.45, ...]
-//           C.table rijen                      -- als tabel in de notebook
+// Use:  import "lib/csv.spp" as C
+//       rows = C.read "notebooks/data/fruit.csv"
+//       C.column "prijs" rows             -- ["1.20", "0.45", ...]
+//       C.floats (C.column "prijs" rows)  -- [1.2, 0.45, ...]
+//       C.table rows                      -- as a table in the notebook
 //
-// Getypeerd (15 oktober 2026, docs/2026-10-15_notebook_integraal_plan.md fase B):
-//           ::Verkoop = { !week : Int, !fruit : String, !kilo : Int, !prijs : Float, !opmerking : String }
-//           verkopen = C.loadAs Verkoop "notebooks/data/fruit.csv"   -- [Verkoop]
-//           t = C.load "notebooks/data/fruit.csv"   -- een Table: per kolom een herkend type
-//           C.showTable t                           -- kop met de typen, bv. "prijs : Float"
-//           C.floatsOf "prijs" t                    -- [1.2, 1.45, ...]
+// Typed (15 October 2026, docs/2026-10-15_notebook_integraal_plan.md phase B):
+//       ::Sale = { !week : Int, !fruit : String, !kilo : Int, !prijs : Float, !opmerking : String }
+//       sales = C.loadAs Sale "notebooks/data/fruit.csv"   -- [Sale]
+//       t = C.load "notebooks/data/fruit.csv"   -- a Table: a recognized type per column
+//       C.showTable t                           -- header with the types, e.g. "prijs : Float"
+//       C.floatsOf "prijs" t                    -- [1.2, 1.45, ...]
 //
-// Een tabel is een lijst rijen, een rij een lijst velden (gepakte strings);
-// de eerste rij is de kop. Velden tussen aanhalingstekens mogen de
-// scheider, regeleinden en `""` (een aanhalingsteken) bevatten. Regeleinden
-// "\n" of "\r\n"; lege regels worden overgeslagen.
+// A table is a list of rows, a row a list of fields (packed strings); the
+// first row is the header. Fields between quotes may contain the separator,
+// line ends and `""` (a quote). Line ends "\n" or "\r\n"; empty lines are
+// skipped.
 module Csv
 import "lib/text.spp" as T
 import "lib/display.spp" as D
@@ -25,13 +25,13 @@ import "lib/shape.spp" as Sh
 
 ::list = Nil | Cons !x xs
 
-// == Lezen ===================================================================
+// == Reading =================================================================
 
 read path = parse (readFile path)
 
 parse text = parseWith ',' text
 
-// Met een andere scheider, bv. parseWith ';' tekst.
+// With another separator, e.g. parseWith ';' text.
 parseWith sep s = rowsFrom sep s 0 (strlen s)
 
 rowsFrom sep s !i !n = if (i >= n) Nil (rowNext sep s n (fieldsFrom sep s i n))
@@ -40,7 +40,7 @@ rowNext sep s n (fs, j) = if (isBlankRow fs) (rowsFrom sep s j n) (Cons fs (rows
 
 isBlankRow fs = case fs (Cons f rest -> case rest (Nil -> T.isEmpty f) (_ -> False)) (Nil -> True)
 
-// De velden van één rij vanaf i: (velden, positie na het regeleinde).
+// The fields of one row from i: (fields, position after the line end).
 fieldsFrom sep s !i !n =
   if (i >= n) (Cons T.empty Nil, n)
   (if (strat i s == 34) (quotedFrom sep s (i + 1) n Nil) (plainFrom sep s i i n))
@@ -51,7 +51,7 @@ plainFrom sep s !a !k !n =
 
 isFieldEnd sep c = (c == sep) \/ (c == 10) \/ (c == 13)
 
-// Binnen aanhalingstekens; `acc` is de omgekeerde char-lijst van het veld.
+// Inside quotes; `acc` is the reversed char list of the field.
 quotedFrom sep s !k !n acc =
   if (k >= n) (afterField sep s k n (T.fromChars (revL acc Nil)))
   (if (strat k s == 34) (quoteEnd sep s k n acc) (quotedFrom sep s (k + 1) n (Cons (strat k s) acc)))
@@ -60,7 +60,7 @@ quoteEnd sep s !k !n acc =
   if (k + 1 < n) (if (strat (k + 1) s == 34) (quotedFrom sep s (k + 2) n (Cons 34 acc)) (afterQuoted sep s (k + 1) n acc))
   (afterQuoted sep s (k + 1) n acc)
 
-// Na het sluitende aanhalingsteken: eventuele rommel tot de scheider negeren.
+// After the closing quote: ignore any rubbish up to the separator.
 afterQuoted sep s !k !n acc =
   if (k >= n) (afterField sep s k n (T.fromChars (revL acc Nil)))
   (if (isFieldEnd sep (strat k s)) (afterField sep s k n (T.fromChars (revL acc Nil))) (afterQuoted sep s (k + 1) n acc))
@@ -76,40 +76,40 @@ consField field (fs, k) = (Cons field fs, k)
 
 revL xs acc = case xs (Nil -> acc) (Cons y ys -> revL ys (Cons y acc))
 
-// == Kop en kolommen =========================================================
+// == Header and columns ======================================================
 
 header rows = case rows (Cons h rest -> h) (Nil -> Nil)
 
 body rows = case rows (Cons h rest -> rest) (Nil -> Nil)
 
-// De waarden van één kolom (zonder de kop), op naam.
+// The values of one column (without the header), by name.
 column name rows = columnAt (indexOfName name (header rows) 0) (body rows)
 
-columnAt i rows = if (i < 0) (error "Csv.column: onbekende kolom") (mapL (\r -> nthOr i r) rows)
+columnAt i rows = if (i < 0) (error "Csv.column: unknown column") (mapL (\r -> nthOr i r) rows)
 
 indexOfName name hs !i = case hs (Nil -> 0 - 1) (Cons h rest -> if (T.equal (T.trim h) name) i (indexOfName name rest (i + 1)))
 
 nthOr i r = case r (Nil -> T.empty) (Cons f rest -> if (i == 0) f (nthOr (i - 1) rest))
 
-// Velden als getallen.
+// Fields as numbers.
 floats xs = mapL T.readFloat xs
 
 ints xs = mapL T.readInt xs
 
-// Alleen de genoemde kolommen, in die volgorde (kop plus rijen).
+// Only the named columns, in that order (header plus rows).
 select names rows = selectIdx (mapL (\nm -> indexOfName nm (header rows) 0) names) rows
 
 selectIdx idxs rows = mapL (\r -> mapL (\i -> nthOr i r) idxs) rows
 
-// Als tabel in de notebook: de kop boven, dan de rijen.
+// As a table in the notebook: the header on top, then the rows.
 table rows = D.table (header rows) (body rows)
 
-// == Getypeerd: zonder vorm (verkennen) =======================================
+// == Typed: without a shape (exploring) ======================================
 
-// Een veld met een herkend type; VEmpty voor een leeg veld.
+// A field with a recognized type; VEmpty for an empty field.
 ::Value = VInt !n | VFloat !x | VStr !s | VBool !b | VEmpty
 
-// names: de kop; types: per kolom een Sh.Ty; rows: per rij een lijst Value.
+// names: the header; types: a Sh.Ty per column; rows: a list of Value per row.
 ::Table = Table !names !types !rows
 
 load path = typed (read path)
@@ -128,9 +128,9 @@ rowsOf t = case t (Table n ty r -> r)
 
 typeNames t = mapL Sh.tyName (types t)
 
-// Het type van een kolom: alles een geheel getal -> Int, anders alles een
-// getal -> Float, anders alles true/false -> Bool, anders String. Lege
-// velden tellen niet mee; een kolom zonder waarden is String.
+// The type of a column: all whole numbers -> Int, else all numbers ->
+// Float, else all true/false -> Bool, else String. Empty fields do not
+// count; a column without values is String.
 colTypes !i n rs = if (i >= n) Nil (Cons (colType (nonEmpty (mapL (\r -> nthOr i r) rs))) (colTypes (i + 1) n rs))
 
 colType vs =
@@ -151,20 +151,20 @@ toValue ty s =
     (Sh.TBool -> VBool (T.equal (T.toLower (T.trim s)) "true"))
     (_ -> VStr s))
 
-// De waarden van één kolom, op naam.
+// The values of one column, by name.
 values name t = valuesAt name (indexOfName name (names t) 0) t
 
-valuesAt name i t = if (i < 0) (error (T.concat ["Csv.values: onbekende kolom \"", name, "\""])) (mapL (\r -> nthValue i r) (rowsOf t))
+valuesAt name i t = if (i < 0) (error (T.concat ["Csv.values: unknown column \"", name, "\""])) (mapL (\r -> nthValue i r) (rowsOf t))
 
 nthValue i r = case r (Nil -> VEmpty) (Cons v rest -> if (i == 0) v (nthValue (i - 1) rest))
 
-asInt v = case v (VInt n -> n) (VFloat x -> ftoi x) (_ -> error (T.append "Csv.asInt: geen getal: " (showValue v)))
+asInt v = case v (VInt n -> n) (VFloat x -> ftoi x) (_ -> error (T.append "Csv.asInt: not a number: " (showValue v)))
 
-asFloat v = case v (VInt n -> itof n) (VFloat x -> x) (_ -> error (T.append "Csv.asFloat: geen getal: " (showValue v)))
+asFloat v = case v (VInt n -> itof n) (VFloat x -> x) (_ -> error (T.append "Csv.asFloat: not a number: " (showValue v)))
 
 asStr v = showValue v
 
-asBool v = case v (VBool b -> b) (_ -> error (T.append "Csv.asBool: geen Bool: " (showValue v)))
+asBool v = case v (VBool b -> b) (_ -> error (T.append "Csv.asBool: not a Bool: " (showValue v)))
 
 isEmptyValue v = case v (VEmpty -> True) (_ -> False)
 
@@ -182,26 +182,26 @@ showValue v =
     (VBool b -> if b "True" "False")
     (VEmpty -> "")
 
-// Als tabel in de notebook, met het type in de kop.
+// As a table in the notebook, with the type in the header.
 showTable t = D.table (zipWithL (\n ty -> T.concat [n, " : ", Sh.tyName ty]) (names t) (types t)) (mapL (mapL showValue) (rowsOf t))
 
-// == Getypeerd: met een vorm (een record) =====================================
+// == Typed: with a shape (a record) ==========================================
 
-// loadAs Verkoop pad: elke rij een Verkoop. De kolommen worden op veldnaam
-// gezocht (de volgorde in het bestand doet er niet toe, extra kolommen
-// worden genegeerd) en omgezet volgens het veldtype. Een ontbrekende kolom
-// of een veld dat niet past geeft een fout met de rij en de kolom.
+// loadAs Sale path: every row a Sale. The columns are found by field name
+// (the order in the file does not matter, extra columns are ignored) and
+// converted by the field type. A missing column or a field that does not
+// fit gives an error with the row and the column.
 loadAs con path = recordsFrom con (read path)
 
 recordsFrom con rows = recordsWith con (Sh.fields (Sh.ofCon con)) (header rows) (body rows)
 
 recordsWith con fs hs rs =
-  if (isNilL fs) (error (T.concat ["Csv.loadAs: ", funcName con, " is geen record"]))
+  if (isNilL fs) (error (T.concat ["Csv.loadAs: ", funcName con, " is not a record"]))
   (recordsIdx con fs (mapL (\f -> fieldColumn f hs) fs) rs 2)
 
 fieldColumn f hs = fieldColumnAt f (indexOfName (Sh.fieldName f) hs 0)
 
-fieldColumnAt f i = if (i < 0) (error (T.concat ["Csv.loadAs: geen kolom \"", Sh.fieldName f, "\" in het bestand"])) i
+fieldColumnAt f i = if (i < 0) (error (T.concat ["Csv.loadAs: no column \"", Sh.fieldName f, "\" in the file"])) i
 
 recordsIdx con fs idxs rs !nr = case rs (Nil -> Nil) (Cons r rest -> Cons (Sh.make con (fieldValues fs idxs r nr)) (recordsIdx con fs idxs rest (nr + 1)))
 
@@ -212,12 +212,12 @@ fieldValues fs idxs r nr =
 
 fieldValue f s nr = try (Sh.fromText (Sh.fieldTy f) (fieldText (Sh.fieldTy f) s)) (cellError (Sh.fieldName f) nr)
 
-// Een tekstveld houdt zijn spaties; een getal of Bool wordt eerst getrimd.
+// A text field keeps its spaces; a number or Bool is trimmed first.
 fieldText ty s = case ty (Sh.TStr -> s) (_ -> T.trim s)
 
-cellError name nr msg = error (T.concat ["Csv.loadAs: rij ", T.showInt nr, ", kolom ", name, ": ", msg])
+cellError name nr msg = error (T.concat ["Csv.loadAs: row ", T.showInt nr, ", column ", name, ": ", msg])
 
-// == Lijsthulpjes ============================================================
+// == List helpers ============================================================
 
 mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (mapL f ys))
 

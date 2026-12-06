@@ -222,16 +222,16 @@ hierboven. In je eigen programma gebruik je daarvoor `packT` en `unpackT`.
 
 ### Met typecontrole: `packT` en `unpackT`
 
-De module `lib/waarden.spp` doet hetzelfde als `pack` en `unpack`, maar met
+De module `lib/values.spp` doet hetzelfde als `pack` en `unpack`, maar met
 het type erbij:
 
 ```
-import "lib/waarden.spp" as W
+import "lib/values.spp" as W
 
 s = W.packT "[Int]" [1, 2, 3]       -- "@type [Int]", een newline, dan pack [1, 2, 3]
 W.unpackT "[Int]" s                 -- [1, 2, 3]
-W.unpackT "[Str]" s                 -- fout: unpackT: verwacht [Str], gevonden [Int]
-W.unpackT "[Int]" (pack [1, 2])     -- fout: unpackT: tekst zonder typekop (...)
+W.unpackT "[Str]" s                 -- fout: unpackT: expected [Str], found [Int]
+W.unpackT "[Int]" (pack [1, 2])     -- fout: unpackT: text without a type header (...)
 W.typeOf s                          -- "[Int]"
 ```
 

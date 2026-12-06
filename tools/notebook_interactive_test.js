@@ -120,7 +120,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   check("input lijn False: stippen in plaats van een lijn", /GraphDisc 12 /.test(blocksOf(m.p).map((b) => b.content).join("\n")), m.r.output.slice(0, 300));
   m = await msg(fig.tok, NB.eventLine("input", "fx", "abc"));
   const ce = Object.values(m.p.cells)[0];
-  check("input fx abc: een melding, het model blijft", ce && /geen geheel getal/.test(ce.error || ""), m.r.output.slice(0, 300));
+  check("input fx abc: een melding, het model blijft", ce && /not a whole number/.test(ce.error || ""), m.r.output.slice(0, 300));
   m = await msg(fig.tok, NB.eventLine("input", "fx", "5"));
   fm = formOf(m.p);
   check("input fx 5: daarna gewoon verder", fm && fm.fields[0].value === "5" && fm.fields[2].value === "Rood" && fm.fields[3].value === "False", m.r.output.slice(0, 300));

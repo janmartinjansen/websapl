@@ -1,260 +1,260 @@
-// lib/c2sketch.spp -- taken als data: het metamodel en de uitvoeringssemantiek
-// van C2Sketch (Bas Lijnse, gitlab.com/baslijnse/c2sketch), als pure functies
-// (fase 4, stap 1 van docs/2026-10-29_fase4_top_laag_plan.md).
+// lib/c2sketch.spp -- tasks as data: the metamodel and the execution semantics
+// of C2Sketch (Bas Lijnse, gitlab.com/baslijnse/c2sketch), as pure functions
+// (phase 4, step 1 of docs/2026-10-29_fase4_top_laag_plan.md).
 //
 //   import "lib/c2sketch.spp" as C
 //
-// Een Model beschrijft actors, locaties, information spaces ("ruimtes") en
-// hiërarchische taken. Een Stand is wat er tijdens het draaien verandert:
-// waar iedereen is, wat er in de ruimtes staat, en hoe ver de taken zijn. Een
-// Gebeurtenis verandert de stand (`pas`); `controle` zegt of het model hem
-// toestaat. Een scenario is een begin plus een rij gebeurtenissen (`speel`).
+// A Model describes actors, locations, information spaces ("spaces") and
+// hierarchical tasks. A State is what changes at run time: where everyone
+// is, what is in the spaces, and how far the tasks are. An Event changes the
+// state (`perform`); `check` says whether the model allows it. A scenario is
+// an initial state plus a series of events (`play`).
 //
-// Namen: een ruimte of locatie die bij een actor hoort, heet `Actor.naam`
-// (`TomTraveler.direct_audio`). Het id van een taak is het pad van de
-// definitie (`go_to_hotel/arrange_taxi_ride`) en blijft dus gelijk zolang de
-// definitie gelijk blijft.
+// Names: a space or location that belongs to an actor is called
+// `Actor.name` (`TomTraveler.direct_audio`). The id of a task is the path of
+// the definition (`go_to_hotel/arrange_taxi_ride`) and so stays the same as
+// long as the definition stays the same.
 module C2sketch
 import "lib/list.spp" as L
 import "lib/text.spp" as T
 
 ::list = Nil | Cons !x xs
 
-// == Het model ===============================================================
+// == The model ===============================================================
 
-// lidVan: de actors (groepen) waar deze actor bij aangesloten is.
-::Actor = { !actorNaam : Str, !actorTitel : Str, !lidVan : [Str], !beginLocaties : [Str] }
+// memberOf: the actors (groups) this actor has joined.
+::Actor = { !actorName : Str, !actorTitle : Str, !memberOf : [Str], !startLocations : [Str] }
 
-// binnenActor: "" voor een gewone locatie; de naam van de actor voor een
-// locatie die bij een actor hoort (wie daar is, is ook waar die actor is).
-::Locatie = { !locNaam : Str, !locTitel : Str, !binnenActor : Str }
+// insideActor: "" for an ordinary location; the name of the actor for a
+// location that belongs to an actor (who is there, is also where that actor is).
+::Location = { !locName : Str, !locTitle : Str, !insideActor : Str }
 
-::Ruimte = { !ruimteNaam : Str, !ruimteTitel : Str }
+::Space = { !spaceName : Str, !spaceTitle : Str }
 
-// `info-req <- kanaal = ruimte` (Lees), `->` (Schrijf) of `<->` (allebei).
-::Richting = Lees | Schrijf | LeesSchrijf
+// `info-req <- channel = space` (Read), `->` (Write) or `<->` (both).
+::Direction = Read | Write | ReadWrite
 
-::InfoReq = { !kanaal : Str, !richting : Richting, !ruimte : Str }
+::InfoReq = { !channel : Str, !direction : Direction, !space : Str }
 
-// voorActor: de actor-constraints (`!for-actor`), leeg = geen.
-::Taak = { !taakNaam : Str, !taakTitel : Str, !voorActor : [Str], !infoReqs : [InfoReq], !deeltaken : [Taak] }
+// forActor: the actor constraints (`!for-actor`), empty = none.
+::Task = { !taskName : Str, !taskTitle : Str, !forActor : [Str], !infoReqs : [InfoReq], !subtasks : [Task] }
 
-::Model = { !modelNaam : Str, !actors : [Actor], !locaties : [Locatie], !ruimtes : [Ruimte], !taken : [Taak] }
+::Model = { !modelName : Str, !actors : [Actor], !locations : [Location], !spaces : [Space], !tasks : [Task] }
 
-// == De stand ================================================================
+// == The state ===============================================================
 
-::Bericht = { !van : Str, !tijd : Int, !tekst : Str }
+::Message = { !sender : Str, !time : Int, !text : Str }
 
-::Plek = { !wie : Str, !waar : [Str] }
+::Place = { !who : Str, !at : [Str] }
 
-::Inhoud = { !inRuimte : Str, !berichten : [Bericht] }
+::Content = { !inSpace : Str, !messages : [Message] }
 
-::Status = Open | Bezig !door | Afgerond !door
+::Status = Open | Busy !door | Done !door
 
-::TaakStand = { !taakId : Str, !status : Status }
+::TaskState = { !taskId : Str, !status : Status }
 
-::Stand = { !klok : Int, !plekken : [Plek], !inhoud : [Inhoud], !taakStanden : [TaakStand] }
+::State = { !clock : Int, !places : [Place], !contents : [Content], !taskStates : [TaskState] }
 
-::Gebeurtenis =
-    Info !tijdstip !actor !naarRuimte !bericht
-  | Verplaats !tijdstip !actor !weg !naar
-  | StartTaak !tijdstip !actor !id
-  | RondAf !tijdstip !actor !id
+::Event =
+    Info !when !actor !toSpace !message
+  | Move !when !actor !away !to
+  | StartTask !when !actor !id
+  | Finish !when !actor !id
 
-// == Bladtaken en takenlijsten ===============================================
+// == Leaf tasks and task lists ===============================================
 
-// Een bladtaak met zijn id en alle actor-constraints van hem en de taken
-// erboven.
-::Blad = { !bladId : Str, !bladTaak : Taak, !eisen : [Str] }
+// A leaf task with its id and all actor constraints of it and of the tasks
+// above it.
+::Leaf = { !leafId : Str, !leafTask : Task, !requirements : [Str] }
 
-bladen m = L.concatMap (bladenOnder "" Nil) (taken m)
+leaves m = L.concatMap (leavesUnder "" Nil) (tasks m)
 
-bladenOnder pad eisenBoven t =
-  let id = padVan pad (taakNaam t),
-      es = L.append eisenBoven (voorActor t) in
-  if (L.isEmpty (deeltaken t)) [Blad id t es] (L.concatMap (bladenOnder id es) (deeltaken t))
+leavesUnder path reqsAbove t =
+  let id = pathOf path (taskName t),
+      es = L.append reqsAbove (forActor t) in
+  if (L.isEmpty (subtasks t)) [Leaf id t es] (L.concatMap (leavesUnder id es) (subtasks t))
 
-padVan pad naam = if (T.isEmpty pad) naam (T.concat [pad, "/", naam])
+pathOf path name = if (T.isEmpty path) name (T.concat [path, "/", name])
 
-// Een actor voldoet aan een constraint als hij die actor is of er (via de
-// groepen, direct of indirect) bij aangesloten is.
-voldoet m a eis = (a == eis) \/ L.any (\g -> voldoet m g eis) (lidVanNaam m a)
+// An actor satisfies a constraint when it is that actor or has joined it
+// (through the groups, directly or indirectly).
+satisfies m a req = (a == req) \/ L.any (\g -> satisfies m g req) (memberOfName m a)
 
-lidVanNaam m a = case (zoekActor m a) (Nil -> Nil) (Cons x r -> lidVan x)
+memberOfName m a = case (findActor m a) (Nil -> Nil) (Cons x r -> memberOf x)
 
-voldoetAlle m a es = L.all (voldoet m a) es
+satisfiesAll m a es = L.all (satisfies m a) es
 
-// De takenlijst van een actor: de bladtaken die hij mag doen.
-takenlijst m a = L.filter (\b -> voldoetAlle m a (eisen b)) (bladen m)
+// The task list of an actor: the leaf tasks it may do.
+taskList m a = L.filter (\b -> satisfiesAll m a (requirements b)) (leaves m)
 
-beschikbaar m a id = L.any (\b -> bladId b == id) (takenlijst m a)
+available m a id = L.any (\b -> leafId b == id) (taskList m a)
 
-// De taakboom zoals een actor hem ziet: een samengestelde taak alleen als er
-// minstens één bladtaak onder beschikbaar is. Per regel: diepte, id, taak.
-::BoomRegel = { !diepte : Int, !regelId : Str, !regelTaak : Taak }
+// The task tree as an actor sees it: a composite task only when at least one
+// leaf task under it is available. Per line: depth, id, task.
+::TreeLine = { !depth : Int, !lineId : Str, !lineTask : Task }
 
-boom m a = L.concatMap (boomOnder m a 0 "") (taken m)
+tree m a = L.concatMap (treeUnder m a 0 "") (tasks m)
 
-boomOnder m a d pad t =
-  let id = padVan pad (taakNaam t) in
-  if (L.isEmpty (deeltaken t))
-    (if (beschikbaar m a id) [BoomRegel d id t] [])
-    (if (L.any (\b -> T.startsWith (strappend id "/") (bladId b)) (takenlijst m a))
-      (Cons (BoomRegel d id t) (L.concatMap (boomOnder m a (d + 1) id) (deeltaken t)))
+treeUnder m a d path t =
+  let id = pathOf path (taskName t) in
+  if (L.isEmpty (subtasks t))
+    (if (available m a id) [TreeLine d id t] [])
+    (if (L.any (\b -> T.startsWith (strappend id "/") (leafId b)) (taskList m a))
+      (Cons (TreeLine d id t) (L.concatMap (treeUnder m a (d + 1) id) (subtasks t)))
       [])
 
-zoekBlad m id = L.filter (\b -> bladId b == id) (bladen m)
+findLeaf m id = L.filter (\b -> leafId b == id) (leaves m)
 
-// De ruimtes van een taak ("operational pictures"): lezen of schrijven.
-leest r = case (richting r) (Schrijf -> False) (_ -> True)
+// The spaces of a task ("operational pictures"): reading or writing.
+reads r = case (direction r) (Write -> False) (_ -> True)
 
-schrijft r = case (richting r) (Lees -> False) (_ -> True)
+writes r = case (direction r) (Read -> False) (_ -> True)
 
-// Mag actor a in ruimte r schrijven? Ja als een van zijn bladtaken een
-// schrijvende info-req naar r heeft.
-magSchrijven m a r =
-  L.any (\b -> L.any (\q -> schrijft q /\ (ruimte q == r)) (infoReqs (bladTaak b))) (takenlijst m a)
+// May actor a write in space r? Yes when one of its leaf tasks has a writing
+// info-req to r.
+mayWrite m a r =
+  L.any (\b -> L.any (\q -> writes q /\ (space q == r)) (infoReqs (leafTask b))) (taskList m a)
 
-// == Opzoeken ================================================================
+// == Looking up ==============================================================
 
-zoekActor m a = L.filter (\x -> actorNaam x == a) (actors m)
+findActor m a = L.filter (\x -> actorName x == a) (actors m)
 
-zoekLocatie m l = L.filter (\x -> locNaam x == l) (locaties m)
+findLocation m l = L.filter (\x -> locName x == l) (locations m)
 
-bestaatRuimte m r = L.any (\x -> ruimteNaam x == r) (ruimtes m)
+spaceExists m r = L.any (\x -> spaceName x == r) (spaces m)
 
-titelVanActor m a = case (zoekActor m a) (Nil -> a) (Cons x r -> actorTitel x)
+actorTitleOf m a = case (findActor m a) (Nil -> a) (Cons x r -> actorTitle x)
 
-// == Locaties ================================================================
+// == Locations ===============================================================
 
-// Waar een actor direct is (zoals de gebeurtenissen het zeggen).
-directOp s a = case (L.filter (\p -> wie p == a) (plekken s)) (Nil -> Nil) (Cons p r -> waar p)
+// Where an actor is directly (as the events say).
+directlyAt s a = case (L.filter (\p -> who p == a) (places s)) (Nil -> Nil) (Cons p r -> at p)
 
-// Waar een actor is, ook afgeleid: wie op een locatie binnen een actor is
-// (TaxiCarrie.BackSeat), is ook overal waar die actor is.
-isOp m s a = L.nub (L.concatMap (afgeleid m s) (directOp s a))
+// Where an actor is, derived too: who is at a location inside an actor
+// (TaxiCarrie.BackSeat) is also everywhere that actor is.
+isAt m s a = L.nub (L.concatMap (derived m s) (directlyAt s a))
 
-afgeleid m s l =
-  case (zoekLocatie m l)
+derived m s l =
+  case (findLocation m l)
     (Nil -> [l])
-    (Cons x r -> if (T.isEmpty (binnenActor x)) [l] (Cons l (isOp m s (binnenActor x))))
+    (Cons x r -> if (T.isEmpty (insideActor x)) [l] (Cons l (isAt m s (insideActor x))))
 
-// == Beginnen en gebeurtenissen toepassen ====================================
+// == Starting and applying events ============================================
 
-begin m =
-  Stand 0
-    (L.map (\a -> Plek (actorNaam a) (beginLocaties a)) (actors m))
-    (L.map (\r -> Inhoud (ruimteNaam r) Nil) (ruimtes m))
-    (L.map (\b -> TaakStand (bladId b) Open) (bladen m))
+initial m =
+  State 0
+    (L.map (\a -> Place (actorName a) (startLocations a)) (actors m))
+    (L.map (\r -> Content (spaceName r) Nil) (spaces m))
+    (L.map (\b -> TaskState (leafId b) Open) (leaves m))
 
-tijdVan ev = case ev
+timeOf ev = case ev
   (Info t a r x -> t)
-  (Verplaats t a w n -> t)
-  (StartTaak t a i -> t)
-  (RondAf t a i -> t)
+  (Move t a w n -> t)
+  (StartTask t a i -> t)
+  (Finish t a i -> t)
 
-actorVan ev = case ev
+actorOf ev = case ev
   (Info t a r x -> a)
-  (Verplaats t a w n -> a)
-  (StartTaak t a i -> a)
-  (RondAf t a i -> a)
+  (Move t a w n -> a)
+  (StartTask t a i -> a)
+  (Finish t a i -> a)
 
-// Toepassen zonder controle (zie `controle`).
-pas ev s = case ev
-  (Info t a r x -> Stand t (plekken s) (L.map (voegToe r (Bericht a t x)) (inhoud s)) (taakStanden s))
-  (Verplaats t a w n -> Stand t (L.map (verplaats a w n) (plekken s)) (inhoud s) (taakStanden s))
-  (StartTaak t a i -> Stand t (plekken s) (inhoud s) (L.map (zetStatus i (Bezig a)) (taakStanden s)))
-  (RondAf t a i -> Stand t (plekken s) (inhoud s) (L.map (zetStatus i (Afgerond a)) (taakStanden s)))
+// Apply without a check (see `check`).
+perform ev s = case ev
+  (Info t a r x -> State t (places s) (L.map (addTo r (Message a t x)) (contents s)) (taskStates s))
+  (Move t a w n -> State t (L.map (moveIn a w n) (places s)) (contents s) (taskStates s))
+  (StartTask t a i -> State t (places s) (contents s) (L.map (setTaskStatus i (Busy a)) (taskStates s)))
+  (Finish t a i -> State t (places s) (contents s) (L.map (setTaskStatus i (Done a)) (taskStates s)))
 
-voegToe r b x = if (inRuimte x == r) (Inhoud r (L.append (berichten x) [b])) x
+addTo r b x = if (inSpace x == r) (Content r (L.append (messages x) [b])) x
 
-verplaats a w n p =
-  if (wie p == a) (Plek a (L.append (L.filter (\l -> l != w) (waar p)) [n])) p
+moveIn a w n p =
+  if (who p == a) (Place a (L.append (L.filter (\l -> l != w) (at p)) [n])) p
 
-zetStatus i st ts = if (taakId ts == i) (TaakStand i st) ts
+setTaskStatus i st ts = if (taskId ts == i) (TaskState i st) ts
 
-statusVan s i = case (L.filter (\ts -> taakId ts == i) (taakStanden s)) (Nil -> Open) (Cons ts r -> status ts)
+statusOf s i = case (L.filter (\ts -> taskId ts == i) (taskStates s)) (Nil -> Open) (Cons ts r -> status ts)
 
-// "" als het model de gebeurtenis toestaat, anders waarom niet. Dit is een
-// controle van het model (mag deze actor dit?), geen beveiliging: wie de
-// actor is, zegt de gebeurtenis zelf.
-controle m ev s = case ev
-  (Info t a r x -> eerste [tijdOk t s, actorOk m a,
-      wanneer (bestaatRuimte m r == False) (strappend "onbekende ruimte " r),
-      wanneer (magSchrijven m a r == False) (T.concat [a, " heeft geen taak die in ", r, " schrijft"])])
-  (Verplaats t a w n -> eerste [tijdOk t s, actorOk m a,
-      wanneer (L.elem w (directOp s a) == False) (T.concat [a, " is niet op ", w]),
-      wanneer (L.isEmpty (zoekLocatie m n)) (strappend "onbekende locatie " n)])
-  (StartTaak t a i -> eerste [tijdOk t s, actorOk m a,
-      wanneer (beschikbaar m a i == False) (T.concat [i, " staat niet op de takenlijst van ", a]),
-      wanneer (isOpen (statusVan s i) == False) (strappend i " is al begonnen")])
-  (RondAf t a i -> eerste [tijdOk t s, actorOk m a,
-      wanneer (isBezigDoor a (statusVan s i) == False) (T.concat [a, " is niet bezig met ", i])])
+// "" when the model allows the event, otherwise why not. This is a check of
+// the model (may this actor do this?), not security: who the actor is, the
+// event itself says.
+check m ev s = case ev
+  (Info t a r x -> firstOf [timeOk t s, actorOk m a,
+      onlyIf (spaceExists m r == False) (strappend "unknown space " r),
+      onlyIf (mayWrite m a r == False) (T.concat [a, " has no task that writes in ", r, ""])])
+  (Move t a w n -> firstOf [timeOk t s, actorOk m a,
+      onlyIf (L.elem w (directlyAt s a) == False) (T.concat [a, " is not at ", w]),
+      onlyIf (L.isEmpty (findLocation m n)) (strappend "unknown location " n)])
+  (StartTask t a i -> firstOf [timeOk t s, actorOk m a,
+      onlyIf (available m a i == False) (T.concat [i, " is not on the task list of ", a]),
+      onlyIf (isOpen (statusOf s i) == False) (strappend i " has already started")])
+  (Finish t a i -> firstOf [timeOk t s, actorOk m a,
+      onlyIf (isBusyBy a (statusOf s i) == False) (T.concat [a, " is not busy with ", i])])
 
-tijdOk t s = wanneer (t < klok s) (T.concat ["tijd ", T.showInt t, " ligt voor ", T.showInt (klok s)])
+timeOk t s = onlyIf (t < clock s) (T.concat ["time ", T.showInt t, " is before ", T.showInt (clock s)])
 
-actorOk m a = wanneer (L.isEmpty (zoekActor m a)) (strappend "onbekende actor " a)
+actorOk m a = onlyIf (L.isEmpty (findActor m a)) (strappend "unknown actor " a)
 
-wanneer c melding = if c melding ""
+onlyIf c msg = if c msg ""
 
-eerste ms = case (L.filter (\x -> T.isEmpty x == False) ms) (Nil -> "") (Cons x r -> x)
+firstOf ms = case (L.filter (\x -> T.isEmpty x == False) ms) (Nil -> "") (Cons x r -> x)
 
 isOpen st = case st (Open -> True) (_ -> False)
 
-isBezigDoor a st = case st (Bezig d -> d == a) (_ -> False)
+isBusyBy a st = case st (Busy d -> d == a) (_ -> False)
 
-// Toepassen met controle: Right-achtig, als paar (melding, stand). Bij een
-// melding blijft de stand gelijk.
-probeer m ev s = let c = controle m ev s in if (T.isEmpty c) ("", pas ev s) (c, s)
+// Apply with a check: Right-like, as a pair (msg, state). With a msg the
+// state stays the same.
+attempt m ev s = let c = check m ev s in if (T.isEmpty c) ("", perform ev s) (c, s)
 
-// Een scenario afspelen: alle tussenstanden, de begintoestand eerst. Een
-// gebeurtenis die het model niet toestaat, stopt het met een fout.
-speel m s evs = Cons s (speelVerder m s evs)
+// Play a scenario: all intermediate states, the initial state first. An
+// event that the model does not allow stops it with an error.
+play m s evs = Cons s (playOn m s evs)
 
-speelVerder m s evs = case evs
+playOn m s evs = case evs
   (Nil -> Nil)
-  (Cons ev r -> speelStap m s ev r (controle m ev s))
+  (Cons ev r -> playStep m s ev r (check m ev s))
 
-speelStap m s ev r c = if (T.isEmpty c) (speel m (pas ev s) r) (error (strappend "scenario: " c))
+playStep m s ev r c = if (T.isEmpty c) (play m (perform ev s) r) (error (strappend "scenario: " c))
 
-// Agents (C2Sketch: `interact(time, model) -> [events]`) zijn functies
-// model -> stand -> [Gebeurtenis]. `simuleer` laat ze om de beurt reageren
-// tot niemand meer iets doet (hooguit n rondes).
-simuleer m agents n s = if (n <= 0) [s] (simuleerRonde m agents n s (L.concatMap (\ag -> ag m s) agents))
+// Agents (C2Sketch: `interact(time, model) -> [events]`) are functions
+// model -> state -> [Event]. `simulate` lets them react in turn until no one
+// does anything any more (at most n rounds).
+simulate m agents n s = if (n <= 0) [s] (simulateRound m agents n s (L.concatMap (\ag -> ag m s) agents))
 
-simuleerRonde m agents n s evs =
-  if (L.isEmpty evs) [s] (Cons s (simuleer m agents (n - 1) (L.foldl (\st ev -> pasMet m ev st) s evs)))
+simulateRound m agents n s evs =
+  if (L.isEmpty evs) [s] (Cons s (simulate m agents (n - 1) (L.foldl (\st ev -> performChecked m ev st) s evs)))
 
-pasMet m ev s = let c = controle m ev s in if (T.isEmpty c) (pas ev s) (error (strappend "agent: " c))
+performChecked m ev s = let c = check m ev s in if (T.isEmpty c) (perform ev s) (error (strappend "agent: " c))
 
-// == Tekst ===================================================================
+// == Text ====================================================================
 
-toonRichting r = case r (Lees -> "<-") (Schrijf -> "->") (LeesSchrijf -> "<->")
+showDirection r = case r (Read -> "<-") (Write -> "->") (ReadWrite -> "<->")
 
-toonStatus st = case st (Open -> "open") (Bezig d -> strappend "bezig: " d) (Afgerond d -> strappend "klaar: " d)
+showStatus st = case st (Open -> "open") (Busy d -> strappend "busy: " d) (Done d -> strappend "done: " d)
 
-toonGebeurtenis ev = case ev
-  (Info t a r x -> T.concat [T.showInt t, " ", a, " zegt in ", r, ": \"", x, "\""])
-  (Verplaats t a w n -> T.concat [T.showInt t, " ", a, ": ", w, " -> ", n])
-  (StartTaak t a i -> T.concat [T.showInt t, " ", a, " begint ", i])
-  (RondAf t a i -> T.concat [T.showInt t, " ", a, " rondt af: ", i])
+showEvent ev = case ev
+  (Info t a r x -> T.concat [T.showInt t, " ", a, " says in ", r, ": \"", x, "\""])
+  (Move t a w n -> T.concat [T.showInt t, " ", a, ": ", w, " -> ", n])
+  (StartTask t a i -> T.concat [T.showInt t, " ", a, " starts ", i])
+  (Finish t a i -> T.concat [T.showInt t, " ", a, " finishes: ", i])
 
-// De taakboom van een actor, met de status van de bladtaken.
-toonBoom m s a = L.map (toonBoomRegel s) (boom m a)
+// The task tree of an actor, with the status of the leaf tasks.
+showTree m s a = L.map (showTreeLine s) (tree m a)
 
-toonBoomRegel s r =
-  T.concat [T.repeat (2 * diepte r) " ", regelId r, tagStatus s r]
+showTreeLine s r =
+  T.concat [T.repeat (2 * depth r) " ", lineId r, tagStatus s r]
 
-tagStatus s r = if (L.isEmpty (deeltaken (regelTaak r))) (T.concat [" [", toonStatus (statusVan s (regelId r)), "]"]) ""
+tagStatus s r = if (L.isEmpty (subtasks (lineTask r))) (T.concat [" [", showStatus (statusOf s (lineId r)), "]"]) ""
 
-toonPlek m s a = T.concat [a, " is op ", T.join ", " (isOp m s a)]
+showPlace m s a = T.concat [a, " is at ", T.join ", " (isAt m s a)]
 
-toonInhoud x = T.concat [inRuimte x, ": ", T.join " | " (L.map (\b -> T.concat [van b, ": ", tekst b]) (berichten x))]
+showContents x = T.concat [inSpace x, ": ", T.join " | " (L.map (\b -> T.concat [sender b, ": ", text b]) (messages x))]
 
-// De hele stand als regels tekst.
-toonStand m s =
+// The whole state as lines of text.
+showState m s =
   L.concat [
-    [strappend "tijd " (T.showInt (klok s))],
-    L.map (\a -> strappend "  " (toonPlek m s (actorNaam a))) (actors m),
-    L.map (\x -> strappend "  " (toonInhoud x)) (inhoud s),
-    L.concatMap (\a -> Cons (T.concat ["  taken van ", actorNaam a, ":"]) (L.map (\l -> strappend "    " l) (toonBoom m s (actorNaam a)))) (actors m)]
+    [strappend "time " (T.showInt (clock s))],
+    L.map (\a -> strappend "  " (showPlace m s (actorName a))) (actors m),
+    L.map (\x -> strappend "  " (showContents x)) (contents s),
+    L.concatMap (\a -> Cons (T.concat ["  tasks of ", actorName a, ":"]) (L.map (\l -> strappend "    " l) (showTree m s (actorName a)))) (actors m)]

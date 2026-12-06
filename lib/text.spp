@@ -1,25 +1,25 @@
-// lib/text.spp -- tekstfuncties als Sapl+-module (26 september 2026).
-// Keuze en metingen: docs/2026-09-26_strings_keuze_analyse.md.
+// lib/text.spp -- text functions as a Sapl+ module (26 September 2026).
+// Choice and measurements: docs/2026-09-26_strings_keuze_analyse.md.
 //
-// Gebruik:  import "lib/text.spp" as T       // T.lines, T.padLeft, ...
+// Use:  import "lib/text.spp" as T       // T.lines, T.padLeft, ...
 //
-// Alles werkt op GEPAKTE strings ("..."; readFile, f-strings en showVal
-// leveren die ook). Dat is de enige tekstvorm die tijdens het draaien als
-// tekst te herkennen is (showVal, de notebook). Een char-lijst is een lijst
-// getallen; `T.chars` en `T.fromChars` zijn de expliciete brug, bv.
+// Everything works on PACKED strings ("..."; readFile, f-strings and showVal
+// give those too). That is the only text form that can be recognized as text
+// at run time (showVal, the notebook). A char list is a list of numbers;
+// `T.chars` and `T.fromChars` are the explicit bridge, e.g.
 //   T.fromChars [ c | c <- T.chars s, c != ' ' ]
 //
-// De string is steeds het LAATSTE argument, zodat gedeeltelijk toepassen
-// werkt: L.map (T.padLeft 6) xs, L.map T.trim (T.lines tekst).
+// The string is always the LAST argument, so partial application works:
+// L.map (T.padLeft 6) xs, L.map T.trim (T.lines text).
 //
-// Alles is O(lengte) (concat O(n log n)): de VM-primitieven strslice/
-// strappend kopiëren native, geen `strcat`-ketens (die zijn kwadratisch).
-// Zelfstandig: geen stdlib nodig.
+// Everything is O(length) (concat O(n log n)): the VM primitives strslice/
+// strappend copy natively, no `strcat` chains (those are quadratic).
+// Standalone: no stdlib needed.
 module Text
 
 ::list = Nil | Cons !x xs
 
-// == Bouwstenen ==============================================================
+// == Building blocks =========================================================
 
 length s = strlen s
 
@@ -27,11 +27,11 @@ isEmpty s = strlen s == 0
 
 empty = strcreate 0
 
-// slice start len s; zelfde randgevallen als stdlib's substr: een start
-// buiten de string geeft "", een te grote of negatieve len neemt de rest.
+// slice start len s; the same edge cases as stdlib's substr: a start outside
+// the string gives "", a len that is too large or negative takes the rest.
 slice start len s = sliceClamp s start len (strlen s)
 
-// strslice/strappend zijn VM-primitieven (native kopiëren, 27 september 2026).
+// strslice/strappend are VM primitives (native copying, 27 September 2026).
 sliceClamp s !a !len !n = if ((a < 0) \/ (a >= n)) empty (strslice s a (a + clampLen len (n - a)))
 
 clampLen !len !r = if ((len < 0) \/ (len > r)) r len
@@ -40,16 +40,16 @@ take n s = if (n <= 0) empty (slice 0 n s)
 
 drop n s = if (n <= 0) s (slice n (strlen s - n) s)
 
-// Het teken (als getal) op positie i.
+// The character (as a number) at position i.
 at i s = strat i s
 
 fromChar c = update c 0 (strcreate 1)
 
 append a b = strappend a b
 
-// Een lijst strings aan elkaar: telkens aangrenzende paren samenvoegen met
-// strappend, dus log n rondes van native kopiëren (een keten
-// `strappend (strappend a b) c ...` zou kwadratisch zijn).
+// A list of strings joined: adjacent pairs are merged each time with
+// strappend, so log n rounds of native copying (a chain
+// `strappend (strappend a b) c ...` would be quadratic).
 concat xs = case xs (Nil -> empty) (Cons s rest -> case rest (Nil -> s) (_ -> concat (pairUp xs)))
 
 pairUp xs = case xs (Nil -> Nil) (Cons a rest -> case rest (Nil -> Cons a Nil) (Cons b rest2 -> Cons (strappend a b) (pairUp rest2)))
@@ -64,7 +64,7 @@ repeat n s = concat (replicateList n s)
 
 replicateList n x = if (n <= 0) Nil (Cons x (replicateList (n - 1) x))
 
-// == Brug naar char-lijsten ==================================================
+// == Bridge to char lists ====================================================
 
 chars s = charsFrom s 0 (strlen s)
 
@@ -76,9 +76,9 @@ listLen xs !acc = case xs (Nil -> acc) (Cons y ys -> listLen ys (acc + 1))
 
 fillChars cs !i !t = case cs (Nil -> t) (Cons c rest -> fillChars rest (i + 1) (update c i t))
 
-// == Per teken ===============================================================
+// == Per character ===========================================================
 
-// f: teken -> teken (getal naar getal).
+// f: character -> character (number to number).
 mapChars f s = mapCharsAt f s 0 (strlen s) (strcreate (strlen s))
 
 mapCharsAt f s !i !n !t = if (i >= n) t (mapCharsAt f s (i + 1) n (update (f (strat i s)) i t))
@@ -103,10 +103,10 @@ isSpace c = (c == 32) \/ (c == 9) \/ (c == 10) \/ (c == 13)
 
 isDigit c = (c >= '0') /\ (c <= '9')
 
-// == Splitsen ================================================================
+// == Splitting ===============================================================
 
-// Regels, zonder het regeleinde (een "\r" ervoor valt ook weg). Zoals
-// Haskell: "a\nb\n" geeft ["a", "b"], "a\n\nb" geeft ["a", "", "b"].
+// Lines, without the line end (a "\r" before it goes too). As in
+// Haskell: "a\nb\n" gives ["a", "b"], "a\n\nb" gives ["a", "", "b"].
 lines s = linesFrom s 0 0 (strlen s)
 
 linesFrom s !a !i !n =
@@ -121,7 +121,7 @@ concatMapList f xs = case xs (Nil -> Nil) (Cons y ys -> appendList (f y) (concat
 
 appendList xs ys = case xs (Nil -> ys) (Cons z zs -> Cons z (appendList zs ys))
 
-// Woorden: gescheiden door spaties, tabs en regeleinden; geen lege woorden.
+// Words: separated by spaces, tabs and line ends; no empty words.
 words s = wordsFrom s 0 (strlen s)
 
 wordsFrom s !i !n = if (i >= n) Nil (if (isSpace (strat i s)) (wordsFrom s (i + 1) n) (wordEnd s i i n))
@@ -132,15 +132,15 @@ wordEnd s !a !i !n =
 
 unwords xs = join " " xs
 
-// split ',' s: velden gescheiden door één teken; lege velden blijven.
-// "a,,b" geeft ["a", "", "b"], "" geeft [""].
+// split ',' s: fields separated by one character; empty fields stay.
+// "a,,b" gives ["a", "", "b"], "" gives [""].
 split c s = splitFrom c s 0 0 (strlen s)
 
 splitFrom c s !a !i !n =
   if (i >= n) (Cons (slice a (i - a) s) Nil)
   (if (strat i s == c) (Cons (slice a (i - a) s) (splitFrom c s (i + 1) (i + 1) n)) (splitFrom c s a (i + 1) n))
 
-// == Opmaak ==================================================================
+// == Layout ==================================================================
 
 trim s = trimRange s (firstNonSpace s 0 (strlen s)) (lastNonSpace s (strlen s))
 
@@ -152,17 +152,17 @@ trimRange s !a !e = if (e > a) (slice a (e - a) s) empty
 
 firstNonSpace s !i !n = if (i >= n) n (if (isSpace (strat i s)) (firstNonSpace s (i + 1) n) i)
 
-// Het einde (exclusief) van het laatste niet-spatieteken.
+// The end (exclusive) of the last non-space character.
 lastNonSpace s !e = if (e <= 0) 0 (if (isSpace (strat (e - 1) s)) (lastNonSpace s (e - 1)) e)
 
 padLeft n s = if (strlen s >= n) s (append (repeat (n - strlen s) " ") s)
 
 padRight n s = if (strlen s >= n) s (append s (repeat (n - strlen s) " "))
 
-// Midden: overschot links naar beneden afgerond.
+// Center: the surplus on the left rounded down.
 center n s = if (strlen s >= n) s (padRight n (padLeft (strlen s + ((n - strlen s) / 2)) s))
 
-// == Getallen ================================================================
+// == Numbers =================================================================
 
 showInt n = if (n < 0) (append "-" (showNat (0 - n))) (showNat n)
 
@@ -170,7 +170,7 @@ showNat n = fromChars (natChars n Nil)
 
 natChars n acc = if (n < 10) (Cons ('0' + n) acc) (natChars (n / 10) (Cons ('0' + (n % 10)) acc))
 
-// showFixed 2 3.14159 = "3.14"; x mag Int of Float zijn.
+// showFixed 2 3.14159 = "3.14"; x may be an Int or a Float.
 showFixed d x = showFixedF d (toF x)
 
 showFixedF d xf =
@@ -187,7 +187,7 @@ pow10 d = if (d <= 0) 1 (10 * pow10 (d - 1))
 
 toF v = if (typeId v == 2) v (itof v)
 
-// readInt "  -42 " = -42; stopt bij het eerste teken dat geen cijfer is.
+// readInt "  -42 " = -42; stops at the first character that is not a digit.
 readInt s = readIntTrimmed (trim s)
 
 readIntTrimmed s = if (strlen s == 0) 0 (if (strat 0 s == '-') (0 - digitsFrom s 1 (strlen s) 0) (digitsFrom s 0 (strlen s) 0))
@@ -196,12 +196,12 @@ digitsFrom s !i !n !acc = if (i >= n) acc (if (isDigit (strat i s)) (digitsFrom 
 
 readFloat s = atof (trim s)
 
-// == Zoeken en vergelijken ===================================================
+// == Searching and comparing =================================================
 
-// Geneste if i.p.v. /\: matchAt mag alleen lopen als de lengtes gelijk zijn.
+// Nested if instead of /\: matchAt may only run when the lengths are equal.
 equal a b = if (strlen a == strlen b) (matchAt a b 0) False
 
-// Staat p op positie off in s?
+// Is p at position off in s?
 matchAt p s !off = matchAtI p s off 0 (strlen p)
 
 matchAtI p s !off !i !k = if (i >= k) True (if (strat i p == strat (off + i) s) (matchAtI p s off (i + 1) k) False)
@@ -210,14 +210,14 @@ startsWith p s = if (strlen p <= strlen s) (matchAt p s 0) False
 
 endsWith p s = if (strlen p <= strlen s) (matchAt p s (strlen s - strlen p)) False
 
-// Positie van het eerste voorkomen van sub, of -1.
+// Position of the first occurrence of sub, or -1.
 indexOf sub s = indexFrom sub s 0
 
 indexFrom sub s !i = if (i > strlen s - strlen sub) (0 - 1) (if (matchAt sub s i) i (indexFrom sub s (i + 1)))
 
 contains sub s = indexOf sub s >= 0
 
-// Elk voorkomen van old vervangen door new (van links, niet overlappend).
+// Every occurrence of old replaced by new (from the left, not overlapping).
 replace old new s = if (strlen old == 0) s (concat (replaceFrom old new s 0 0))
 
 replaceFrom old new s !a !i =

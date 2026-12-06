@@ -6,11 +6,11 @@
 //   import "lib/taxi_minimal.spp" as X
 //   Sim.cel [("Tom", TC.actorTaak X.model X.tom), ("Carrie", TC.actorTaak X.model X.carrie)]
 //
-// De stand van het model (C.Stand) is een bron die gebeurtenissen aanneemt
-// (Top.bronMetGebeurtenissen): over de draad gaat een C.Gebeurtenis, niet de
+// De stand van het model (C.State) is een bron die gebeurtenissen aanneemt
+// (Top.bronMetGebeurtenissen): over de draad gaat een C.Event, niet de
 // hele stand. Wie de bron bijhoudt (de server, of de lokale driver), past
-// C.controle toe (mag deze actor dit?) en dan C.pas, of weigert met de
-// melding van C.controle. Dat is een controle van het model, geen
+// C.check toe (mag deze actor dit?) en dan C.perform, of weigert met de
+// melding van C.check. Dat is een controle van het model, geen
 // beveiliging: wie de actor is, zegt het tabblad zelf.
 //
 // Per actor is er een gewone TOP-taak: wat hij ziet (zijn plek, zijn
@@ -28,11 +28,11 @@ import "lib/top.spp" as Top
 
 // == De stand als bron ========================================================
 
-standBron m = Top.bronMetGebeurtenissen "stand" "C2sketch.Stand" (C.begin m) (verwerk m)
+standBron m = Top.bronMetGebeurtenissen "stand" "C2sketch.State" (C.initial m) (verwerk m)
 
-verwerk m ev s = verwerkMet ev s (C.controle m ev s)
+verwerk m ev s = verwerkMet ev s (C.check m ev s)
 
-verwerkMet ev s c = if (T.isEmpty c) (Top.Toegepast (C.pas ev s)) (Top.Geweigerd c)
+verwerkMet ev s c = if (T.isEmpty c) (Top.Toegepast (C.perform ev s)) (Top.Geweigerd c)
 
 // == Het scherm van een actor =================================================
 
@@ -48,14 +48,14 @@ standUit pr = getField pr 0
 
 tekstUit pr = getField pr 1
 
-tijd s = C.klok s + 1
+tijd s = C.clock s + 1
 
 // Alle knoppen die er voor deze actor kunnen zijn; de voorwaarde (op de
 // stand en het bericht) zegt welke er nu beschikbaar zijn.
 knoppen m a =
-  L.concat [L.concatMap (taakKnoppen m a) (L.map C.bladId (C.takenlijst m a)),
+  L.concat [L.concatMap (taakKnoppen m a) (L.map C.leafId (C.taskList m a)),
             L.map (zegKnop m a) (schrijfRuimtes m a),
-            L.map (gaKnop m a) (L.map C.locNaam (C.locaties m))]
+            L.map (gaKnop m a) (L.map C.locName (C.locations m))]
 
 taakKnoppen m a id =
   [Top.OpActie (T.append "Begin " id) (kan (magBeginnen id)) (doe m a (beginEv a id)),
@@ -71,37 +71,37 @@ kan p w = Top.heeftWaarde w /\ p (standUit (Top.waardeUit w)) (tekstUit (Top.waa
 // Na de knop: de gebeurtenis sturen, dan weer het scherm.
 doe m a maakEv pr = Top.daarna (Top.stuur (standBron m) (maakEv (standUit pr) (tekstUit pr))) (scherm m a)
 
-magBeginnen id s t = C.isOpen (C.statusVan s id)
+magBeginnen id s t = C.isOpen (C.statusOf s id)
 
-magAfronden a id s t = C.isBezigDoor a (C.statusVan s id)
+magAfronden a id s t = C.isBusyBy a (C.statusOf s id)
 
 // Zeggen in een ruimte: er is een bericht, en de actor is bezig met een taak
-// die in die ruimte schrijft. (Strenger dan C.controle, die elke taak op de
+// die in die ruimte schrijft. (Strenger dan C.check, die elke taak op de
 // takenlijst telt; zie "Een keuze voor stap 2" in het fase-4-plan.)
-magZeggen m a r s t = (T.isEmpty (T.trim t) == False) /\ L.any (bezigSchrijvend a r s) (C.takenlijst m a)
+magZeggen m a r s t = (T.isEmpty (T.trim t) == False) /\ L.any (bezigSchrijvend a r s) (C.taskList m a)
 
-bezigSchrijvend a r s b = C.isBezigDoor a (C.statusVan s (C.bladId b)) /\ L.any (schrijftIn r) (C.infoReqs (C.bladTaak b))
+bezigSchrijvend a r s b = C.isBusyBy a (C.statusOf s (C.leafId b)) /\ L.any (schrijftIn r) (C.infoReqs (C.leafTask b))
 
-schrijftIn r q = C.schrijft q /\ T.equal (C.ruimte q) r
+schrijftIn r q = C.writes q /\ T.equal (C.space q) r
 
-magGaan a l s t = (L.isEmpty (C.directOp s a) == False) /\ (L.any (T.equal l) (C.directOp s a) == False)
+magGaan a l s t = (L.isEmpty (C.directlyAt s a) == False) /\ (L.any (T.equal l) (C.directlyAt s a) == False)
 
-beginEv a id s t = C.StartTaak (tijd s) a id
+beginEv a id s t = C.StartTask (tijd s) a id
 
-rondAfEv a id s t = C.RondAf (tijd s) a id
+rondAfEv a id s t = C.Finish (tijd s) a id
 
 zegEv a r s t = C.Info (tijd s) a r t
 
-gaEv a l s t = C.Verplaats (tijd s) a (eersteVan (C.directOp s a)) l
+gaEv a l s t = C.Move (tijd s) a (eersteVan (C.directlyAt s a)) l
 
 eersteVan xs = case xs (Cons x r -> x) (Nil -> "")
 
 // De ruimtes waarin een taak van deze actor kan schrijven (of lezen).
-schrijfRuimtes m a = uniek (L.concatMap (ruimtesVan C.schrijft) (C.takenlijst m a)) Nil
+schrijfRuimtes m a = uniek (L.concatMap (ruimtesVan C.writes) (C.taskList m a)) Nil
 
-leesRuimtes m a = uniek (L.concatMap (ruimtesVan C.leest) (C.takenlijst m a)) Nil
+leesRuimtes m a = uniek (L.concatMap (ruimtesVan C.reads) (C.taskList m a)) Nil
 
-ruimtesVan p b = L.map C.ruimte (L.filter p (C.infoReqs (C.bladTaak b)))
+ruimtesVan p b = L.map C.space (L.filter p (C.infoReqs (C.leafTask b)))
 
 uniek xs acc = case xs (Nil -> acc) (Cons x r -> uniek r (if (L.any (T.equal x) acc) acc (L.append acc [x])))
 
@@ -111,13 +111,13 @@ uniek xs acc = case xs (Nil -> acc) (Cons x r -> uniek r (if (L.any (T.equal x) 
 // elkaar over.
 toonVoor m a s =
   T.join Top.nl
-    (L.concat [[T.concat ["**Tijd** ", T.showInt (C.klok s), " · ", C.toonPlek m s a], "", "**Taken:**", ""],
-               L.map (\l -> T.append "- " (T.trim l)) (C.toonBoom m s a),
+    (L.concat [[T.concat ["**Tijd** ", T.showInt (C.clock s), " · ", C.showPlace m s a], "", "**Taken:**", ""],
+               L.map (\l -> T.append "- " (T.trim l)) (C.showTree m s a),
                ["", "**Ruimtes die je leest:**", ""],
                L.map (toonRuimte s) (leesRuimtes m a)])
 
 toonRuimte s r = T.concat ["- ", r, ": ", T.join " | " (L.map toonBericht (berichtenIn s r))]
 
-toonBericht b = T.concat [C.van b, ": ", C.tekst b]
+toonBericht b = T.concat [C.sender b, ": ", C.text b]
 
-berichtenIn s r = L.concatMap (\x -> if (T.equal (C.inRuimte x) r) (C.berichten x) Nil) (C.inhoud s)
+berichtenIn s r = L.concatMap (\x -> if (T.equal (C.inSpace x) r) (C.messages x) Nil) (C.contents s)

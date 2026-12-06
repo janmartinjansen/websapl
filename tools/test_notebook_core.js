@@ -73,12 +73,12 @@ const raw = [
   "VM starting for x", "execution started, progsize=10",
   "@@begin 1", "@@value", "55", "@@end 1",
   "@@begin 2", "@@table", "n\tn^2", "1\t1", "@@end 2",
-  "@@begin 3", "List.head: lege lijststop", "Elapsed time: 0.00 secs",
+  "@@begin 3", "List.head: empty liststop", "Elapsed time: 0.00 secs",
 ].join("\n");
 const out = nb.parseOutput(raw);
 check("cel 1", out.cells[1], { blocks: [{ kind: "value", content: "55" }], ended: true });
 check("cel 2", out.cells[2].blocks[0], { kind: "table", content: "n\tn^2\n1\t1" });
-check("cel 3", [out.cells[3].ended, out.cells[3].error], [false, "List.head: lege lijst"]);
+check("cel 3", [out.cells[3].ended, out.cells[3].error], [false, "List.head: empty list"]);
 check("los", out.loose, "");
 
 // 5. Namen in definitiecellen; CAF-cel (`naam =: expr`,

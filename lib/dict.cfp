@@ -1,39 +1,37 @@
 #import "lib/stdlib.cfp"
 
-// dict.cfp -- een associatieve datastructuur (string-sleutel -> waarde),
-// het tweede stuk van dezelfde "lichte, Python-achtige scripttaal"-vraag
-// als eqrewrite.cfp (zie docs/2026-09-20_sapl_plus_dict.md voor het
-// volledige verslag; `archive/docs/2026-09-14_visie_sapl_als_functionele_python.md`
-// §4.3 noemt dit expliciet als een nog-niet-aangepakt punt). Bewust in
-// `lib/`, niet in `preprocess/`: een dict is een DATASTRUCTUUR + functies,
-// geen syntax-uitbreiding -- bruikbaar vanuit gewone Sapl (.cfp) net zo
-// goed als vanuit Sapl+ (.spp), zonder dat de preprocessor er iets van
-// hoeft te weten. Native `{ "k": v }`-letterlijke-syntax en `d["k"]`-
-// indexering (dezelfde §4.3) zijn een APARTE, latere stap (parser-syntax,
-// niet dit bestand) -- zie "Bewust nog niet gedaan" onderaan.
+// dict.cfp -- an associative data structure (string key -> value), the
+// second part of the same "light, Python-like scripting language" question
+// as eqrewrite.cfp (see docs/2026-09-20_sapl_plus_dict.md for the full
+// report; `archive/docs/2026-09-14_visie_sapl_als_functionele_python.md`
+// §4.3 names it explicitly as a point not yet addressed). On purpose in
+// `lib/`, not in `preprocess/`: a dict is a DATA STRUCTURE + functions, not
+// a syntax extension -- usable from plain Sapl (.cfp) just as well as from
+// Sapl+ (.spp), without the preprocessor having to know about it. Native
+// `{ "k": v }` literal syntax and `d["k"]` indexing (the same §4.3) are a
+// SEPARATE, later step (parser syntax, not this file) -- see "Not done on
+// purpose yet" at the bottom.
 //
-// Representatie: een gebalanceerde binaire zoekboom, sleutels vergeleken
-// via `strCompare` (lexicografisch op gepakte strings, via strlen/strat --
-// niet char-lijst-`charListCompare`, dat is voor een heel ANDER
-// representatietype). Zelfde constructieprincipe als
-// `sapl_compiler/ast_helpers.cfp`'s bewezen `nameset`-BST (mergesort +
-// splits-op-het-midden, dus GEGARANDEERD gebalanceerd ongeacht
-// invoegvolgorde -- dat is precies de klasse fout die dit project al
-// meermaals gemeten heeft: blockIndex, retag_parse's `member`-scan, en
-// deze sessie zelf nog (preprocess/eqrewrite.cfp's reachability-closure).
-// Een NAIEVE, ongebalanceerde BST-insert zou diezelfde fout gewoon opnieuw
-// introduceren; bewust vermeden.
+// Representation: a balanced binary search tree, keys compared with
+// `strCompare` (lexicographic on packed strings -- not the char-list
+// `charListCompare`, which is for an entirely DIFFERENT representation
+// type). The same construction principle as the proven `nameset` BST of
+// `sapl_compiler/ast_helpers.cfp` (merge sort + split in the middle, so
+// GUARANTEED balanced whatever the insertion order -- that is exactly the
+// class of bug this project has measured several times already: blockIndex,
+// retag_parse's `member` scan, and in this very session
+// preprocess/eqrewrite.cfp's reachability closure). A NAIVE, unbalanced BST
+// insert would simply bring that bug back; avoided on purpose.
 //
-// Schrijven (`dictSet`/`dictRemove`) herbouwt de balans elke keer opnieuw
-// vanaf een IN-ORDER-traversal van de bestaande boom (die traversal is al
-// gesorteerd, dus geen aparte sort-stap nodig) -- O(n) per schrijfactie,
-// i.p.v. een incrementele in-place-gebalanceerde-insert (AVL/rood-zwart)
-// bij te houden. Voor het verwachte scriptgebruik (config-achtige dicts,
-// tellers, kleine lookups -- zie het visiedocument se eigen 3-sleutel-
-// voorbeeld) is lezen (`dictGet`/`dictHas`, O(log n)) veel vaker de
-// bottleneck dan schrijven, en is dit ruim licht genoeg; een incrementele
-// gebalanceerde insert is een reële, maar pas nodig zodra iemand een
-// dict met duizenden entries in een hete lus opbouwt.
+// Writing (`dictSet`/`dictRemove`) rebuilds the balance every time from an
+// IN-ORDER traversal of the existing tree (that traversal is already sorted,
+// so no separate sort step is needed) -- O(n) per write, instead of keeping
+// an incremental in-place balanced insert (AVL/red-black). For the expected
+// script use (config-like dicts, counters, small lookups -- see the vision
+// document's own 3-key example) reading (`dictGet`/`dictHas`, O(log n)) is
+// much more often the bottleneck than writing, and this is easily light
+// enough; an incremental balanced insert is a real need, but only once
+// someone builds a dict with thousands of entries in a hot loop.
 
 ::Dict = DLeaf | DNode !key !value !left !right
 ::DictEntry = DictEntry !key !value
@@ -41,15 +39,15 @@
 deKey e = case e (DictEntry k v -> k)
 deValue e = case e (DictEntry k v -> v)
 
-// == Lexicografische vergelijking op gepakte strings (-1/0/1) ===============
-// Sinds 14 november 2026 de VM-primitief `strcmp` (_AUX StrCmp, memcmp op de
-// bytes); daarvoor teken voor teken in Sapl (strlen/strat), wat in
-// abc2retag ~75% van de tijd kostte. Zelfde uitkomst: bytes zonder teken,
-// een voorvoegsel eerst.
+// == Lexicographic comparison on packed strings (-1/0/1) ====================
+// Since 14 November 2026 the VM primitive `strcmp` (_AUX StrCmp, memcmp on
+// the bytes); before that character by character in Sapl (strlen/strat),
+// which took ~75% of the time in abc2retag. The same result: unsigned
+// bytes, a prefix first.
 
 strCompare !s1 !s2 = strcmp s1 s2
 
-// == In-order traversal (altijd gesorteerd, boom is altijd gebalanceerd) ===
+// == In-order traversal (always sorted, the tree is always balanced) ========
 
 dictToList d = dictToListAcc d Nil
 
@@ -60,8 +58,8 @@ dictToListAcc d acc =
 
 dictToListAccNode k v l r acc = dictToListAcc l (Cons (DictEntry k v) (dictToListAcc r acc))
 
-// == Gebalanceerd herbouwen vanaf een AL GESORTEERDE entry-lijst ============
-// Zelfde splits-op-het-midden-principe als ast_helpers.cfp's nsBuildN.
+// == Balanced rebuild from an ALREADY SORTED entry list ======================
+// The same split-in-the-middle principle as ast_helpers.cfp's nsBuildN.
 
 buildBalanced entries = buildBalancedN entries (length entries)
 
@@ -80,7 +78,7 @@ buildBalancedNode leftEntries leftCount fromMid rightCount =
 buildBalancedNodeFinish e leftEntries leftCount rest rightCount =
   case e (DictEntry k v -> DNode k v (buildBalancedN leftEntries leftCount) (buildBalancedN rest rightCount))
 
-// == Sleutel invoegen/vervangen resp. verwijderen in een gesorteerde lijst ==
+// == Insert/replace or remove a key in a sorted list ========================
 
 sortedInsert key value entries =
   case entries
@@ -100,7 +98,7 @@ sortedRemove key entries =
 
 sortedRemoveStep key e rest = if (strEqual key (deKey e)) rest (Cons e (sortedRemove key rest))
 
-// == Publieke API =============================================================
+// == Public API ==============================================================
 
 dictEmpty = DLeaf
 
@@ -122,12 +120,12 @@ dictHas key d =
 
 dictHasAt c key l r = if (c == 0) 1 (if (c < 0) (dictHas key l) (dictHas key r))
 
-// Fout bij een ontbrekende sleutel, zelfde idioom als ast.cfp's headOf op
-// een lege lijst -- gebruik dictGetOr/dictHas als "misschien afwezig" een
-// verwacht geval is, niet een programmeerfout.
+// An error for a missing key, the same idiom as ast.cfp's headOf on an empty
+// list -- use dictGetOr/dictHas when "maybe absent" is an expected case, not
+// a programming error.
 dictGet key d =
   case d
-    (DLeaf -> error "dictGet: sleutel niet gevonden")
+    (DLeaf -> error "dictGet: key not found")
     (DNode k v l r -> dictGetAt (strCompare key k) key v l r)
 
 dictGetAt c key v l r = if (c == 0) v (if (c < 0) (dictGet key l) (dictGet key r))
@@ -154,9 +152,9 @@ dictValuesOf entries =
     (Nil -> Nil)
     (Cons e rest -> Cons (deValue e) (dictValuesOf rest))
 
-// == dictFromList: bouwen vanaf een ONgesorteerde, mogelijk-dubbele- ========
-// sleutels-lijst van DictEntry -- Python's `dict(paren)`-semantiek: bij een
-// dubbele sleutel wint de LAATSTE entry in de invoerlijst.
+// == dictFromList: building from an UNsorted list of DictEntry with possibly
+// duplicate keys -- Python's `dict(pairs)` semantics: for a duplicate key the
+// LAST entry in the input list wins.
 
 mergeSortEntries es = mergeSortEntriesLen es (length es)
 
@@ -183,12 +181,11 @@ mergeEntriesBoth x xs2 y ys2 =
     (Cons x (mergeEntries xs2 (Cons y ys2)))
     (Cons y (mergeEntries (Cons x xs2) ys2))
 
-// Stabiele sort hierboven (bij gelijke sleutels wint de eerder-in-de-
-// oorspronkelijke-lijst-staande entry, `mergeEntriesBoth`'s `<=`) laat
-// gelijke sleutels ALTIJD in hun oorspronkelijke onderlinge volgorde
-// aangrenzend staan -- dedupKeepLast houdt daarna, per aangrenzend blok
-// gelijke sleutels, de LAATSTE over (dus per saldo: de laatste in de
-// oorspronkelijke lijst wint, zoals Python's dict(pairs)).
+// The stable sort above (for equal keys the entry that came earlier in the
+// original list wins, `mergeEntriesBoth`'s `<=`) ALWAYS keeps equal keys
+// adjacent in their original relative order -- dedupKeepLast then keeps,
+// per adjacent block of equal keys, the LAST one (so in the end: the last
+// one in the original list wins, like Python's dict(pairs)).
 dedupKeepLast entries =
   case entries
     (Nil -> Nil)
@@ -204,15 +201,15 @@ dedupKeepLastCmp e e2 rest2 =
 
 dictFromList entries = buildBalanced (dedupKeepLast (mergeSortEntries entries))
 
-// == Bewust nog niet gedaan ===================================================
-// - Native `{ "k": v, ... }`-letterlijke syntax en `d["k"]`-indexering
-//   (visiedocument §4.3) -- vereist lexer/parser-uitbreiding in
-//   preprocess/lexer.cfp/parser.cfp, een aparte, grotere stap; dit
-//   bestand is de functionele basis waar die syntax later gewoon
-//   dictSet/dictGet/dictFromList voor zou aanroepen.
-// - Niet-string sleutels (Num/ADT) -- zou een generieke vergelijker nodig
-//   hebben (vergelijkbaar met preprocess/eqrewrite.cfp's __deepEq, maar
-//   dan met ORDENING, niet alleen gelijkheid) i.p.v. deze strCompare.
-// - dictMap/dictFilter (waarde-transformatie over de hele dict) -- niet
-//   essentieel voor een eerste versie, triviaal later toe te voegen via
+// == Not done on purpose yet =================================================
+// - Native `{ "k": v, ... }` literal syntax and `d["k"]` indexing (vision
+//   document §4.3) -- needs a lexer/parser extension in
+//   preprocess/lexer.cfp/parser.cfp, a separate, larger step; this file is
+//   the functional base that such syntax would later simply call
+//   dictSet/dictGet/dictFromList for.
+// - Non-string keys (Num/ADT) -- would need a generic comparer (like
+//   preprocess/eqrewrite.cfp's __deepEq, but with an ORDERING, not just
+//   equality) instead of this strCompare.
+// - dictMap/dictFilter (transforming the values of the whole dict) -- not
+//   essential for a first version, trivial to add later through
 //   dictToList + dictFromList.
