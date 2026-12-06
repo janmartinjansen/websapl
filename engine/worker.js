@@ -1543,8 +1543,8 @@ async function runJmvmCapture(jmvmContent, extraFiles = {}, stdinText = "", onPr
 
 
 // == Haskell-cellen in de browser (6 november 2026) =========================
-// Haskell lite (micro_haskell/hlite/, docs/2026-11-04_haskell_lite_frontend_
-// plan.md): the front end in Sapl+ (hlite/hs2spp.jvb). Until 30 November 2026
+// Haskell lite (haskell_lite/, docs/2026-11-04_haskell_lite_frontend_
+// plan.md): the front end in Sapl+ (haskell_lite/hs2spp.jvb). Until 30 November 2026
 // the worker translated and ran all Haskell cells as one program here
 // (HS_RUN); now it only translates them per cell (hsCells below) and the
 // notebook runs them in its :nb session. There is no MicroHs here to fall
@@ -1553,19 +1553,19 @@ let hliteFiles = null;
 async function hliteLoad() {
   if (hliteFiles) return hliteFiles;
   const get = async (name, binary) => {
-    const res = await fetch("../hlite/" + name + "?v=" + Date.now());
-    if (!res.ok) throw new Error("hlite/" + name + " niet gevonden");
+    const res = await fetch("../haskell_lite/" + name + "?v=" + Date.now());
+    if (!res.ok) throw new Error("haskell_lite/" + name + " niet gevonden");
     return binary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
   };
-  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_typen.hs", false), inter: await get("hnb_display.spp", false) };
+  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_types.hs", false), inter: await get("hnb_display.spp", false) };
   // the parsed Prelude (hs2spp's cache; without it hs2spp parses the Prelude)
-  try { hliteFiles.pack = await get("hprelude_typen.pack", true); } catch (_) { hliteFiles.pack = null; }
+  try { hliteFiles.pack = await get("hprelude_types.pack", true); } catch (_) { hliteFiles.pack = null; }
   return hliteFiles;
 }
 
-// The library modules (hlite/lib/, micro_haskell/hlite/lib in the repo:
+// The library modules (haskell_lite/lib/, as in the repo:
 // Data.Array, Numeric, System.Time, System.Random, ...), fetched once when a
-// Haskell cell imports something: { "/micro_haskell/hlite/lib/X/Y.hs": text }.
+// Haskell cell imports something: { "/haskell_lite/lib/X/Y.hs": text }.
 // hs2spp reads only the ones the cells import (usermodules.spp); the list
 // comes from manifest.json (sync_from_repo.js copies the whole tree).
 let hliteLibPromise = null;
@@ -1575,12 +1575,12 @@ function hliteLib() {
       const res = await fetch("../manifest.json?v=" + Date.now());
       if (!res.ok) throw new Error("manifest.json niet gevonden");
       const paths = [];
-      const walk = (items) => { for (const it of items || []) { if (it.type === "directory") walk(it.children); else if (/^hlite\/lib\/.*\.hs$/.test(it.path)) paths.push(it.path); } };
+      const walk = (items) => { for (const it of items || []) { if (it.type === "directory") walk(it.children); else if (/^haskell_lite\/lib\/.*\.hs$/.test(it.path)) paths.push(it.path); } };
       walk((await res.json()).tree);
       const files = {};
       await Promise.all(paths.map(async (p) => {
         const r = await fetch("../" + p + "?v=" + Date.now());
-        if (r.ok) files["/micro_haskell/" + p] = await r.text();
+        if (r.ok) files["/" + p] = await r.text();
       }));
       return files;
     })().catch((err) => { hliteLibPromise = null; throw err; });
@@ -1611,14 +1611,14 @@ async function hsCells(source) {
   const f = await hliteLoad();
   const t0 = performance.now();
   // hnb_display.spp: what hs2spp adds for interactive cells
-  const files = { "/Nb.hs": source, "/micro_haskell/hlite/hprelude_typen.hs": f.typen, "/micro_haskell/hlite/hnb_display.spp": f.inter };
-  if (f.pack) files["/micro_haskell/hlite/hprelude_typen.pack"] = f.pack;
+  const files = { "/Nb.hs": source, "/haskell_lite/hprelude_types.hs": f.typen, "/haskell_lite/hnb_display.spp": f.inter };
+  if (f.pack) files["/haskell_lite/hprelude_types.pack"] = f.pack;
   if (/^import\s/m.test(source)) Object.assign(files, await hliteLib());
   const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, files, "/Nb.hs\n"));
   if (!v.ok) {
-    // `regel 5 in micro_haskell/hlite/lib/...` is a line of a library module
-    const r = v.body.match(/regel (\d+)(?!\d| in )/);
-    const pos = /^(typefout|verwacht|onbekende)/.test(v.body) && r && Number(r[1]) < 1000000 ? `Nb.hs:${r[1]}:1: ` : "";
+    // `line 5 in haskell_lite/lib/...` is a line of a library module
+    const r = v.body.match(/line (\d+)(?!\d| in )/);
+    const pos = /^(type error|expected|unknown)/.test(v.body) && r && Number(r[1]) < 1000000 ? `Nb.hs:${r[1]}:1: ` : "";
     return { success: true, compileError: pos + v.body };
   }
   return { success: true, output: v.body, ms: Math.round(performance.now() - t0) };

@@ -504,7 +504,7 @@
   // type). The page puts those into the :nb input of the Sapl cells (one
   // session, incremental per cell), with the Prelude as a prebuilt module.
   const HS_PRELUDE_CELL = 900000, HS_GEN_CELL = 900001;
-  const HS_PRELUDE_IMPORT = 'import "micro_haskell/hlite/hprelude.spp" as HP (..)';
+  const HS_PRELUDE_IMPORT = 'import "haskell_lite/hprelude.spp" as HP (..)';
 
   /** { source, lineCell, cells: [{cell, kind}] } like hsProgram, with cell markers. */
   function hsCellProgram(cells) {
@@ -552,23 +552,23 @@
     return { source: out.join("\n") + "\n", lineCell, lineInCell, cells: hs };
   }
 
-  /** hsCompileError, with `(regel N)` as the line within the cell. */
+  /** hsCompileError, with `(line N)` as the line within the cell. */
   function hsCellError(msg, prog) {
     const e = hsCompileError(msg, prog);
     // An unfinished last line of a cell is reported where the layout closes
-    // it (`verwacht ), niet ; (regel N:1)`): on the next cell's marker or
+    // it (`expected ), not ; (line N:1)`): on the next cell's marker or
     // after the module. Then it is the cell of the last line before.
     const m = (msg || "").match(/Nb\.hs:(\d+):/);
-    if (m && /niet [;}]/.test(msg) && !prog.lineInCell[+m[1]]) {
+    if (m && /not [;}]/.test(msg) && !prog.lineInCell[+m[1]]) {
       for (let k = +m[1] - 1; k > 0; k--) if (prog.lineInCell[k]) { e.cell = prog.lineCell[k]; break; }
-      e.text = e.text.replace(/\(regel \d+(:\d+)?\)/, "(aan het eind van de cel)");
+      e.text = e.text.replace(/\(line \d+(:\d+)?\)/, "(at the end of the cell)");
     }
-    const text = e.text.replace(/\(regel (\d+)\)/g, (all, n) => {
+    const text = e.text.replace(/\(line (\d+)\)/g, (all, n) => {
       if (prog.lineCell[+n] !== e.cell) return all;
       // a line the page added (`nbCelK =`): the first line of the cell
       let k = prog.lineInCell[+n];
       for (let j = +n + 1; !k && prog.lineCell[j] === e.cell; j++) k = prog.lineInCell[j];
-      return k ? `(regel ${k})` : all;
+      return k ? `(line ${k})` : all;
     });
     return { cell: e.cell, text };
   }

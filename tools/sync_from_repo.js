@@ -139,18 +139,17 @@ const ENTRIES = [
   { src: "lamlift/shadowing.lfp", dst: "lamlift/shadowing.lfp" },
   { src: "lamlift/tromp.lfp", dst: "lamlift/tromp.lfp" },
   { src: "lc_repl/lc_repl.jmvm", dst: "lc_repl/lc_repl.jmvm" },
-  // Haskell lite (micro_haskell/hlite/): de front-end als .jvb en de Prelude,
+  // Haskell lite (haskell_lite/): de front-end als .jvb en de Prelude,
   // voor de Haskell-cellen van de notebook in de browser (HS_RUN in worker.js)
-  { src: "micro_haskell/hlite/hs2spp.jvb", dst: "hlite/hs2spp.jvb" },   // het binaire laadformaat (laadformaat/)
-  { src: "micro_haskell/hlite/hprelude_typen.hs", dst: "hlite/hprelude_typen.hs" },
+  { src: "haskell_lite/hs2spp.jvb", dst: "haskell_lite/hs2spp.jvb" },   // het binaire laadformaat (laadformaat/)
+  { src: "haskell_lite/hprelude_types.hs", dst: "haskell_lite/hprelude_types.hs" },
   // the parsed typed Prelude, packed (hs2spp's cache, prelude_pack.sh)
-  { src: "micro_haskell/hlite/hprelude_typen.pack", dst: "hlite/hprelude_typen.pack" },
-  { src: "micro_haskell/hlite/hprelude.spp", dst: "hlite/hprelude.spp" },
+  { src: "haskell_lite/hprelude_types.pack", dst: "haskell_lite/hprelude_types.pack" },
   // the converter for interactive Haskell cells (hs2spp adds it)
-  { src: "micro_haskell/hlite/hnb_display.spp", dst: "hlite/hnb_display.spp" },
-  // the same Prelude where a notebook imports it as a module (Haskell cells
+  { src: "haskell_lite/hnb_display.spp", dst: "haskell_lite/hnb_display.spp" },
+  // the Prelude, where a notebook imports it as a module (Haskell cells
   // through :nb, docs/2026-11-10_haskell_notebook_via_nb_plan.md)
-  { src: "micro_haskell/hlite/hprelude.spp", dst: "micro_haskell/hlite/hprelude.spp" },
+  { src: "haskell_lite/hprelude.spp", dst: "haskell_lite/hprelude.spp" },
   { src: "lib/dict.cfp", dst: "lib/dict.cfp" },
   { src: "lib/display.spp", dst: "lib/display.spp" },
   { src: "lib/list.spp", dst: "lib/list.spp" },
@@ -341,14 +340,14 @@ const ENTRIES = [
   { src: "taalproto/while/progs/priemen.while", dst: "taalproto/while/progs/priemen.while" },
   { src: "taalproto/while/progs/priemen_groot.while", dst: "taalproto/while/progs/priemen_groot.while" },
 ];
-// Haskell lite's library modules (micro_haskell/hlite/lib, Haskell 98
+// Haskell lite's library modules (haskell_lite/lib, Haskell 98
 // section E): the whole tree, for Haskell cells that import them (worker.js,
 // hliteLoad).
 (function walkHliteLib(rel) {
-  for (const e of fs.readdirSync(path.join(REPO, "micro_haskell/hlite/lib", rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+  for (const e of fs.readdirSync(path.join(REPO, "haskell_lite/lib", rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const p = rel ? rel + "/" + e.name : e.name;
     if (e.isDirectory()) walkHliteLib(p);
-    else if (e.name.endsWith(".hs")) ENTRIES.push({ src: "micro_haskell/hlite/lib/" + p, dst: "hlite/lib/" + p });
+    else if (e.name.endsWith(".hs")) ENTRIES.push({ src: "haskell_lite/lib/" + p, dst: "haskell_lite/lib/" + p });
   }
 })("");
 

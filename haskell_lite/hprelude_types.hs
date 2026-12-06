@@ -1,11 +1,11 @@
--- micro_haskell/hlite/hprelude_typen.hs -- de typen van de Prelude van
--- Haskell lite (hprelude.spp), voor de typechecker (typen.spp, H1).
--- Gelezen door de eigen parser. De standaardklassen staan hier als class
--- (H3); hun instances voor Int, Char, (), lijsten en tupels zijn ingebouwd in
--- typen.spp (Int is het enige getaltype), de rest via deriving of instance. Elke naam die een programma uit de
--- Prelude mag gebruiken, staat hier. De overladen functies (met Eq, Ord,
--- Show of Enum) hebben onderaan een body in Haskell lite: die worden per
--- type gespecialiseerd, net als die van het programma (H2b). De rest is
+-- haskell_lite/hprelude_types.hs -- the types of the Prelude of Haskell
+-- lite (hprelude.spp), for the type checker (types.spp, H1). Read by our
+-- own parser. The standard classes are classes here (H3); their instances
+-- for Int, Char, (), lists and tuples are built into types.spp, the rest
+-- comes via deriving or instance. Every name that a program may use from
+-- the Prelude is here. The overloaded functions (with Eq, Ord, Show or
+-- Enum) have a body in Haskell lite further down: they are specialized per
+-- type, just like the program's (H2b). The rest is
 -- in Sapl (hprelude.spp).
 module Prelude where
 
@@ -16,7 +16,7 @@ data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
 (:) :: a -> [a] -> [a]
 
--- == De standaardklassen ==
+-- == The standard classes ==
 
 class Eq a where
   (==), (/=) :: a -> a -> Bool
@@ -36,7 +36,7 @@ class Eq a => Ord a where
   min x y = if x <= y then x else y
 
 -- showsPrec (Haskell 98, 30 November 2026): an instance defines show or
--- showsPrec. typgebruik.spp shows every type through its show function
+-- showsPrec. specialize.spp shows every type through its show function
 -- per type (hs_K d x r), which is showsPrec; for an own instance that
 -- function calls the instance's showsPrec, or its show.
 class Show a where
@@ -102,7 +102,7 @@ class (RealFrac a, Floating a) => RealFloat a where
 realToFrac :: (Real a, Fractional b) => a -> b
 
 -- fromIntegral and realToFrac between types other than Int, Integer and
--- Double (typgebruik.spp chooses these; between those three the primitives).
+-- Double (specialize.spp chooses these; between those three the primitives).
 fromIntegralG :: (Integral a, Num b) => a -> b
 fromIntegralG x = fromInteger (toInteger x)
 
@@ -110,7 +110,7 @@ realToFracG :: (Real a, Fractional b) => a -> b
 realToFracG x = fromRational (toRational x)
 
 -- Immutable vectors with lazy elements, for the library module Data.Array
--- (micro_haskell/hlite/lib/Data/Array.hs, Haskell 98 section E, 1 December
+-- (haskell_lite/lib/Data/Array.hs, Haskell 98 section E, 1 December
 -- 2026). A Vec_ is a VM array (hprelude.spp); Vec_ itself is never built.
 data Vec_ a = Vec_
 vecFromList_ :: Int -> [a] -> Vec_ a
@@ -206,7 +206,7 @@ instance (Show a, Integral a) => Show (Ratio a) where
   showsPrec p (MkRatio x y) = showParen (p > 7) (showsPrec 8 x . showString " % " . showsPrec 8 y)
 
 -- Read (Haskell 98, 30 November 2026): readsPrec per type is chosen by
--- typgebruik.spp: the readers below for built-in types, a generated hr_K for
+-- specialize.spp: the readers below for built-in types, a generated hr_K for
 -- a derived instance (with readsConK, readField, readDone), or an own
 -- instance. read on Int and Double uses hp_readInt/hp_readD directly.
 type ReadS a = String -> [(a, String)]
@@ -214,7 +214,7 @@ type ReadS a = String -> [(a, String)]
 class Read a where
   readsPrec :: Int -> ReadS a
 
--- Bounded (Haskell 98, 30 November 2026): typgebruik.spp chooses the
+-- Bounded (Haskell 98, 30 November 2026): specialize.spp chooses the
 -- constant per type (Int, Char, (), tuples, derived types).
 class Bounded a where
   minBound, maxBound :: a
@@ -229,9 +229,9 @@ class Enum a where
 
 gcd, lcm :: Integral a => a -> a -> a
 
--- Functor, Applicative, Monad (H4, 7 november 2026): klassen over een
--- typeconstructor. Instances voor Maybe, [], Either e en IO (en Functor
--- voor Map); mapM, when, ... werken in elke monade, over lijsten (geen
+-- Functor, Applicative, Monad (H4, 7 November 2026): classes over a type
+-- constructor. Instances for Maybe, [], Either e and IO (and Functor for
+-- Map); mapM, when, ... work in every monad, over lists (no
 -- Foldable/Traversable).
 class Functor f where
   fmap :: (a -> b) -> f a -> f b
@@ -298,7 +298,7 @@ instance Monad (Either e) where
   Left e >>= k = Left e
   Right x >>= k = k x
 
--- IO: de methoden roepen de primitieven van hprelude.spp aan.
+-- IO: the methods call the primitives of hprelude.spp.
 ioReturn :: a -> IO a
 ioBind :: IO a -> (a -> IO b) -> IO b
 ioThen :: IO a -> IO b -> IO b
@@ -409,7 +409,7 @@ readLn = getLine >>= readIO
 print :: Show a => a -> IO ()
 putChar :: Char -> IO ()
 
--- functies
+-- functions
 id :: a -> a
 const :: a -> b -> a
 flip :: (a -> b -> c) -> b -> a -> c
@@ -429,13 +429,13 @@ undefined :: a
 maybe :: b -> (a -> b) -> Maybe a -> b
 either :: (a -> c) -> (b -> c) -> Either a b -> c
 
--- getallen en tekens
+-- numbers and characters
 (&&), (||) :: Bool -> Bool -> Bool
 (^) :: (Num a, Integral b) => a -> b -> a
 subtract :: Num a => a -> a -> a
 
 -- sum, product, (^) and subtract on a type with an own Num instance
--- (typgebruik.spp chooses these; on Int, Integer and Double the primitives).
+-- (specialize.spp chooses these; on Int, Integer and Double the primitives).
 sumNum, productNum :: Num a => [a] -> a
 sumNum xs = foldl (+) 0 xs
 productNum xs = foldl (*) 1 xs
@@ -472,7 +472,7 @@ isOctDigit c = c >= '0' && c <= '7'
 -- floatToDigits 10), for the library module Numeric.
 floatToDigits10_ :: Double -> ([Int], Int)
 
--- lijsten
+-- lists
 (++) :: [a] -> [a] -> [a]
 map :: (a -> b) -> [a] -> [b]
 filter :: (a -> Bool) -> [a] -> [a]
@@ -504,7 +504,7 @@ any, all :: (a -> Bool) -> [a] -> Bool
 lines, words :: String -> [String]
 unlines, unwords :: [String] -> String
 
--- == Overladen functies met een body (H2b) ==
+-- == Overloaded functions with a body (H2b) ==
 
 elem :: Eq a => a -> [a] -> Bool
 elem x [] = False
@@ -528,8 +528,8 @@ nub [] = []
 nub (x : xs) = x : nub (filter (/= x) xs)
 
 -- == Data.List, Data.Maybe, Data.Ord, Data.Function (in Haskell lite) ==
--- Ook een functie zonder klasse komt alleen in het programma als het haar
--- gebruikt (als kopie f__, typgebruik.spp).
+-- A function without a class also only comes into the program when it uses
+-- it (as a copy f__, specialize.spp).
 
 sortBy :: (a -> a -> Ordering) -> [a] -> [a]
 sortBy cmp xs = mergeAll (map (\x -> [x]) xs)
@@ -649,7 +649,7 @@ subsequences xs = [] : nonEmpty xs
     nonEmpty [] = []
     nonEmpty (y : ys) = [y] : foldr (\zs r -> zs : (y : zs) : r) [] (nonEmpty ys)
 
--- Het algoritme van GHC (Data.List), voor dezelfde volgorde.
+-- GHC's algorithm (Data.List), for the same order.
 permutations :: [a] -> [[a]]
 permutations xs0 = xs0 : permsGo xs0 []
 
@@ -707,13 +707,13 @@ mapMaybe f xs = [y | Just y <- map f xs]
 fromJust :: Maybe a -> a
 fromJust (Just x) = x
 
--- == Weergave in de notebook (7 november 2026) =============================
--- Een cel met een waarde van type Display toont een tabel, Markdown of een
--- plaatje: show geeft het @@-protocol van de notebookpagina
--- (lib/notebook_glue.cfp, websapl/js/notebook_core.js). Plaatjes in
--- WebSapl's coördinaten: x en y van -1.0 tot 1.0, (0,0) in het midden. De
--- vormen alleen via functies (disc, rect, ...): een eigen
--- data Shape = Rectangle ... van het programma botst dan niet.
+-- == Display in the notebook (7 November 2026) =============================
+-- A cell with a value of type Display shows a table, Markdown or a picture:
+-- show gives the @@ protocol of the notebook page
+-- (lib/notebook_glue.cfp, websapl/js/notebook_core.js). Pictures in
+-- WebSapl's coordinates: x and y from -1.0 to 1.0, (0,0) in the middle. The
+-- shapes only via functions (disc, rect, ...): an own
+-- data Shape = Rectangle ... of the program then does not clash.
 data Display = DText String | DMarkdown String | DTable [String] [[String]] | DGraphics [GShape] | DColumn [Display]
              | DSlider Int Int Int | DChoice [String] String | DForm [[String]] | DInteractive Int NbModel
 
@@ -775,14 +775,14 @@ markdown s = DMarkdown s
 table :: [String] -> [[String]] -> Display
 table hs rows = DTable hs rows
 
--- Meer weergaven onder elkaar.
+-- Several displays below each other.
 column :: [Display] -> Display
 column ds = DColumn ds
 
 picture :: [GShape] -> Display
 picture gs = DGraphics gs
 
--- De vormen: een kleur (black, red, ...), punten (x, y).
+-- The shapes: a colour (black, red, ...), points (x, y).
 disc :: Int -> (Double, Double) -> Double -> GShape
 disc c (x, y) r = GDisc c (x - r, y - r) (x + r, y + r)
 
@@ -825,17 +825,17 @@ brightMagenta = 13
 yellow = 14
 white = 15
 
--- Staafdiagram van getallen (niet negatief), Int of Double.
+-- Bar chart of numbers (not negative), Int or Double.
 bar :: Real a => [a] -> Display
 bar vs = DGraphics (chartBase : barsFrom 0 (length vs) (chartMax fs) fs)
   where fs = map realToFrac vs
 
--- Lijngrafiek van getallen, gelijke afstand op de x-as.
+-- Line chart of numbers, equal distances on the x axis.
 lineChart :: Real a => [a] -> Display
 lineChart vs = DGraphics [chartBase, GPolyLine 11 (zipWith (linePoint (length fs) (chartMin fs) (chartMax fs)) [0 ..] fs)]
   where fs = map realToFrac vs
 
--- Lijngrafiek van punten (x, y), geschaald naar het vlak.
+-- Line chart of points (x, y), scaled to the plane.
 plot :: [(Double, Double)] -> Display
 plot ps = DGraphics [chartBase, GPolyLine 11 (map (plotPoint (chartMin xs) (chartMax xs) (chartMin ys) (chartMax ys)) ps)]
   where xs = map fst ps
@@ -872,7 +872,7 @@ plotPoint :: Double -> Double -> Double -> Double -> (Double, Double) -> (Double
 plotPoint x0 x1 y0 y1 (x, y) = (sc x0 x1 x, sc y0 y1 y)
   where sc a b v = if b > a then -0.9 + 1.8 * ((v - a) / (b - a)) else 0.0
 
--- Elk blok eindigt met de regel @@/ (daarna weer gewone uitvoer).
+-- Every block ends with the line @@/ (then ordinary output again).
 displayText :: Display -> String
 displayText (DText s) = "@@text\n" ++ s ++ "\n@@/"
 displayText (DMarkdown s) = "@@markdown\n" ++ s ++ "\n@@/"
@@ -910,12 +910,12 @@ ptsText ps = show (length ps) ++ " " ++ concatMap ptText ps
 ptText :: (Double, Double) -> String
 ptText (x, y) = show x ++ " " ++ show y ++ " "
 
--- == Data.Map en Data.Set (7 november 2026) ================================
--- Een gewichtsgebalanceerde boom zoals in containers (delta 3, ratio 2),
--- sleutel- en ruggengraatstrikt, waarden lui (Data.Map.Lazy). De namen zijn
--- intern: modulen.spp maakt van M.insert (import qualified Data.Map as M)
--- map_insert, van M.Map Map_, en van een naam in een importlijst
--- (import Data.Map (Map, fromList)) een alias. Set_ is een Map_ a ().
+-- == Data.Map and Data.Set (7 November 2026) ================================
+-- A weight-balanced tree as in containers (delta 3, ratio 2), strict in
+-- keys and spine, lazy in values (Data.Map.Lazy). The names are internal:
+-- std_modules.spp turns M.insert (import qualified Data.Map as M) into
+-- map_insert, M.Map into Map_, and a name in an import list
+-- (import Data.Map (Map, fromList)) into an alias. Set_ is a Map_ a ().
 data Map_ k v = MTip_ | MBin_ Int k v (Map_ k v) (Map_ k v)
 data Set_ a = MSet_ (Map_ a ())
 
@@ -1148,7 +1148,7 @@ map_deleteMax (MBin_ _ k v l r) = map_balance k v l (map_deleteMax r)
 map_keysSet :: Map_ k v -> Set_ k
 map_keysSet m = MSet_ (map_map (const ()) m)
 
--- Een gesorteerde lijst zonder dubbele sleutels als gebalanceerde boom.
+-- A sorted list without duplicate keys as a balanced tree.
 map_fromDistinctAscList :: [(k, v)] -> Map_ k v
 map_fromDistinctAscList xs = fst (map_build (length xs) xs)
 

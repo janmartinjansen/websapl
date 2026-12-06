@@ -8,7 +8,7 @@ the JMVM — natively, or in the browser (WebSapl), without a server.
 It is meant for notebooks: small to medium programs, data exploration,
 teaching, trying out ideas. It is not a full GHC: the differences are listed
 at the end, and everything that is not supported gives a clear message
-("niet in Haskell lite: ...") rather than a wrong result.
+("not in Haskell lite: ...") rather than a wrong result.
 
 *Written 7 November 2026. Also as a web page:
 <https://janmartinjansen.github.io/websapl/factsheets/haskell_lite.html>
@@ -55,8 +55,8 @@ which route was used).
 **On the command line** (from the repository root):
 
 ```bash
-bash micro_haskell/hlite/hlite.sh Program.hs           # translate, compile, run
-bash micro_haskell/hlite/hlite.sh --spp Program.hs     # only the Sapl+ translation
+bash haskell_lite/hlite.sh Program.hs           # translate, compile, run
+bash haskell_lite/hlite.sh --spp Program.hs     # only the Sapl+ translation
 ```
 
 ## What it is
@@ -66,7 +66,7 @@ Haskell ─▶ lexer ─▶ layout ─▶ parser ─▶ fixity ─▶ desugar �
         ─▶ specialisation ─▶ Sapl+ ─▶ Sapl compiler (gen1) ─▶ JMVM bytecode
 ```
 
-- **Everything is written in Sapl+** (`micro_haskell/hlite/`), the
+- **Everything is written in Sapl+** (`haskell_lite/`), the
   higher-level dialect of Sapl, and compiled to JMVM bytecode itself. In
   WebSapl the whole front-end runs inside the browser's WebAssembly JMVM.
 - **Hindley–Milner type inference with type classes**, following the Haskell
@@ -111,7 +111,7 @@ What works (all checked against GHC):
   `Data.Complex` (`Complex`), `Numeric`, `System.Time` (`Time`),
   `System.Locale` (`Locale`), `System.CPUTime` (`CPUTime`) and
   `System.Random` (`Random`) are Haskell modules in
-  `micro_haskell/hlite/lib/`, read only when imported. Local time uses the
+  `haskell_lite/lib/`, read only when imported. Local time uses the
   current offset from UTC (no time-zone rules), and `Random`'s numbers are
   its own (L'Ecuyer's generator, as GHC's random up to 1.1). `System.IO` has the
   three handles (`hPutStrLn stdout`, `hGetLine stdin`, `hFlush`, ...) and

@@ -312,15 +312,15 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     }
     fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n");
     st = await open("notebooks/_browser_test.spp");
-    if (WB) check("Haskell: een typefout bij haar cel", /typefout in f \(regel 3\)/.test(st[2]) && /niet uitgevoerd/.test(st[3]), st.join("\n"));
+    if (WB) check("Haskell: een typefout bij haar cel", /type error in f \(line 3\)/.test(st[2]) && /niet uitgevoerd/.test(st[3]), st.join("\n"));
     else {
       // Errors per cell (30 November 2026, step 5): the error at its cell
       // (the line within the cell), a cell that uses it fails on its own,
       // the other cells run; also a parse error at the end of a cell.
       fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n//%% [hs]\n// g x = x + 1\n//%% [hs]\n// g 4\n//%% [hs]\n// h x = (x\n//%% [hs]\n// h 2\n//%%\n1 + 2\n");
       st = await open("notebooks/_browser_test.spp");
-      check("Haskell: fouten per cel", /typefout in f \(regel 2\)/.test(st[2]) && /onbekende naam f/.test(st[3]) && st[5] === "5" &&
-        /verwacht \), niet ; \(aan het eind van de cel\)/.test(st[6]) && /onbekende naam h/.test(st[7]) && st[8] === "3", st.join("\n"));
+      check("Haskell: fouten per cel", /type error in f \(line 2\)/.test(st[2]) && /unknown name f/.test(st[3]) && st[5] === "5" &&
+        /expected \), not ; \(at the end of the cell\)/.test(st[6]) && /unknown name h/.test(st[7]) && st[8] === "3", st.join("\n"));
     }
     // The course notebook (1 December 2026): the starters fail, the
     // examples run; with the exercises solved every check says good.
@@ -342,7 +342,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       // Library modules in Haskell cells (2 December 2026): System.Time,
       // System.Random, Data.Array, Numeric, System.CPUTime from hlite/lib/.
       st = await open("notebooks/haskell_libraries.spp");
-      check("haskell_libraries.spp: library modules (Time, Random, Array, Numeric)", !st[1] && !st.some((x) => /typefout|onbekende|niet gevonden|niet in Haskell lite/.test(x)) &&
+      check("haskell_libraries.spp: library modules (Time, Random, Array, Numeric)", !st[1] && !st.some((x) => /type error|unknown|not found|not in Haskell lite/.test(x)) &&
         st.some((x) => /^\w+day +\d+ \w+ 20\d\d, \d\d:\d\d:\d\d \(UTC/.test(x)) && st.includes("February 2000 Su Mo Tu We Th Fr Sa 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29") &&
         st.includes("[6,1,2,2,4,2,6,1,2,5,5,3,3,1,3,3,1,5,1,2]") && st.includes("array (1,6) [(1,989),(2,1038),(3,980),(4,1002),(5,995),(6,996)]") &&
         st.some((x) => /^darts estimate error 100 3\.1200/.test(x)) && st.some((x) => /^You rolled a [1-6]$/.test(x)) && st.some((x) => /^Your hand: (\S\S ){4}\S\S$/.test(x)), st.join("\n"));

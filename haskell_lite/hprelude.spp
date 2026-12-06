@@ -1,15 +1,15 @@
-// micro_haskell/hlite/hprelude.spp -- de Prelude van Haskell lite H0, in
-// Sapl+. naarspp.spp vertaalt een programma; hlite.sh zet deze tekst ervoor.
+// haskell_lite/hprelude.spp -- the Prelude of Haskell lite H0, in Sapl+.
+// to_spp.spp translates a program; hlite.sh puts this text in front.
 //
-// Namen zoals de vertaling ze maakt: een functie x heet h_x, een constructor
-// C heet H_C, een operator heet op_ met een letter per teken (zie opCode in
-// naarspp.spp: + p, - m, * s, / d, < l, > g, = e, ! x, . o, $ a, & n, | v,
-// ^ c, : k). Lijsten zijn HP_Nil/HP_Cons met een luie kop (zoals in Haskell); Bool
-// is die van Sapl (een Int: show True geeft dus 1, tot H1 de typen kent).
+// Names as the translation makes them: a function x is called h_x, a
+// constructor C is called H_C, an operator is called op_ with a letter per
+// character (see opCode in to_spp.spp: + p, - m, * s, / d, < l, > g, = e,
+// ! x, . o, $ a, & n, | v, ^ c, : k). Lists are HP_Nil/HP_Cons with a lazy
+// head (as in Haskell); Bool is Sapl's (an Int: show True thus gave 1, until
+// H1 knew the types).
 //
-// IO a is een functie van een wereldtoken naar HIORes a: de doos zorgt dat
-// het effect gebeurt als de actie wordt uitgevoerd, zonder de waarde zelf uit
-// te rekenen.
+// IO a is a function from a world token to HIORes a: the box makes the effect
+// happen when the action is run, without evaluating the value itself.
 
 // Haskell's list: lazy in both fields, and its own constructors, so that it
 // stays lazy in a notebook session next to Sapl's head-strict list
@@ -32,7 +32,7 @@
 ::HT_BufferMode = H_NoBuffering | H_LineBuffering | H_BlockBuffering x
 ::HT_IOMode = H_ReadMode | H_WriteMode | H_AppendMode | H_ReadWriteMode
 
-// show van een Map of Set als argument van een constructor: tussen haakjes.
+// show of a Map or Set as an argument of a constructor: between parentheses.
 hp_showPar d s r = if (d > 10) (HP_Cons '(' (op_pp s (HP_Cons ')' r))) (op_pp s r)
 
 // == IO ===========================================================================
@@ -144,10 +144,10 @@ h_maybe d f (H_Just x) = f x
 h_either f g (H_Left x) = f x
 h_either f g (H_Right y) = g y
 
-// == Getallen en tekens ===========================================================
+// == Numbers and characters =======================================================
 
-// == en /= op Int en Char zonder de structurele vergelijking van Sapl+
-// (__deepEq, een aanroep met typeIds): eqnum/neqnum van Sapl+.
+// == and /= on Int and Char without Sapl+'s structural comparison
+// (__deepEq, a call with typeIds): eqnum/neqnum of Sapl+.
 hp_eqI !a !b = eqnum a b
 hp_neI !a !b = neqnum a b
 
@@ -294,20 +294,20 @@ h_unwords HP_Nil = HP_Nil
 h_unwords (HP_Cons w HP_Nil) = w
 h_unwords (HP_Cons w ws) = op_pp w (HP_Cons ' ' (h_unwords ws))
 
-// == Strings van Sapl =============================================================
+// == Sapl strings =================================================================
 
-// Een gepakte string (een literal) als lijst van tekens, en terug.
+// A packed string (a literal) as a list of characters, and back.
 hp_unpack s = hp_unpackF s 0 (strlen s)
 hp_unpackF s !i !n = if (i >= n) HP_Nil (HP_Cons (strat i s) (hp_unpackF s (i + 1) n))
 hp_pack cs = hp_fill cs 0 (strcreate (h_length cs))
 hp_fill HP_Nil !i t = t
 hp_fill (HP_Cons c cs) !i t = hp_fill cs (i + 1) (update (chr c) i t)
 
-// == show (dynamisch, tot H2 de typen kent) =======================================
+// == show (dynamic, until H2 knew the types) =======================================
 
-// De tekst van een waarde, zoals Haskells show: getallen, tekens, strings
-// (een lijst van tekens), lijsten, tupels en constructors. Het aantal velden van een
-// constructor komt via reflectie (hp_conArity: lookup + funcArity).
+// The text of a value, like Haskell's show: numbers, characters, strings (a
+// list of characters), lists, tuples and constructors. The number of fields
+// of a constructor comes via reflection (hp_conArity: lookup + funcArity).
 h_show x = hp_showsP 0 x HP_Nil
 
 hp_showsP d x r
@@ -347,8 +347,8 @@ hp_showArgs x !i !k r = if (i >= k) r (HP_Cons ' ' (hp_showsP 11 (getField x i) 
 hp_showStrB HP_Nil r = r
 hp_showStrB (HP_Cons c cs) r = hp_showCh '"' c (hp_showStrB cs r)
 
-// Een teken in een string (q = ") of tussen ' (q = ').
-// As showLitChar (hprelude_typen.hs) and GHC (2 December 2026): \a ... \r, the
+// A character in a string (q = ") or between ' (q = ').
+// As showLitChar (hprelude_types.hs) and GHC (2 December 2026): \a ... \r, the
 // names of the other control characters (\SOH, \DEL), a number above 127,
 // and \& when the next character would continue the escape (\SO before H, a
 // number before a digit).
@@ -380,8 +380,8 @@ hp_trimSp w = if (strlen w > 0 /\ strat (strlen w - 1) w == ' ') (hp_trimSp (str
 
 hp_conArity n = let c = lookup n in if (typeId c == 4) (funcArity c) 0
 
-// Namen die een programma ook zelf kan gebruiken (de vertaling gebruikt de
-// hp_-versie, die een programma niet kan overschrijven).
+// Names a program can use itself too (the translation uses the hp_ version,
+// which a program cannot override).
 h_concatMap f xs = hp_concatMap f xs
 hp_map f HP_Nil = HP_Nil
 hp_map f (HP_Cons x xs) = HP_Cons (f x) (hp_map f xs)
@@ -393,15 +393,15 @@ h_enumFromThen a b = hp_enumFromThen a b
 h_enumFromThenTo a b c = hp_enumFromThenTo a b c
 h_foldl_q f z xs = hp_foldl_q f z xs
 
-// == Met de typen (H1b, typgebruik.spp) ===========================================
+// == With the types (H1b, specialize.spp) =========================================
 
-// == en /= als waarde, en /= met een gegenereerde vergelijking.
+// == and /= as a value, and /= with a generated comparison.
 hp_eqnum a b = eqnum a b
 hp_neqnum a b = neqnum a b
 hp_not2 f a b = if (f a b) False True
 hq_U a b = True
 
-// show en print met een show-functie f d x r voor het type.
+// show and print with a show function f d x r for the type.
 hp_showWith f x = f 0 x HP_Nil
 hp_printWith f x w = h_putStrLn (f 0 x HP_Nil) w
 
@@ -418,7 +418,7 @@ hp_showT3 f1 f2 f3 d (a1, a2, a3) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2
 hp_showT4 f1 f2 f3 f4 d (a1, a2, a3, a4) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ')' r))))))))
 hp_showT5 f1 f2 f3 f4 f5 d (a1, a2, a3, a4, a5) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ')' r))))))))))
 
-// == Ord en Enum per type (H2b): c is een vergelijking (-1, 0, 1) ==================
+// == Ord and Enum per type (H2b): c is a comparison (-1, 0, 1) =====================
 
 hp_cmpI !a !b = if (a < b) (0 - 1) (if (a > b) 1 0)
 hp_cmpU a b = 0
@@ -432,7 +432,7 @@ hp_ord3 !c = if (c < 0) H_LT (if (c > 0) H_GT H_EQ)
 hp_maxBy c a b = if (c a b <= 0) b a
 hp_minBy c a b = if (c a b <= 0) a b
 
-// fi: van waarde naar plaats, ti: terug, mx: de laatste plaats.
+// fi: from value to position, ti: back, mx: the last position.
 // Bounded on Int and Char (30 November 2026). The VM's Int is narrower on
 // wasm32 than natively, and literals above 32 bits are not allowed in
 // programs that WebSapl loads: maxBound is found by doubling until it
@@ -444,7 +444,7 @@ hp_minChar = chr 0
 hp_maxChar = chr 1114111
 
 // The ShowS helpers of Haskell 98 (shows is copied per type from
-// hprelude_typen.hs).
+// hprelude_types.hs).
 h_showString s r = op_pp s r
 h_showChar c r = HP_Cons c r
 h_showParen b p r = if b (HP_Cons '(' (p (HP_Cons ')' r))) (p r)
@@ -454,27 +454,27 @@ hp_predBy fi ti x = ti (fi x - 1)
 hp_enumFromIdx fi ti mx x = hp_map ti (hp_enumFromTo (fi x) mx)
 hp_enumFromToIdx fi ti a b = hp_map ti (hp_enumFromTo (fi a) (fi b))
 
-// Een Ordering als vergelijking (-1, 0, 1), voor een eigen instance Ord.
+// An Ordering as a comparison (-1, 0, 1), for an own instance of Ord.
 hp_ordToInt H_LT = 0 - 1
 hp_ordToInt H_EQ = 0
 hp_ordToInt H_GT = 1
 
-// == Double: een float van de VM (32 bits) ========================================
+// == Double: a float of the VM (32 bits) ==========================================
 
-// Elke Double is tijdens het draaien een float (een getal in een
-// Double-context wordt 2.0); hp_toF vangt toch een Int op.
+// Every Double is a float at run time (a number in a Double context becomes
+// 2.0); hp_toF still catches an Int.
 hp_toF x = if (eqnum (typeId x) 1) (itof x) x
 hp_itof x = itof x
-// De vergelijkingen van de VM zijn bij NaN en oneindig niet te vertrouwen
-// (nan < nan is waar, en == werkt via het verschil, dus inf == inf is
-// onwaar). Eindig: x - x == 0.0; anders zegt ftoa (C's %g) "inf", "-inf" of
-// "nan" (alleen dan nodig, dus gewoon rekenen wordt er niet trager van).
+// The VM's comparisons cannot be trusted with NaN and infinity (nan < nan is
+// true, and == works via the difference, so inf == inf is false). Finite:
+// x - x == 0.0; otherwise ftoa (C's %g) says "inf", "-inf" or "nan" (only
+// needed then, so ordinary arithmetic does not get slower from it).
 hp_isFin !x = eqnum (x - x) 0.0
-// 0 eindig, 1 inf, 2 -inf, 3 NaN
+// 0 finite, 1 inf, 2 -inf, 3 NaN
 hp_fcls !x = if (hp_isFin x) 0 (hp_fclsT (ftoa x))
 hp_fclsT t = if (t == "inf") 1 (if (t == "-inf") 2 3)
 hp_isNaN !x = eqnum (hp_fcls x) 3
-// == en /= op Double (NaN is niet gelijk, -0.0 wel aan 0.0).
+// == and /= on Double (NaN is not equal, -0.0 is equal to 0.0).
 hp_eqD !a !b = if (hp_isFin a /\ hp_isFin b) (a <= b /\ b <= a) (hp_eqCls (hp_fcls a) (hp_fcls b))
 hp_eqCls !ca !cb = eqnum ca cb /\ h_not (eqnum ca 3)
 hp_negD !x = x * (0.0 - 1.0)
@@ -490,17 +490,17 @@ hp_powD !a !n = if (n <= 0) 1.0 (a * hp_powD a (n - 1))
 hp_truncD !x = ftoi x
 hp_floorD !x = let f = ftoi x in if (itof f > x) (f - 1) f
 hp_ceilD !x = let f = ftoi x in if (itof f < x) (f + 1) f
-// Zoals Haskell: bij precies 0,5 naar het even getal.
+// Like Haskell: exactly 0.5 goes to the even number.
 hp_roundD !x = let f = hp_floorD x in hp_roundR f (x - itof f)
 hp_roundR !f !r = if (r > 0.5) (f + 1) (if (r < 0.5) f (if (eqnum (f % 2) 0) f (f + 1)))
-// [a .. b] op Double gaat door tot b + 1/2 (zoals Haskell).
+// [a .. b] on Double goes on up to b + 1/2 (like Haskell).
 hp_enumFromToD !a !b = if (a > b + 0.5) HP_Nil (HP_Cons a (hp_enumFromToD (a + 1.0) b))
 hp_enumFromThenToD !a !b !c = let d = b - a in if (d >= 0.0) (hp_eftUpD a d (c + d / 2.0)) (hp_eftDownD a d (c + d / 2.0))
 hp_eftUpD !a !d !m = if (a > m) HP_Nil (HP_Cons a (hp_eftUpD (a + d) d m))
 hp_eftDownD !a !d !m = if (a < m) HP_Nil (HP_Cons a (hp_eftDownD (a + d) d m))
 hp_enumFromD !a = HP_Cons a (hp_enumFromD (a + 1.0))
 
-// De methoden van Fractional, Floating en RealFrac (alleen Double).
+// The methods of Fractional, Floating and RealFrac (Double only).
 op_d a b = a / b
 h_recip !x = 1.0 / x
 h_pi = 3.1415927
@@ -562,9 +562,9 @@ h_round x = hp_roundD x
 h_floor x = hp_floorD x
 h_ceiling x = hp_ceilD x
 
-// == show op Double (zoals GHC show op Float) =====================================
+// == show on Double (like GHC's show on Float) ====================================
 
-// showsPrec d x r: negatief tussen haakjes als d > 6; NaN, Infinity.
+// showsPrec d x r: negative between parentheses when d > 6; NaN, Infinity.
 hs_D d x r = let y = hp_toF x in
   if (hp_isNaN y) (op_pp (hp_unpack "NaN") r)
   (if (eqnum (hp_fcls y) 1) (op_pp (hp_unpack "Infinity") r)
@@ -575,19 +575,19 @@ hs_D d x r = let y = hp_toF x in
 h_floatToDigits10_ !y = if (hp_eqD y 0.0) (HP_Cons 0 HP_Nil, 0) (let (f, e) = hp_decode y 0 in hp_floatToDigits f e (hp_estK y))
 hp_isNegZero !y = if (hp_eqD y 0.0) (eqnum (hp_fcls (1.0 / y)) 2) False
 
-// y eindig en >= 0.
+// y finite and >= 0.
 hp_showPosD !y r = (if (hp_eqD y 0.0) (op_pp (hp_unpack "0.0") r)
   (let (f, e) = hp_decode y 0 in let (ds, k) = hp_floatToDigits f e (hp_estK y) in hp_fmtD ds k r))
 
-// y = f * 2^e met f van 24 bits (of kleiner bij de kleinste getallen, e = -149).
+// y = f * 2^e with f of 24 bits (or fewer for the smallest numbers, e = -149).
 hp_decode !a !e = if (a >= 16777216.0) (hp_decode (a / 2.0) (e + 1))
   (if (a < 8388608.0 /\ e > (0 - 149)) (hp_decode (a * 2.0) (e - 1)) (ftoi a, e))
 
-// Een ondergrens voor k (log10 kan er één naast zitten; hp_fixK schuift op).
+// A lower bound for k (log10 can be one off; hp_fixK adjusts).
 hp_estK !y = ftoi (floor (log10 y)) - 1
 
-// Burger en Dybvig (zoals GHC's floatToDigits, basis 10): de kortste cijfers
-// ds (meest significant eerst) en k met y = 0.ds * 10^k.
+// Burger and Dybvig (like GHC's floatToDigits, base 10): the shortest digits
+// ds (most significant first) and k with y = 0.ds * 10^k.
 hp_floatToDigits !f !e !k0 = let m23 = eqnum f 8388608 in
   if (e >= 0)
     (let be = hp_bPow2 e in
@@ -601,12 +601,12 @@ hp_ftd2 r s mUp mDn k0 = let k = hp_fixK r s mUp k0 in
   if (k >= 0) (hp_gen HP_Nil r (hp_bMul10k s k) mUp mDn, k)
   (hp_gen HP_Nil (hp_bMul10k r (0 - k)) s (hp_bMul10k mUp (0 - k)) (hp_bMul10k mDn (0 - k)), k)
 
-// De kleinste k >= k0 met r + mUp <= s * 10^k.
+// The smallest k >= k0 with r + mUp <= s * 10^k.
 hp_fixK r s mUp !k = if (k >= 0)
   (if (hp_bCmp (hp_bAdd r mUp) (hp_bMul10k s k) <= 0) k (hp_fixK r s mUp (k + 1)))
   (if (hp_bCmp (hp_bMul10k (hp_bAdd r mUp) (0 - k)) s <= 0) k (hp_fixK r s mUp (k + 1)))
 
-// De cijfers (omgekeerd verzameld, aan het eind omgedraaid).
+// The digits (collected reversed, turned around at the end).
 hp_gen ds r s mUp mDn = let (dn, r2) = hp_bQR10 (hp_bMulS r 10) s 0, mUp2 = hp_bMulS mUp 10, mDn2 = hp_bMulS mDn 10 in
   hp_gen2 ds dn r2 s mUp2 mDn2 (hp_bCmp r2 mDn2 < 0) (hp_bCmp (hp_bAdd r2 mUp2) s > 0)
 hp_gen2 ds !dn r2 s mUp2 mDn2 lo hi
@@ -615,7 +615,7 @@ hp_gen2 ds !dn r2 s mUp2 mDn2 lo hi
   | lo /\ hi = if (hp_bCmp (hp_bMulS r2 2) s < 0) (h_reverse (HP_Cons dn ds)) (h_reverse (HP_Cons (dn + 1) ds))
   | otherwise = hp_gen (HP_Cons dn ds) r2 s mUp2 mDn2
 
-// Opmaak zoals GHC (FFGeneric): vast tussen 0.1 en 10^7, anders met e.
+// Layout like GHC (FFGeneric): fixed between 0.1 and 10^7, otherwise with e.
 hp_fmtD ds !e r = if (e < 0 \/ e > 7) (hp_fmtExp ds e r) (hp_fmtFix ds e r)
 hp_fmtExp (HP_Cons d HP_Nil) !e r = HP_Cons (hp_dig d) (HP_Cons '.' (HP_Cons '0' (HP_Cons 'e' (hp_showInt 0 (e - 1) r))))
 hp_fmtExp (HP_Cons d ds) !e r = HP_Cons (hp_dig d) (HP_Cons '.' (hp_digs ds (HP_Cons 'e' (hp_showInt 0 (e - 1) r))))
@@ -627,8 +627,8 @@ hp_digs HP_Nil r = r
 hp_digs (HP_Cons d ds) r = HP_Cons (hp_dig d) (hp_digs ds r)
 hp_zeros !n r = if (n <= 0) r (HP_Cons '0' (hp_zeros (n - 1) r))
 
-// == Grote natuurlijke getallen (voor show op Double) ================================
-// Een lijst van limbs (basis 10000), de minst significante eerst; 0 is HP_Nil.
+// == Big natural numbers (for show on Double) ======================================
+// A list of limbs (base 10000), least significant first; 0 is HP_Nil.
 
 hp_bN !n = if (n <= 0) HP_Nil (HP_Cons (n % 10000) (hp_bN (n / 10000)))
 hp_bMulS a !k = hp_bMulC a k 0
@@ -639,7 +639,7 @@ hp_bAddC HP_Nil HP_Nil !c = hp_bN c
 hp_bAddC HP_Nil (HP_Cons y ys) !c = hp_bAddC (HP_Cons 0 HP_Nil) (HP_Cons y ys) c
 hp_bAddC (HP_Cons x xs) HP_Nil !c = hp_bAddC (HP_Cons x xs) (HP_Cons 0 HP_Nil) c
 hp_bAddC (HP_Cons x xs) (HP_Cons y ys) !c = let t = x + y + c in HP_Cons (t % 10000) (hp_bAddC xs ys (t / 10000))
-// a - b met a >= b.
+// a - b with a >= b.
 hp_bSub a b = hp_bNorm (hp_bSubC a b 0)
 hp_bSubC HP_Nil b !c = HP_Nil
 hp_bSubC (HP_Cons x xs) HP_Nil !c = let t = x - c in if (t < 0) (HP_Cons (t + 10000) (hp_bSubC xs HP_Nil 1)) (HP_Cons t (hp_bSubC xs HP_Nil 0))
@@ -654,15 +654,15 @@ hp_bCmpR HP_Nil HP_Nil = 0
 hp_bCmpR (HP_Cons x xs) (HP_Cons y ys) = if (x < y) (0 - 1) (if (x > y) 1 (hp_bCmpR xs ys))
 hp_bPow2 !e = if (e <= 0) (hp_bN 1) (hp_bMulS (hp_bPow2 (e - 1)) 2)
 hp_bMul10k a !k = if (k <= 0) a (hp_bMul10k (hp_bMulS a 10) (k - 1))
-// (q, r) van a / s met q < 10.
+// (q, r) of a / s with q < 10.
 hp_bQR10 a s !q = if (hp_bCmp a s >= 0) (hp_bQR10 (hp_bSub a s) s (q + 1)) (q, a)
 
 hp_showT6 f1 f2 f3 f4 f5 f6 d (a1, a2, a3, a4, a5, a6) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ',' (f6 0 a6 (HP_Cons ')' r))))))))))))
 hp_showT7 f1 f2 f3 f4 f5 f6 f7 d (a1, a2, a3, a4, a5, a6, a7) r = HP_Cons '(' (f1 0 a1 (HP_Cons ',' (f2 0 a2 (HP_Cons ',' (f3 0 a3 (HP_Cons ',' (f4 0 a4 (HP_Cons ',' (f5 0 a5 (HP_Cons ',' (f6 0 a6 (HP_Cons ',' (f7 0 a7 (HP_Cons ')' r))))))))))))))
 
-// == read (Int en Double) ==========================================================
+// == read (Int and Double) =========================================================
 
-// read op Int: spaties, een eventuele -, cijfers, spaties.
+// read on Int: spaces, an optional -, digits, spaces.
 h_readDoubleRaw s = hp_readD s
 hp_readInt s = hp_readIntS (hp_dropSp (hp_unparen s))
 
@@ -681,7 +681,7 @@ hp_readDig (HP_Cons c cs) !n !k = if (h_isDigit c) (hp_readDig cs (n * 10 + (ord
 hp_dropSp HP_Nil = HP_Nil
 hp_dropSp (HP_Cons c cs) = if (h_isSpace c) (hp_dropSp cs) (HP_Cons c cs)
 
-// read op Double: [-]cijfers[.cijfers][e[-]cijfers].
+// read on Double: [-]digits[.digits][e[-]digits].
 hp_readD s = hp_readDS (hp_dropSp (hp_unparen s))
 hp_readDS (HP_Cons '-' cs) = hp_negD (hp_readDPos cs)
 hp_readDS cs = hp_readDPos cs
@@ -894,7 +894,7 @@ hp_iUp !a d c = if (hp_iGt a c) HP_Nil (HP_Cons a (hp_iUp (hp_iAdd a d) d c))
 hp_iDown !a d c = if (hp_iLt a c) HP_Nil (HP_Cons a (hp_iDown (hp_iAdd a d) d c))
 
 // == Rational (Haskell 98 section C, 1 December 2026) ==============================
-// Ratio is Haskell in hprelude_typen.hs; here only literals and Double.
+// Ratio is Haskell in hprelude_types.hs; here only literals and Double.
 
 // A literal ds × 10^e (the digits as a Haskell String) as a reduced Rational.
 hp_ratLit ds !e = let n = hp_iDigs ds 0 in
@@ -919,7 +919,7 @@ hp_scale2 !x !k = if (k > 0) (hp_scale2 (x * 2.0) (k - 1)) (if (k < 0) (hp_scale
 hp_iBits !x = if (hp_iLt x 65536) (hp_smallBits x 0) (16 + hp_iBits (hp_iQuot x 65536))
 hp_smallBits !x !k = if (eqnum x 0) k (hp_smallBits (x / 2) (k + 1))
 
-// A Double literal with more than 18 digits or a large exponent (naarspp.spp).
+// A Double literal with more than 18 digits or a large exponent (to_spp.spp).
 hp_litD ds !e = hp_ratToD (hp_ratLit ds e)
 
 // == Vectors for Data.Array (Haskell 98 section E, 1 December 2026) ==============
@@ -945,7 +945,7 @@ hp_vecAcc f !b (HP_Cons (i, x) rest) = case (readMArray b i) (HP_Lazy v -> let !
 
 // == The clock and global slots (2 December 2026) =================================
 // sysClock_ and localOffset_ call the VM's sysClock (syscall 9); see
-// hprelude_typen.hs. A global slot is a cell of hp_globals, set when the
+// hprelude_types.hs. A global slot is a cell of hp_globals, set when the
 // matching cell of hp_globalsSet is 1.
 h_sysClock_ !k w = let !t = sysClock k in HIORes t
 h_localOffset_ u = sysClock 3
