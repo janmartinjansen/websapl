@@ -6,7 +6,7 @@
   const OVERRIDES_KEY = "websapl_workbench_overrides";
   const THEME_KEY = "websapl_theme";
   const GUIDE_PATH = "WORKBENCH_README.md";
-  const ALL_STAGES = ["types", "cfp", "parse", "strictness", "bool", "lazytag", "lift", "retag", "jmvm"];
+  const ALL_STAGES = ["types", "cfp", "retag", "jmvm"];
 
   const FALLBACK_GUIDE_MD = [
     "## Sapl Workbench — Quick Guide",
@@ -15,7 +15,7 @@
     "",
     "### Files & Stages",
     "- **My Files**: Click **+ New** to create `.spp` or `.cfp` programs saved in your browser (`localStorage`).",
-    "- **View Bar**: Inspect inferred `types` or compiler stages (`cfp`, `parse`, `strictness`, `bool`, `lazytag`, `lift`, `retag`, `jmvm`) one at a time.",
+    "- **View Bar**: Inspect inferred `types` or compiler stages (`cfp`, `retag`, `jmvm`) one at a time.",
     "",
     "### Quick Examples to Try",
     "- [benchmarks_sapl/fib.cfp](?file=benchmarks_sapl/fib.cfp)",

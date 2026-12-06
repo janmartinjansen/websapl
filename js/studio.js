@@ -643,7 +643,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // Trigger compilation to show live bytecode
       const sourceCode = codeArea.value;
       const compileId = "comp_" + Math.random().toString(36).substring(2, 9);
-      bytecodeArea.querySelector('code').textContent = "// Compiling via WebAssembly saplcomp...";
+      bytecodeArea.querySelector('code').textContent = "// Compiling via WebAssembly (Toolchain v2)...";
 
       state.pendingRuns.set(compileId, {
         path: "/workspace/temp.cfp",
@@ -663,7 +663,7 @@ document.addEventListener("DOMContentLoaded", () => {
         source: sourceCode,
         path: "/workspace/temp.cfp",
         strictness: isStrictnessEnabled,
-        backend: "saplcomp"
+        backend: "core"
       });
     };
 
@@ -715,7 +715,7 @@ document.addEventListener("DOMContentLoaded", () => {
         source: sourceCode,
         path: "/workspace/temp.cfp",
         strictness: isStrictnessEnabled,
-        backend: "saplcomp"
+        backend: "core"
       });
     };
 
@@ -1781,7 +1781,7 @@ stop
           source: file.content,
           path: "/workspace/" + file.name,
           strictness: isStrictChecked,
-          backend: "saplcomp"
+          backend: "core"
         });
       });
     }

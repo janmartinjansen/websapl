@@ -39,7 +39,8 @@ In de Workbench:
    klik **Compileer** (alleen bouwen), **Compileer & Run** (bouwen en meteen
    uitvoeren) of **Run**. Een `.spp` (Sapl+) of `.lfp` wordt daarbij eerst
    automatisch naar gewone Sapl (`.cfp`) vertaald — met
-   `preprocess/driver.jmvm` resp. `lamlift/lamlift.jmvm` — en meteen
+   de frontend van Toolchain v2 (`engine/spp_frontend.jvb`) resp.
+   `lamlift/lamlift.jmvm` — en meteen
    doorgecompileerd. Die tussenliggende `.cfp` zie je normaal niet; hij
    opent alleen als tabblad als je het tussenformaat **cfp** aanzet (zie
    stap 3), of als het compileren ervan mislukt (de compilerfout gaat dan
@@ -51,13 +52,14 @@ In de Workbench:
 3. **Instellingen (rechts, standaard verborgen)** — open ze met de knop
    **Instellingen** bovenaan; de browser onthoudt of het paneel open of
    dicht staat. Hier kies je bij een `.cfp` de **Compiler Backend**
-   (`saplcomp`, de zelf-hostende Sapl-compiler in WebAssembly; `retagcomp`
-   voor Stage-4 Retag-bestanden, automatisch; of `modules`, zie
+   (`core`, de compiler van Toolchain v2 in WebAssembly, ook voor Stage-4
+   Retag-bestanden; of `modules`, zie
    hieronder), zet je **Strictness Analyse** aan/uit, en kies je welke
    **Tussenformaten (Stages)** je naast de uiteindelijke `.jmvm`-bytecode
-   wilt zien (bijv. `parse`, `lift`, ...) — handig om de compiler-pipeline
-   stap voor stap te inspecteren. Bij `.spp`/`.lfp` staat daar ook **cfp**
-   (de voorverwerkte gewone Sapl).
+   wilt zien: **retag** (wat strikt is, wat lui blijft, wat eruit getild
+   is) en, bij `.spp`/`.lfp`, **cfp** (de voorverwerkte gewone Sapl: waar
+   de syntactische suiker naartoe vertaald wordt). De tussenstadia van gen1
+   (`parse` … `lift`) zijn sinds 6 december 2026 weg.
 4. **Terminal & metrieken (onder)** — toont compiler- en programma-uitvoer,
    en na elke run de metrieken (`res`, tijd, instructies, calls, creates, gc).
    Programma's die stdin lezen kun je invoer sturen via de prompt-balk
@@ -71,7 +73,7 @@ vertaling naar de kerntaal en een waarde `naam = Lang ...` (het raamwerk van
 `taalproto/`, zie de Engelse handleiding `docs/language_prototyping_guide.md`,
 knop **📖 Handleiding**). Rechts staat een programma in die taal. **▶ Draaien**
 (of Ctrl/Cmd+Enter) zet er `start = runLang naam (readFile ...)` onder,
-compileert dat (preprocessor en gen1, ~1 s, alleen als de taal veranderd is)
+compileert dat (frontend en compiler van Toolchain v2, ~1 s, alleen als de taal veranderd is)
 en draait het programma via de hybride route van `sapl_naar_lc/`; een ander
 programma draait dus meteen. Voorbeelden: tiny, calc, while en MiniML, met hun
 programma's. Wijzigingen blijven in `localStorage` bewaard; **↺ Voorbeeld
@@ -79,8 +81,8 @@ herstellen** gooit ze weg. **⏹ Stop** breekt een programma af dat niet stopt
 (de worker begint opnieuw).
 
 Sinds 20 oktober 2026 zijn er twee routes (menu **Route**): **hybride** (zoals
-hierboven), **JIT (via gen1)**, waarbij de taal het programma uitschrijft als
-Sapl+ (`taalproto/naar_sapl.spp`) en gen1 dat in de browser compileert
+hierboven), **JIT (via de compiler)**, waarbij de taal het programma uitschrijft als
+Sapl+ (`taalproto/naar_sapl.spp`) en de compiler dat in de browser compileert
 (20-30 ms, gecachet) en de VM het draait (tab **Uitgeschreven Sapl+**), en
 **beide vergelijken**. De start van de taal leest de route uit een tweede
 bestand, zodat de taal maar een keer compileert. De tab **REPL** laadt de taal
@@ -103,7 +105,7 @@ defs/typedefs-signaturen van zijn afhankelijkheden, en linkt+snoeit dat
 daarna samen tot één `.jmvm`, allemaal via herhaalde, verse WASM-VM-
 instanties (`engine/worker.js`'s `buildModules()`) — geen los proces of
 echt bestandssysteem nodig, exact dezelfde `createJMVMModule()`/VFS-truc
-als de bestaande `saplcomp.jmvm`/`retagcomp.jmvm`-integratie.
+als het gewone compileren (allemaal met `engine/core.jvb`, die ook linkt).
 
 Kies `modules` als Compiler Backend en vul een **manifestbestand** in —
 een gewoon `.txt`-bestand (virtueel pad, bv. `workspace/manifest.txt`)
@@ -134,14 +136,14 @@ voor de volledige gebruikershandleiding, gedeeld met de terminal- en
 Workbench-versies) — de derde, gedrag-identieke implementatie van
 dezelfde sessie-logica, hier tegen `engine/worker.js`'s WASM-VM-
 instanties in plaats van een los proces of subprocessen. Hergebruikt
-dezelfde vijf primitieven als de "modules"-backend hierboven
-(`saplcomp.jmvm`, `saplcomp_module.jmvm`, `retaglink.jmvm`,
-`retagcomp.jmvm`, en de bestaande JMVM-uitvoerder).
+dezelfde primitieven als de "modules"-backend hierboven (sinds 5
+december 2026 de REPL in Sapl, `repl_sapl/build/mini_repl.jvb`, met de
+frontend en compiler van Toolchain v2 erin).
 
 Klik **⌨️ REPL** in de kopbalk om het REPL-tabblad te openen. Typ een
 expressie (Enter of **Uitvoeren**) of `:def naam ... = ...` voor een
 eigen functie/ADT, of `:type <expr>` voor het afgeleide type (via
-`engine/typecheck.jmvm`); de belangrijkste commando's hebben ook een eigen
+de typechecker van Toolchain v2); de belangrijkste commando's hebben ook een eigen
 knop (**Historie**, **Undo**, **Functies**, **Reset**), plus `:load`/
 `:save` met een eigen padveld. Geen Start/Stop nodig — de sessie leeft
 zolang de pagina open blijft.
@@ -206,9 +208,9 @@ de native VM: `parser_geen_tekst.cpp` in plaats van `parser_tekst.cpp`). De
 worker haalt de compilers in `engine/` en de REPL
 (`repl_sapl/build/mini_repl.jvb`) als `.jvb` op (samen 5,4 i.p.v. 14,1 MB, en
 niets te tokenizen); de `.jvb`'s komen met `sync_from_repo.js` uit de repo
-(`laadformaat/jvb_bijwerken.sh`). gen1 en `retagcomp` schrijven in de worker
+(`laadformaat/jvb_bijwerken.sh`). `core.jvb` schrijft in de worker
 ook `.jvb`. De tekst in het jmvm-tabblad komt uit de tool-wasm `jvbtool`
-(`jvb2jmvm`, byte voor byte de tekst die gen1 native schrijft), en tekst die
+(`jvb2jmvm`, byte voor byte de tekst die `./jvb2jmvm` native schrijft), en tekst die
 alleen als tekst bestaat (een bewerkt `.jmvm`-tabblad, een `.jmvm` uit de
 bestandsboom) zet dezelfde tool om (`jmvm2jvb`) voordat de VM hem krijgt.
 Toetsen: `node websapl/tools/jvb_paths_test.js` (Node) en

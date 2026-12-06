@@ -24,8 +24,10 @@ onmessage = async ({ data: { opwarm, wacht, doel } }) => {
   const opwarmTotaal = Math.round(performance.now() - t0);
   let prog, stdin = '', files = {};
   if (doel === 'gen1') {
-    prog = await fetchBytes('../../engine/saplcomp.jvb');
-    files['/in.cfp'] = await fetchBytes('../build/gen1_input.cfp'); stdin = '/in.cfp\n/out.jmvm\njmvm\n';
+    // since 6 December 2026 Toolchain v2's core.jvb compiles the gen1 source
+    // (the engine no longer has gen1 itself); the workload stays "gen1"
+    prog = await fetchBytes('../../engine/core.jvb');
+    files['/in.cfp'] = await fetchBytes('../build/gen1_input.cfp'); stdin = '/in.cfp\n/out.jvb\njvb-legacy\n\n\n\n\n';
   } else prog = await fetchBytes('../build/' + doel + '.jvb');
   const t1 = await run(prog, stdin, files), t2 = await run(prog, stdin, files);
   postMessage(log.join(', ') + (log.length ? ' (samen ' + opwarmTotaal + ' ms) | ' : '') + doel + ' eerste ' + t1 + ' ms, tweede ' + t2 + ' ms');

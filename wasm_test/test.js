@@ -62,7 +62,7 @@ function job(naam, soort) {
     j.verwacht = manifest.kalibratie.verwacht;
   } else if (naam === 'gen1') {
     j.gen1 = { invoer: 'build/' + manifest.gen1.invoer, lengte: manifest.gen1.lengte, fnv: manifest.gen1.fnv };
-    j.jmvm = '../engine/saplcomp.jmvm';
+    j.jmvm = 'build/gen1.jmvm';
   } else {
     j.jmvm = 'build/' + naam + '.jmvm';
     j.verwacht = manifest.benchmarks.find(b => b.naam === naam).verwacht;

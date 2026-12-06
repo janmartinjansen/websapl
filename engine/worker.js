@@ -1,7 +1,7 @@
 /**
  * WebSapl Dedicated Web Worker
- * Runs the JMVM WebAssembly runtime, the self-hosted Sapl compiler (saplcomp.jmvm),
- * and the Stage-4 Retag compiler (retagcomp.jmvm) completely client-side in the browser.
+ * Runs the JMVM WebAssembly runtime and Toolchain v2 (core.jvb, spp_frontend.jvb,
+ * codegen.jvb) completely client-side in the browser.
  */
 
 // De VM-wasm: jmvm.wasm telt alleen calls en creates; met `?tellen=1` op de
@@ -15,43 +15,30 @@ let isInitialized = false;
 let isExecuting = false;
 
 let stdlibContent = "";
-let saplcompBytecode = null;
-let retagcompBytecode = null;
-let driverBytecode = null;
+// lamlift.jvb (.lfp, private to this repo, D5 of the public-repo plan) is
+// fetched on the first .lfp, not at start-up.
 let lamliftBytecode = null;
-// Hindley-Milner type-inferentie voor Sapl+ (typing/README.md), een
-// losstaande tool -- géén desugar/codegen-stap, dus géén #import-
-// afhankelijkheden van zichzelf nodig zoals driverBytecode hierboven
-// (preprocess/typecheck.cfp's eigen #imports zijn al bij het bouwen van
-// typecheck.jmvm ingebakken). Het GECHECKTE bestand kan uiteraard zelf wel
-// `#import "lib/stdlib.cfp"` gebruiken -- vandaar dat typecheckSource()
-// hieronder toch /lib/stdlib.cfp mount, dezelfde stdlibContent-string als
-// preprocessSpp hierboven.
-let typecheckBytecode = null;
-// Modulegewijs compileren (docs/2026-09-13_modules_compileren_en_linken_
-// gebruik.md, workbench's "modules"-backend): saplcomp_module.jmvm
-// compileert één module tegen de defs/typedefs van zijn afhankelijkheden,
-// retaglink.jmvm linkt+snoeit meerdere modules' retag-tekst samen vanaf
-// een entry-functie. Zie buildModules() verderop in dit bestand.
-let saplcompModuleBytecode = null;
-let retaglinkBytecode = null;
 // Het binaire laadformaat (laadformaat/ANALYSE.md, 9 oktober 2026): een
 // compiler als .jvb ophalen (zo'n 2,7x kleiner, en de VM hoeft niets te
 // tokenizen). Sinds 11 oktober 2026 leest de VM-wasm alleen nog .jvb
 // (parser_geen_tekst.cpp); is er alleen een .jmvm, dan zet de tool-wasm die
 // eerst om (textToJvb hieronder). enginePath zegt onder welke naam hij in het
 // VFS staat; de VM herkent het formaat aan de extensie.
-const enginePath = { saplcomp: "/saplcomp.jvb", retagcomp: "/retagcomp.jvb", driver: "/driver.jvb",
-  lamlift: "/lamlift.jvb", typecheck: "/typecheck.jvb", saplcomp_module: "/saplcomp_module.jvb",
-  retaglink: "/retaglink.jvb", core: "/core.jvb", spp_frontend: "/spp_frontend.jvb" };
-// Toolchain v2 (toolchain/, since 5 December 2026 also behind ./compile and
-// ./compile-spp): core.jvb generates the bytecode (stage "jmvm") and
-// spp_frontend.jvb preprocesses .spp, both through their stdin protocol. The
-// intermediate stages, the type warnings, the REPL and the module build still
-// use the legacy tools. Without these two files the worker falls back to gen1
-// and driver.jvb, as before.
+const enginePath = { lamlift: "/lamlift.jvb", core: "/core.jvb", spp_frontend: "/spp_frontend.jvb" };
+// Toolchain v2 (toolchain/): core.jvb generates Retag and bytecode, builds and
+// links modules; spp_frontend.jvb preprocesses and typechecks .spp. Since 6
+// December 2026 they are the only compilers here: the legacy tools (gen1,
+// driver, typecheck, saplcomp_module, retagcomp, retaglink, sapl2c) are gone,
+// and so are the gen1 stage views (parse ... lift). Without core.jvb or
+// spp_frontend.jvb the engine does not start.
 let coreBytecode = null;
 let sppFrontendBytecode = null;
+function needCore() {
+  if (!coreBytecode) throw new Error("engine/core.jvb (Toolchain v2) could not be loaded");
+}
+function needSppFrontend() {
+  if (!sppFrontendBytecode) throw new Error("engine/spp_frontend.jvb (Toolchain v2) could not be loaded");
+}
 // Alleen een echt .jvb-bestand (begint met "JVB0"): een server die voor een
 // ontbrekend bestand een HTML-pagina teruggeeft, mag geen .jvb opleveren.
 function isJvb(bytes) {
@@ -77,7 +64,7 @@ async function asJvb(bytes) {
 
 // == De tool-wasm (jvbtool.js: jmvm2jvb + jvb2jmvm, laadformaat/jvbtool_wasm.cpp) ==
 // Zelfde rolverdeling als native: de tekstlezer zit in de converter, niet in
-// de VM. gen1 en retagcomp schrijven hier .jvb (één compileerrun); de tekst
+// de VM. core.jvb schrijft hier .jvb (één compileerrun); de tekst
 // voor het jmvm-tabblad komt uit jvb2jmvm (jvbToText). Tekst die alleen als
 // tekst bestaat (een bewerkt .jmvm-tabblad, een .jmvm uit de bestandsboom,
 // lc_repl.jmvm) zet jmvm2jvb om (textToJvb). jvbForText onthoudt per tekst
@@ -160,7 +147,7 @@ function ensureDirFor(vfsPath) {
 }
 
 /**
- * Preprocess #import recursively using VFS and strip || comments for saplcomp
+ * Preprocess #import recursively using VFS and strip || comments for the compiler
  */
 async function resolveImports(source, currentFile = "/workspace/main.cfp", seen = new Set()) {
   if (seen.has(currentFile)) return "";
@@ -329,50 +316,12 @@ async function initEngineJmvm(data) {
     importScripts("./jmvm.js?v=" + Date.now());
   }
 
-  if (data.saplcompBase64) {
-    saplcompBytecode = await asJvb(base64ToUint8Array(data.saplcompBase64));
-  } else {
-    saplcompBytecode = await fetchEngine("saplcomp");
-  }
-
-  if (data.retagcompBase64) {
-    retagcompBytecode = await asJvb(base64ToUint8Array(data.retagcompBase64));
-  } else {
-    retagcompBytecode = await fetchEngine("retagcomp");
-  }
-
-  if (data.driverBase64) {
-    driverBytecode = await asJvb(base64ToUint8Array(data.driverBase64));
-  } else {
-    driverBytecode = await fetchEngine("driver");
-  }
-
-  if (data.lamliftBase64) {
-    lamliftBytecode = await asJvb(base64ToUint8Array(data.lamliftBase64));
-  } else {
-    lamliftBytecode = await fetchEngine("lamlift");
-  }
-
-  if (data.typecheckBase64) {
-    typecheckBytecode = await asJvb(base64ToUint8Array(data.typecheckBase64));
-  } else {
-    typecheckBytecode = await fetchEngine("typecheck");
-  }
-
-  if (data.saplcompModuleBase64) {
-    saplcompModuleBytecode = await asJvb(base64ToUint8Array(data.saplcompModuleBase64));
-  } else {
-    saplcompModuleBytecode = await fetchEngine("saplcomp_module");
-  }
-
-  if (data.retaglinkBase64) {
-    retaglinkBytecode = await asJvb(base64ToUint8Array(data.retaglinkBase64));
-  } else {
-    retaglinkBytecode = await fetchEngine("retaglink");
-  }
-
   coreBytecode = data.coreBase64 ? await asJvb(base64ToUint8Array(data.coreBase64)) : await fetchEngine("core");
   sppFrontendBytecode = data.sppFrontendBase64 ? await asJvb(base64ToUint8Array(data.sppFrontendBase64)) : await fetchEngine("spp_frontend");
+  // Missing: the engine still starts (the VM can run bytecode), and every
+  // compile says which file is missing (needCore/needSppFrontend).
+  if (!coreBytecode) console.error("engine/core.jvb (Toolchain v2) could not be loaded");
+  if (!sppFrontendBytecode) console.error("engine/spp_frontend.jvb (Toolchain v2) could not be loaded");
 
   jmvmModule = await createJMVMModule({
     noInitialRun: true,
@@ -401,14 +350,6 @@ async function initEngineJmvm(data) {
       jmvmModule.FS.writeFile("/graphics.cfp", gContent);
     }
   } catch (_) {}
-
-  // Write compiler into /saplcomp.jmvm
-  if (saplcompBytecode) {
-    jmvmModule.FS.writeFile(enginePath.saplcomp, saplcompBytecode);
-  }
-  if (retagcompBytecode) {
-    jmvmModule.FS.writeFile(enginePath.retagcomp, retagcompBytecode);
-  }
 
   await warmUpEngine();
 }
@@ -466,80 +407,6 @@ async function warmUpEngine() {
 }
 
 /**
- * Run compiler instance for a specific stage
- */
-async function runCompilerStage(flattenedSource, stageFlag, outPath) {
-  // De bytecode-stage schrijft .jvb (de VM-wasm leest geen tekst); de tekst
-  // onder outPath komt uit jvb2jmvm (takeJvbOutput).
-  const toJvb = stageFlag === "jmvm" || stageFlag === "jmvm_nostrict";
-  const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
-  const genFlag = toJvb ? stageFlag.replace("jmvm", "jvb") : stageFlag;
-  // The bytecode comes from Toolchain v2 (core.jvb), like ./compile; the
-  // target jvb-legacy keeps the "res:" line. Stdin: input, output, target,
-  // flags, and three empty lines (no external defs/typedefs/CAFs).
-  const v2 = toJvb && coreBytecode !== null;
-  const compiler = v2 ? enginePath.core : enginePath.saplcomp;
-  let compilerOutput = [];
-  let stdinBuffer = (v2
-    ? `/tmp/in.cfp\n${genPath}\njvb-legacy\n${stageFlag === "jmvm_nostrict" ? "no-strict" : ""}\n\n\n\n`
-    : `/tmp/in.cfp\n${genPath}\n${genFlag}\n`).split("");
-  let stdinIndex = 0;
-
-  const instance = await createJMVMModule({
-    noInitialRun: true,
-    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => {
-      if (stdinIndex < stdinBuffer.length) {
-        return stdinBuffer[stdinIndex++].charCodeAt(0);
-      }
-      return null;
-    },
-    stdout: (charCode) => {
-      compilerOutput.push(String.fromCharCode(charCode));
-    },
-    stderr: (charCode) => {
-      compilerOutput.push(String.fromCharCode(charCode));
-    }
-  });
-
-  // Mount files
-  instance.FS.writeFile(compiler, v2 ? coreBytecode : saplcompBytecode);
-  instance.FS.writeFile("/tmp/in.cfp", flattenedSource);
-
-  // Ensure output dir exists
-  const parts = outPath.split("/");
-  parts.pop();
-  const dir = parts.join("/") || "/tmp";
-  try {
-    if (!instance.FS.analyzePath(dir).exists) instance.FS.mkdir(dir);
-  } catch (_) {}
-
-  try {
-    instance.callMain([compiler]);
-  } catch (e) {
-    // normal VM exit throws in Emscripten
-  }
-
-  const outExists = instance.FS.analyzePath(genPath).exists;
-  let content = "";
-  if (outExists && toJvb) {
-    content = await takeJvbOutput(instance, genPath, outPath);
-  } else if (outExists) {
-    content = instance.FS.readFile(outPath, { encoding: "utf8" });
-    try {
-      if (!jmvmModule.FS.analyzePath(dir).exists) jmvmModule.FS.mkdir(dir);
-    } catch (_) {}
-    jmvmModule.FS.writeFile(outPath, content);
-  }
-
-  return {
-    success: outExists,
-    content: content,
-    output: compilerOutput.join("")
-  };
-}
-
-/**
  * Compile Sapl Source across requested stages
  */
 async function compileSapl(source, srcPath, stages, strictness) {
@@ -573,18 +440,13 @@ async function compileSapl(source, srcPath, stages, strictness) {
     }
     const targetPath = `${outDir}/${outFileName}`;
 
-    let stageFlag = stage;
-    if (!strictness) {
-      if (stage === "jmvm") stageFlag = "jmvm_nostrict";
-      else if (["bool", "lazytag", "lift", "retag"].includes(stage)) stageFlag = `${stage}_nostrict`;
-    }
-
-    // The Retag stage comes from Toolchain v2 (core.jvb, as ./compile
-    // --emit=retag would with saplc --target=retag); the stages before it
-    // (parse ... lift) are gen1's own and stay with gen1.
-    const res = stage === "retag" && coreBytecode !== null
-      ? await runCoreStage(flattenedSource, "/tmp/in.cfp", "retag", targetPath, [], [], strictness ? "" : "no-strict")
-      : await runCompilerStage(flattenedSource, stageFlag, targetPath);
+    // Toolchain v2 (core.jvb), as ./compile --emit=retag and ./compile do:
+    // target retag for the Retag view, jvb-legacy for the bytecode (keeps
+    // the "res:" line). Other stages (gen1's parse ... lift) no longer exist.
+    const flags = strictness ? "" : "no-strict";
+    const res = stage === "retag" || stage === "jmvm"
+      ? await runCoreStage(flattenedSource, "/tmp/in.cfp", stage === "retag" ? "retag" : "jvb-legacy", targetPath, [], [], flags)
+      : { success: false, content: "", output: `unknown stage '${stage}' (the views are types, cfp, retag and jmvm)\n` };
     combinedStdout += `[Stage: ${stage}]\n${res.output}\n`;
 
     if (res.success) {
@@ -613,7 +475,7 @@ async function compileSapl(source, srcPath, stages, strictness) {
 }
 
 /**
- * Compile Stage-4 Retag source code directly to .jmvm bytecode using retagcomp.jmvm
+ * Compile Stage-4 Retag source code directly to .jmvm bytecode using core.jvb
  */
 async function compileRetag(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
@@ -623,81 +485,16 @@ async function compileRetag(source, srcPath) {
   const outPath = `/tmp/${baseName}.jmvm`;
   // Toolchain v2: core.jvb reads Retag text (an input path ending in
   // .retag.txt) and writes the bytecode, like the module build after linking.
-  if (coreBytecode !== null) {
-    const r = await runCoreStage(source, "/tmp/in.retag.txt", "jvb-legacy", outPath);
-    return {
-      success: r.success,
-      files: r.success ? [{ stage: "jmvm", name: `${baseName}.jmvm`, path: outPath, content: r.content, size: r.content.length }] : [],
-      durationMs: Math.round(performance.now() - startTime),
-      stdout: r.output,
-      stderr: r.success ? "" : "Retag compilation failed"
-    };
-  }
-  const jvbPath = `/tmp/${baseName}.jvb`;   // retagcomp schrijft .jvb (doel op .jvb)
-
-  let compilerOutput = [];
-  let stdinBuffer = `/tmp/in_retag.cfp\n${jvbPath}\n`.split("");
-  let stdinIndex = 0;
-
-  const instance = await createJMVMModule({
-    noInitialRun: true,
-    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => {
-      if (stdinIndex < stdinBuffer.length) {
-        return stdinBuffer[stdinIndex++].charCodeAt(0);
-      }
-      return null;
-    },
-    stdout: (charCode) => {
-      compilerOutput.push(String.fromCharCode(charCode));
-    },
-    stderr: (charCode) => {
-      compilerOutput.push(String.fromCharCode(charCode));
-    }
-  });
-
-  instance.FS.writeFile(enginePath.retagcomp, retagcompBytecode);
-  instance.FS.writeFile("/tmp/in_retag.cfp", source);
-
-  try {
-    instance.callMain([enginePath.retagcomp]);
-  } catch (e) {
-    // normal exit throws
-  }
-
-  const outExists = instance.FS.analyzePath(jvbPath).exists;
-  let content = "";
-
-  if (outExists) {
-    content = await takeJvbOutput(instance, jvbPath, outPath);
-  }
-  const durationMs = Math.round(performance.now() - startTime);
-
+  const r = await runCoreStage(source, "/tmp/in.retag.txt", "jvb-legacy", outPath);
   return {
-    success: outExists,
-    files: outExists ? [{
-      stage: "jmvm",
-      name: `${baseName}.jmvm`,
-      path: outPath,
-      content: content,
-      size: content.length
-    }] : [],
-    durationMs: durationMs,
-    stdout: compilerOutput.join(""),
-    stderr: outExists ? "" : "Retag compilation failed"
+    success: r.success,
+    files: r.success ? [{ stage: "jmvm", name: `${baseName}.jmvm`, path: outPath, content: r.content, size: r.content.length }] : [],
+    durationMs: Math.round(performance.now() - startTime),
+    stdout: r.output,
+    stderr: r.success ? "" : "Retag compilation failed"
   };
 }
 
-/**
- * Preprocess a Sapl+ (.spp) source into plain Sapl (.cfp) text, using
- * preprocess/driver.jmvm -- itself an ordinary compiled .jmvm program (the
- * preprocessor is self-hosted, written in Sapl, see preprocess/PLAN.md
- * section 1), so it runs on the exact same WASM VM as saplcomp.jmvm/
- * retagcomp.jmvm above, just with a different bytecode file mounted.
- * Same fresh-instance-per-call pattern as runCompilerStage/compileRetag
- * (each createJMVMModule() call gets its own independent virtual
- * filesystem, so every dependency has to be re-mounted here).
- */
 /**
  * Verzamelt (recursief) elk bestand achter een `#import "pad"` of een
  * Sapl+-module-import `import "pad" as Naam` (preprocess/modules.cfp) dat
@@ -795,17 +592,16 @@ function mkdirsFor(fs, filePath) {
 async function preprocessSpp(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
   // A .spp goes through the v2 frontend (spp_frontend.jvb, mode "full", as
-  // ./compile-spp); driver.jvb only when the v2 frontend is missing.
-  const v2 = sppFrontendBytecode !== null;
-  if (!v2 && !driverBytecode) throw new Error("Sapl+ preprocessor (driver.jmvm) kon niet geladen worden.");
-  const preprocessor = v2 ? enginePath.spp_frontend : enginePath.driver;
+  // ./compile-spp), in a fresh VM instance with every dependency mounted.
+  needSppFrontend();
+  const preprocessor = enginePath.spp_frontend;
 
   const startTime = performance.now();
   const baseName = srcPath.split("/").pop().replace(/\.spp$/, "");
   const outPath = `/tmp/${baseName}.cfp`;
 
   let compilerOutput = [];
-  let stdinBuffer = (v2 ? `/tmp/in.spp\n${outPath}\nfull\n\n\n` : `/tmp/in.spp\n${outPath}\n\n`).split("");
+  let stdinBuffer = `/tmp/in.spp\n${outPath}\nfull\n\n\n`.split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -825,11 +621,10 @@ async function preprocessSpp(source, srcPath) {
     }
   });
 
-  instance.FS.writeFile(preprocessor, v2 ? sppFrontendBytecode : driverBytecode);
+  instance.FS.writeFile(preprocessor, sppFrontendBytecode);
 
-  // Mount every #import dependency at the SAME repo-root-relative path
-  // driver.jmvm's own expandImports (preprocess/importexpand.cfp) will
-  // `readFile` verbatim -- see the sppDeps declaration up top.
+  // Mount every #import dependency at the SAME repo-root-relative path the
+  // frontend will `readFile` verbatim -- see the sppDeps declaration up top.
   const depDirs = ["/lib", "/sapl_compiler", "/parser_combinators", "/benchmarks_saplplus", "/repl"];
   for (const d of depDirs) {
     try {
@@ -890,7 +685,8 @@ async function preprocessSpp(source, srcPath) {
  */
 async function preprocessLfp(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
-  if (!lamliftBytecode) throw new Error(".lfp preprocessor (lamlift.jmvm) kon niet geladen worden.");
+  if (!lamliftBytecode) lamliftBytecode = await fetchEngine("lamlift");
+  if (!lamliftBytecode) throw new Error(".lfp preprocessor (lamlift.jvb) kon niet geladen worden.");
 
   const startTime = performance.now();
   const baseName = srcPath.split("/").pop().replace(/\.lfp$/, "");
@@ -951,33 +747,22 @@ async function preprocessLfp(source, srcPath) {
 }
 
 /**
- * Hindley-Milner type-inferentie voor Sapl+ (preprocess/typecheck.jmvm,
- * zie typing/README.md) tegen één bronbestand -- géén desugar/codegen,
- * dus géén outputbestand: de uitvoer is puur het tekstuele rapport
- * ("naam :: type" per topniveaufunctie, of "naam: FOUT: ..."). Zelfde
- * fresh-instance/stdin-feed/stdout-capture patroon als preprocessSpp/
- * preprocessLfp hierboven, maar zonder hun eigen #import-afhankelijkheden
- * (typecheck.cfp's eigen #imports zijn al bij het bouwen van typecheck.jmvm
- * ingebakken) -- alleen /lib/stdlib.cfp plus dezelfde vaste depDirs/sppDeps
- * als preprocessSpp worden gemount, voor het geval het GECHECKTE bestand
- * zelf #import-regels heeft.
+ * Typechecks one source text with the Toolchain v2 frontend, check-only mode
+ * (as `saplc --target=check`), for .spp and .cfp: no output file, only the
+ * report ("name :: type" per top-level function, or "name: ERROR: ...").
+ * The same dependencies as preprocessSpp are mounted, for a checked file
+ * with #import or import lines of its own.
  */
 async function typecheckSource(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
-  // Toolchain v2: the frontend's check-only mode (as `saplc --target=check`),
-  // for .spp and .cfp; report lines `name :: type` / `name: ERROR: ...`.
-  // The legacy typecheck.jvb stays as the fallback.
-  const v2 = sppFrontendBytecode !== null;
-  if (!v2 && !typecheckBytecode) throw new Error("Typechecker (typecheck.jmvm) kon niet geladen worden.");
-  const checker = v2 ? enginePath.spp_frontend : enginePath.typecheck;
+  needSppFrontend();
+  const checker = enginePath.spp_frontend;
 
   const startTime = performance.now();
 
   let compilerOutput = [];
-  // De extensie telt: bij een .cfp meldt de legacy checker ook waar gen1 de
-  // tekst anders leest dan hij eruitziet (LET OP-regels); bij een .spp niet.
   const inPath = (srcPath || "").endsWith(".spp") ? "/tmp/in.spp" : "/tmp/in.cfp";
-  let stdinBuffer = (v2 ? `${inPath}\n\ncheck-only\n\n\n` : `${inPath}\n`).split("");
+  let stdinBuffer = `${inPath}\n\ncheck-only\n\n\n`.split("");
   let stdinIndex = 0;
 
   const instance = await createJMVMModule({
@@ -997,7 +782,7 @@ async function typecheckSource(source, srcPath) {
     }
   });
 
-  instance.FS.writeFile(checker, v2 ? sppFrontendBytecode : typecheckBytecode);
+  instance.FS.writeFile(checker, sppFrontendBytecode);
 
   const depDirs = ["/lib", "/sapl_compiler", "/parser_combinators", "/benchmarks_saplplus", "/repl"];
   for (const d of depDirs) {
@@ -1050,13 +835,11 @@ async function typecheckSource(source, srcPath) {
  * Modulegewijs compileren (docs/2026-09-13_modules_compileren_en_linken_
  * gebruik.md #"Bouwvolgorde automatiseren"): een JS-poort van
  * sapl_compiler/tools/build_modules.py's orkestratie -- leest een
- * expliciet manifest, sorteert topologisch, en roept per module in de
- * juiste volgorde saplcomp.jmvm (--emit=defs/typedefs, via de al
- * bestaande runCompilerStage hierboven -- een module heeft zelf geen
- * #import-regels, dus resolveImports() overslaan is hier veilig/nodig)
- * en saplcomp_module.jmvm (--emit=retag tegen de afhankelijkheden' defs/
- * typedefs) aan, gevolgd door retaglink.jmvm (linken+snoeien vanaf de
- * entry-functie) en retagcomp.jmvm (naar echte bytecode).
+ * explicit manifest, sorts topologically, and runs core.jvb per module in
+ * order (defs, typedefs and Retag against the dependencies' defs/typedefs;
+ * a module has no #import lines of its own, so resolveImports() is skipped),
+ * then core.jvb once more to link (merge, prune from the entry function) and
+ * compile to bytecode.
  *
  * BEWUST GEEN staleness/make-achtige overslaan-als-ongewijzigd zoals de
  * CLI-versie (mtime-vergelijking tegen een bestaand .retag.txt) -- er is
@@ -1106,54 +889,6 @@ function topoOrderModules(deps, entry) {
 }
 
 /**
- * Eén module compileren tegen de defs/typedefs van zijn afhankelijkheden
- * (saplcomp_module.jmvm's 5-regelige stdin-protocol: bron, doel, stage,
- * defs-paden (spatie-gescheiden), typedefs-paden). Elke afhankelijkheid'
- * defs/typedefs-TEKST (al elders gegenereerd) wordt hier naar een eigen
- * tijdelijk VFS-pad geschreven, puur om aan het protocol te voldoen --
- * saplcomp_module.jmvm leest ze zelf weer in als gewone bestanden.
- */
-async function runSaplcompModuleStage(moduleSource, stage, outPath, defsContents, typedefsContents, extraLine = null) {
-  if (!saplcompModuleBytecode) throw new Error("saplcomp_module.jmvm kon niet geladen worden.");
-
-  const defsPaths = defsContents.map((_, i) => `/tmp/deps/d${i}.defs.txt`);
-  const typedefsPaths = typedefsContents.map((_, i) => `/tmp/deps/d${i}.typedefs.txt`);
-  const stdinText = `/tmp/mod_in.cfp\n${outPath}\n${stage}\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n` + (extraLine !== null ? extraLine + "\n" : "");
-  let stdinBuffer = stdinText.split("");
-  let stdinIndex = 0;
-  let compilerOutput = [];
-
-  const instance = await createJMVMModule({
-    noInitialRun: true,
-    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => (stdinIndex < stdinBuffer.length ? stdinBuffer[stdinIndex++].charCodeAt(0) : null),
-    stdout: (c) => compilerOutput.push(String.fromCharCode(c)),
-    stderr: (c) => compilerOutput.push(String.fromCharCode(c))
-  });
-
-  instance.FS.writeFile(enginePath.saplcomp_module, saplcompModuleBytecode);
-  instance.FS.writeFile("/tmp/mod_in.cfp", moduleSource);
-  try { if (!instance.FS.analyzePath("/tmp/deps").exists) instance.FS.mkdir("/tmp/deps"); } catch (_) {}
-  defsContents.forEach((c, i) => instance.FS.writeFile(defsPaths[i], c));
-  typedefsContents.forEach((c, i) => instance.FS.writeFile(typedefsPaths[i], c));
-
-  const outParts = outPath.split("/");
-  outParts.pop();
-  const outDir = outParts.join("/") || "/tmp";
-  try { if (!instance.FS.analyzePath(outDir).exists) instance.FS.mkdir(outDir); } catch (_) {}
-
-  try {
-    instance.callMain([enginePath.saplcomp_module]);
-  } catch (e) {
-    // normal VM exit throws in Emscripten
-  }
-
-  const outExists = instance.FS.analyzePath(outPath).exists;
-  const content = outExists ? instance.FS.readFile(outPath, { encoding: "utf8" }) : "";
-  return { success: outExists, content, output: compilerOutput.join("") };
-}
-
-/**
  * Toolchain v2 (core.jvb) on one input: a module (.cfp) against the
  * defs/typedefs of its dependencies, or linked Retag text. Stdin protocol:
  * input, output, target, flags, defs paths, typedefs paths, CAF paths (the
@@ -1167,6 +902,7 @@ async function runCoreStage(input, inPath, target, outPath, defsContents = [], t
   const inPaths = Array.isArray(input) ? inPath : [inPath];
   const defsPaths = defsContents.map((_, i) => `/tmp/deps/d${i}.defs.txt`);
   const typedefsPaths = typedefsContents.map((_, i) => `/tmp/deps/d${i}.typedefs.txt`);
+  needCore();
   const toJvb = target === "jvb-legacy";
   const genPath = toJvb ? outPath.replace(/\.jmvm$/, "") + ".jvb" : outPath;
   const stdinBuffer = `${inPaths.join(" ")}\n${genPath}\n${target}\n${flags}\n${defsPaths.join(" ")}\n${typedefsPaths.join(" ")}\n\n`.split("");
@@ -1196,103 +932,6 @@ async function runCoreStage(input, inPath, target, outPath, defsContents = [], t
   const outExists = instance.FS.analyzePath(genPath).exists;
   let content = "";
   if (outExists) content = toJvb ? await takeJvbOutput(instance, genPath, outPath) : instance.FS.readFile(genPath, { encoding: "utf8" });
-  return { success: outExists, content, output: compilerOutput.join("") };
-}
-
-/**
- * Meerdere modules' retag-tekst linken+snoeien vanaf een entry-functie
- * (retaglink.jmvm's 3-regelige stdin-protocol: bestanden spatie-
- * gescheiden, doelbestand, entry-naam).
- */
-async function runRetagLinkStage(retagContents, outPath, entryFunc) {
-  if (!retaglinkBytecode) throw new Error("retaglink.jmvm kon niet geladen worden.");
-
-  const retagPaths = retagContents.map((_, i) => `/tmp/retag/m${i}.retag.txt`);
-  const stdinText = `${retagPaths.join(" ")}\n${outPath}\n${entryFunc || ""}\n`;
-  let stdinBuffer = stdinText.split("");
-  let stdinIndex = 0;
-  let compilerOutput = [];
-
-  const instance = await createJMVMModule({
-    noInitialRun: true,
-    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => (stdinIndex < stdinBuffer.length ? stdinBuffer[stdinIndex++].charCodeAt(0) : null),
-    stdout: (c) => compilerOutput.push(String.fromCharCode(c)),
-    stderr: (c) => compilerOutput.push(String.fromCharCode(c))
-  });
-
-  instance.FS.writeFile(enginePath.retaglink, retaglinkBytecode);
-  try { if (!instance.FS.analyzePath("/tmp/retag").exists) instance.FS.mkdir("/tmp/retag"); } catch (_) {}
-  retagContents.forEach((c, i) => instance.FS.writeFile(retagPaths[i], c));
-
-  // Elke createJMVMModule()-aanroep krijgt zijn EIGEN, verse, lege VFS --
-  // een map die een eerdere instantie (bv. runCompilerStage/
-  // runSaplcompModuleStage hierboven, voor dezelfde outPath-boom) al
-  // aanmaakte bestaat hier dus niet vanzelf. Zonder deze aanmaak faalde
-  // `outPath` binnen een niet-standaard map (alles buiten kaal `/tmp`
-  // zelf, bv. `/tmp/mods/...`) stilzwijgend: retaglink.jmvm meldde zelf
-  // "success" op stdout, maar schreef feitelijk niets weg omdat de
-  // doelmap ontbrak (gevonden tijdens het testen, zie
-  // buildModules()'s eigen toelichting).
-  const outParts = outPath.split("/");
-  outParts.pop();
-  const outDir = outParts.join("/") || "/tmp";
-  try { if (!instance.FS.analyzePath(outDir).exists) instance.FS.mkdir(outDir); } catch (_) {}
-
-  try {
-    instance.callMain([enginePath.retaglink]);
-  } catch (e) {
-    // normal VM exit throws in Emscripten
-  }
-
-  const outExists = instance.FS.analyzePath(outPath).exists;
-  const content = outExists ? instance.FS.readFile(outPath, { encoding: "utf8" }) : "";
-  return { success: outExists, content, output: compilerOutput.join("") };
-}
-
-/**
- * Gelinkte retag-tekst naar echte .jmvm-bytecode (retagcomp.jmvm's
- * 2-regelige stdin-protocol: bronbestand, doelbestand) -- zelfde
- * onderliggende programma als compileRetag() hierboven, maar met een
- * expliciete `outPath` (build_modules.py's derde CLI-argument) i.p.v.
- * een van `srcPath` afgeleide bestandsnaam.
- */
-async function runRetagCompStage(retagText, outPath) {
-  if (!retagcompBytecode) throw new Error("retagcomp.jmvm kon niet geladen worden.");
-
-  const jvbPath = outPath.replace(/\.jmvm$/, "") + ".jvb";   // retagcomp schrijft .jvb
-  const stdinText = `/tmp/linked.retag.txt\n${jvbPath}\n`;
-  let stdinBuffer = stdinText.split("");
-  let stdinIndex = 0;
-  let compilerOutput = [];
-
-  const instance = await createJMVMModule({
-    noInitialRun: true,
-    locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => (stdinIndex < stdinBuffer.length ? stdinBuffer[stdinIndex++].charCodeAt(0) : null),
-    stdout: (c) => compilerOutput.push(String.fromCharCode(c)),
-    stderr: (c) => compilerOutput.push(String.fromCharCode(c))
-  });
-
-  instance.FS.writeFile(enginePath.retagcomp, retagcompBytecode);
-  instance.FS.writeFile("/tmp/linked.retag.txt", retagText);
-
-  // Zelfde reden als runRetagLinkStage hierboven: een verse VFS per
-  // instantie, dus de doelmap van een niet-standaard `outPath` bestaat
-  // hier niet vanzelf.
-  const outParts = outPath.split("/");
-  outParts.pop();
-  const outDir = outParts.join("/") || "/tmp";
-  try { if (!instance.FS.analyzePath(outDir).exists) instance.FS.mkdir(outDir); } catch (_) {}
-
-  try {
-    instance.callMain([enginePath.retagcomp]);
-  } catch (e) {
-    // normal VM exit throws in Emscripten
-  }
-
-  const outExists = instance.FS.analyzePath(jvbPath).exists;
-  const content = outExists ? await takeJvbOutput(instance, jvbPath, outPath) : "";
   return { success: outExists, content, output: compilerOutput.join("") };
 }
 
@@ -1328,31 +967,17 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
     const defsContents = depMods.map((d) => defsCache[d]);
     const typedefsContents = depMods.map((d) => typedefsCache[d]);
 
-    // De defs van een module MET afhankelijkheden tegen die afhankelijkheden
-    // maken (saplcomp_module, stage defs): los bleef een kale verwijzing naar
-    // een externe naam zonder argumenten (bv. een CAF uit een andere module)
-    // een onbekende variabele ("findArgStrict: unknown variable"). Zelfde
-    // fix als build_modules.py, 5 oktober 2026; test: tools/modules_test.js.
-    // With Toolchain v2 (core.jvb) the defs, typedefs and Retag of each
-    // module come from core, and core links them below.
-    const v2 = coreBytecode !== null;
+    // Toolchain v2 (core.jvb): the defs, typedefs and Retag of each module,
+    // against the defs/typedefs of its dependencies; core links them below.
     const modIn = `/tmp/mods/${i}.in.cfp`;
-    const defsRes = v2
-      ? await runCoreStage(src, modIn, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents)
-      : depMods.length
-      ? await runSaplcompModuleStage(src, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents)
-      : await runCompilerStage(src, "defs", `/tmp/mods/${i}.defs.txt`);
+    const defsRes = await runCoreStage(src, modIn, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents);
     if (!defsRes.success) throw new Error(`defs-extractie mislukt voor ${mod}:\n${defsRes.output}`);
     defsCache[mod] = defsRes.content;
 
-    const typedefsRes = v2
-      ? await runCoreStage(src, modIn, "typedefs", `/tmp/mods/${i}.typedefs.txt`)
-      : await runCompilerStage(src, "typedefs", `/tmp/mods/${i}.typedefs.txt`);
+    const typedefsRes = await runCoreStage(src, modIn, "typedefs", `/tmp/mods/${i}.typedefs.txt`);
     if (!typedefsRes.success) throw new Error(`typedefs-extractie mislukt voor ${mod}:\n${typedefsRes.output}`);
     typedefsCache[mod] = typedefsRes.content;
-    const retagRes = v2
-      ? await runCoreStage(src, modIn, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents)
-      : await runSaplcompModuleStage(src, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents);
+    const retagRes = await runCoreStage(src, modIn, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents);
     log += retagRes.output;
     if (!retagRes.success) throw new Error(`retag-compilatie mislukt voor ${mod}:\n${retagRes.output}`);
     retagCache[mod] = retagRes.content;
@@ -1360,21 +985,11 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
 
   log += `build_modules: linken (${order.length} module(s), entry-functie '${entryFunc}') ...\n`;
   const retagContents = order.map((m) => retagCache[m]);
-  let compRes;
-  if (coreBytecode !== null) {
-    // Toolchain v2: core links (merge, prune from the entry function) and
-    // compiles in one run.
-    compRes = await runCoreStage(retagContents, order.map((_, i) => `/tmp/mods/${i}.retag.txt`), "jvb-legacy", outPath,
-      [], [], `link=${entryFunc || "start"}`);
-    log += compRes.output;
-    if (!compRes.success) throw new Error(`linken mislukt:\n${compRes.output}`);
-  } else {
-    const linkRes = await runRetagLinkStage(retagContents, "/tmp/mods/_linked.retag.txt", entryFunc);
-    log += linkRes.output;
-    if (!linkRes.success) throw new Error(`linken mislukt:\n${linkRes.output}`);
-    compRes = await runRetagCompStage(linkRes.content, outPath);
-    if (!compRes.success) throw new Error(`retagcomp mislukt:\n${compRes.output}`);
-  }
+  // core links (merge, prune from the entry function) and compiles in one run.
+  const compRes = await runCoreStage(retagContents, order.map((_, i) => `/tmp/mods/${i}.retag.txt`), "jvb-legacy", outPath,
+    [], [], `link=${entryFunc || "start"}`);
+  log += compRes.output;
+  if (!compRes.success) throw new Error(`linken mislukt:\n${compRes.output}`);
   log += `build_modules: klaar -- ${outPath}\n`;
 
   if (compRes.content) {
@@ -2014,14 +1629,13 @@ async function hsCells(source) {
 // Since 5 December 2026 on Toolchain v2: core.jvb to Retag, then the v2
 // generator codegen.jvb (mode mk, mt or mt-tr) in a fresh VM instance: retag
 // -> .wasm + .json (the same .json as sapl2c, the .wasm a few bytes smaller).
-// Without core.jvb/codegen.jvb: gen1 (saplcomp.jvb) and sapl2c.jvb (with
-// sapl2wasm.cfp), as before. Then
+// Then
 // WebAssembly.compile en draaien tegen de runtime (r2w/rt.js + rt.wasm, rt.h
 // van sapl2c via emcc) met r2w/r2w_laad.js. De generator kent geen try/catch
 // en geen float-literals (hij stopt met een melding); een programma dat te
 // diep gaat voor de stack van de browser geeft een RangeError (V8, JSC) of
 // InternalError (SpiderMonkey).
-let sapl2cBytecode = null, codegenBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
+let codegenBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
 
 // == Vaste URL's voor de bestanden van retag2wasm ==
 // De drie stempels (r2w/BRON.txt, nb_base.BRON.txt, tools.BRON.txt) noemen de
@@ -2088,15 +1702,15 @@ function r2wLoadRuntime() {
 }
 
 // runtime + the generator (for the whole-program route of sapl2wasm.html):
-// codegen.jvb of Toolchain v2 when core.jvb is there, else sapl2c.jvb
+// codegen.jvb of Toolchain v2
 function r2wLoad() {
-  if (r2wRuntime && (codegenBytecode || sapl2cBytecode)) return Promise.resolve(r2wRuntime);
+  if (r2wRuntime && codegenBytecode) return Promise.resolve(r2wRuntime);
   if (r2wLoadPromise) return r2wLoadPromise;
   r2wLoadPromise = (async () => {
     try {
-      if (coreBytecode !== null) codegenBytecode = await fetchEngine("codegen");
-      if (!codegenBytecode) sapl2cBytecode = await fetchEngine("sapl2c");
-      if (!codegenBytecode && !sapl2cBytecode) throw new Error("engine/codegen.jvb and engine/sapl2c.jvb not found");
+      needCore();
+      codegenBytecode = await fetchEngine("codegen");
+      if (!codegenBytecode) throw new Error("engine/codegen.jvb not found");
       return await r2wLoadRuntime();
     } catch (err) {
       r2wLoadPromise = null;
@@ -2126,24 +1740,19 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
   let flattened;
   try { flattened = await resolveImports(source, srcPath); }
   catch (err) { return { success: false, stage: "imports", message: err.message, ms }; }
-  // 1. source -> retag: core.jvb (Toolchain v2), else gen1. ms.gen1 is the
-  // time of this step (the name from before v2; the page shows "→ Retag").
-  const v2 = codegenBytecode !== null;
+  // 1. source -> retag: core.jvb (Toolchain v2). ms.gen1 is the time of
+  // this step (the name from before v2; the page shows "→ Retag").
   let t = performance.now();
-  const retag = v2
-    ? await runCoreStage(flattened, "/tmp/r2w_prog.cfp", "retag", "/tmp/r2w_prog.retag.txt", [], [], strictness ? "" : "no-strict")
-    : await runCompilerStage(flattened, strictness ? "retag" : "retag_nostrict", "/tmp/r2w_prog.cfp_retag");
+  const retag = await runCoreStage(flattened, "/tmp/r2w_prog.cfp", "retag", "/tmp/r2w_prog.retag.txt", [], [], strictness ? "" : "no-strict");
   ms.gen1 = Math.round(performance.now() - t);
   if (!retag.success) return { success: false, stage: "gen1", message: retag.output, ms };
   // 2. the generator: retag -> .wasm + .json. codegen's modes: mk direct, mt
   // own stack with tail calls (.k), mt-tr own stack with a trampoline (.t);
-  // stdin: input, output, meta, mode, ext (none). sapl2c: input, output, meta.
+  // stdin: input, output, meta, mode, ext (none).
   t = performance.now();
   const uit = [];
   const doel = tramp ? "/uit.t.wasm" : cps ? "/uit.k.wasm" : "/uit.wasm";
-  const invoer = v2
-    ? "/in.retag.txt\n" + doel + "\n/uit.json\n" + (tramp ? "mt-tr" : cps ? "mt" : "mk") + "\n\n"
-    : "/in.retag.txt\n" + doel + "\n/uit.json\n";
+  const invoer = "/in.retag.txt\n" + doel + "\n/uit.json\n" + (tramp ? "mt-tr" : cps ? "mt" : "mk") + "\n\n";
   let ip = 0;
   const vm = await createJMVMModule({
     noInitialRun: true,
@@ -2152,7 +1761,7 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
     stdout: (c) => uit.push(String.fromCharCode(c)),
     stderr: (c) => uit.push(String.fromCharCode(c))
   });
-  vm.FS.writeFile("/prog.jvb", v2 ? codegenBytecode : sapl2cBytecode);
+  vm.FS.writeFile("/prog.jvb", codegenBytecode);
   vm.FS.writeFile("/in.retag.txt", retag.content);
   try { vm.callMain(["/prog.jvb"]); } catch (_) {}
   let wasm = null, meta = null;

@@ -115,11 +115,6 @@
     btnModulesSuggest: document.getElementById("btn-modules-suggest"),
     chkStrictness: document.getElementById("chk-strictness"),
     chkStages: {
-      parse: document.getElementById("stage-parse"),
-      strictness: document.getElementById("stage-strictness"),
-      bool: document.getElementById("stage-bool"),
-      lazytag: document.getElementById("stage-lazytag"),
-      lift: document.getElementById("stage-lift"),
       retag: document.getElementById("stage-retag"),
       jmvm: document.getElementById("stage-jmvm")
     },
@@ -715,7 +710,7 @@
       // Sapl (.cfp) en compileren die meteen door -- zie
       // preprocessAndCompile. De tussenliggende .cfp opent alleen als
       // tabblad als "cfp" bij de tussenformaten aanstaat, of bij een
-      // compilefout (de regelnummers van saplcomp verwijzen naar de .cfp).
+      // compilefout (de regelnummers van de compiler verwijzen naar de .cfp).
       if (el.btnCompile) {
         el.btnCompile.style.display = "inline-flex";
         el.btnCompile.innerHTML = "<span>⚙️</span> Compileer";
@@ -727,7 +722,7 @@
       if (el.btnRun) el.btnRun.style.display = "inline-flex";
       if (el.sectionStageInfo) el.sectionStageInfo.style.display = "none";
 
-      // Alleen saplcomp is hier van toepassing (retag/modules werken op .cfp)
+      // Alleen de compiler zelf is hier van toepassing (retag/modules werken op .cfp)
       if (el.sectionCompilerBackend) el.sectionCompilerBackend.style.display = "none";
       if (el.sectionStrictness) el.sectionStrictness.style.display = "block";
       if (el.sectionStages) el.sectionStages.style.display = "block";
@@ -869,7 +864,7 @@
   // resulting .cfp goes straight on to compileSource (and optionally a
   // run), exactly as for a hand-written .cfp. The .cfp itself is only
   // opened as a tab when the "cfp" intermediate-format checkbox is on, or
-  // when compiling it fails -- saplcomp's error messages refer to its
+  // when compiling it fails -- the compiler's error messages refer to its
   // line numbers, not the .spp/.lfp ones.
   async function preprocessAndCompile(andRun) {
     const activeTab = getActiveTab();
@@ -1034,7 +1029,7 @@
     }
 
     toggleTerminal(true);
-    logTerminal(`\n=== Compileren: ${path} (WebAssembly ${isRetag ? "retagcomp" : "saplcomp"}) ===\n`, "info");
+    logTerminal(`\n=== Compileren: ${path} (WebAssembly, Toolchain v2${isRetag ? ", from Retag" : ""}) ===\n`, "info");
     setStatus("busy", "Bezig met compileren...");
 
     const compileId = ++state.compileSeq;

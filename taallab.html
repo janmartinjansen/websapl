@@ -100,9 +100,9 @@
   <div class="tl-toolbar">
     <label>Taal <select id="sel-lang"></select></label>
     <label>Programma <select id="sel-prog"></select></label>
-    <label title="Hybride: de kerntaal draait meteen via de closure-compiler (sapl_naar_lc). JIT: de kerntaal wordt Sapl+ (taalproto/naar_sapl.spp), gen1 compileert die in de browser, en de VM draait de bytecode. Beide: allebei, met de uitkomsten naast elkaar.">Route <select id="sel-route">
+    <label title="Hybride: de kerntaal draait meteen via de closure-compiler (sapl_naar_lc). JIT: de kerntaal wordt Sapl+ (taalproto/naar_sapl.spp), de compiler (Toolchain v2) compileert die in de browser, en de VM draait de bytecode. Beide: allebei, met de uitkomsten naast elkaar.">Route <select id="sel-route">
       <option value="hybride">hybride</option>
-      <option value="jit">JIT (via gen1)</option>
+      <option value="jit">JIT (via de compiler)</option>
       <option value="beide">beide vergelijken</option>
     </select></label>
     <button class="btn btn-success" id="btn-run" title="Draaien (Ctrl/Cmd+Enter)">▶ Draaien</button>
@@ -424,7 +424,7 @@ bewaard.</span></pre>
         const lines = [];
         if (h) lines.push(`hybride: vertalen + draaien ${h.ms} ms` + (h.instr ? ` · ${nl(h.instr)} instructies` : ""));
         if (jt && jt.ok) lines.push(`JIT: vertalen + uitschrijven ${jt.tWrite} ms · ` +
-          (jt.tCompile !== null ? `compileren (gen1) ${jt.tCompile} ms` : "al gecompileerd") +
+          (jt.tCompile !== null ? `compileren (core) ${jt.tCompile} ms` : "al gecompileerd") +
           ` · draaien ${jt.ms} ms` + (jt.instr ? ` · ${nl(jt.instr)} instructies` : ""));
         if (kind === "beide" && h && jt) {
           out.innerHTML = "";

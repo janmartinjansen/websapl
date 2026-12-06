@@ -82,28 +82,17 @@ const ENTRIES = [
   { src: "tests/dict/dict_basic.cfp", dst: "dict/dict_basic.cfp", rewrite: [["tests/dict/", "dict/"]] },
   { src: "tests/dict/dict_basic.jmvm", dst: "dict/dict_basic.jmvm" },
   { src: "docs/main.pdf", dst: "docs/main.pdf" },
-  { src: "preprocess/driver.jmvm", dst: "engine/driver.jmvm" },
-  { src: "preprocess/driver.jvb", dst: "engine/driver.jvb" },   // het binaire laadformaat (laadformaat/)
   { src: "lamlift/lamlift.jmvm", dst: "engine/lamlift.jmvm" },
   { src: "lamlift/lamlift.jvb", dst: "engine/lamlift.jvb" },   // het binaire laadformaat (laadformaat/)
-  { src: "sapl_compiler/retagcomp.jmvm", dst: "engine/retagcomp.jmvm" },
-  { src: "sapl_compiler/retagcomp.jvb", dst: "engine/retagcomp.jvb" },   // het binaire laadformaat (laadformaat/)
-  { src: "sapl_compiler/retaglink.jmvm", dst: "engine/retaglink.jmvm" },
-  { src: "sapl_compiler/retaglink.jvb", dst: "engine/retaglink.jvb" },   // het binaire laadformaat (laadformaat/)
-  { src: "sapl_compiler/saplcomp.jmvm", dst: "engine/saplcomp.jmvm" },
-  { src: "sapl_compiler/saplcomp.jvb", dst: "engine/saplcomp.jvb" },   // het binaire laadformaat (laadformaat/)
-  { src: "sapl_compiler/saplcomp_module.jmvm", dst: "engine/saplcomp_module.jmvm" },
-  { src: "sapl_compiler/saplcomp_module.jvb", dst: "engine/saplcomp_module.jvb" },   // het binaire laadformaat (laadformaat/)
-  // Toolchain v2 (the bytecode stage and .spp preprocessing in the worker).
-  // toolchain/build/ is not in git: it is built from toolchain/seed/ and is
+  // Toolchain v2: since 6 December 2026 the only compilers in the worker
+  // (the legacy tools are no longer copied). toolchain/build/ is not in git: it is built from toolchain/seed/ and is
   // deterministic, see ensureToolchainBuild.
   { src: "toolchain/build/core.jvb", dst: "engine/core.jvb" },
   { src: "toolchain/build/spp_frontend.jvb", dst: "engine/spp_frontend.jvb" },
   { src: "toolchain/build/codegen.jvb", dst: "engine/codegen.jvb" },   // the v2 Wasm generator for sapl2wasm.html
-  // retag2wasm in de browser (sapl2wasm.html, 24 november 2026): de generator (sapl2c.cfp met
-  // sapl2wasm.cfp; sapl2c.jmvm staat in git, de .jvb is afgeleid) en de lader. De runtime
-  // (engine/r2w/rt.js, rt.wasm) is geen kopie maar met emcc gebouwd: zie checkR2wRuntime.
-  { src: "sapl_compiler/sapl2c.jvb", dst: "engine/sapl2c.jvb" },   // het binaire laadformaat (laadformaat/)
+  // retag2wasm in de browser (sapl2wasm.html, 24 november 2026): de lader (the generator
+  // is codegen.jvb above). De runtime (engine/r2w/rt.js, rt.wasm) is geen kopie maar met
+  // emcc gebouwd: zie checkR2wRuntime.
   { src: "experiments/sapl2c/wasm/r2w/r2w_laad.js", dst: "engine/r2w/r2w_laad.js" },
   // De REPL in Sapl (stap 6, 7 oktober 2026): bytecode en prelude-interface.
   { src: "repl_sapl/build/mini_repl.jmvm", dst: "repl_sapl/build/mini_repl.jmvm" },
@@ -111,8 +100,6 @@ const ENTRIES = [
   { src: "repl_sapl/build/prelude/prelude.cfp", dst: "repl_sapl/build/prelude/prelude.cfp" },
   { src: "repl_sapl/build/prelude/prelude.pp.cfp", dst: "repl_sapl/build/prelude/prelude.pp.cfp" },
   { src: "repl_sapl/build/prelude/prelude.defs.txt", dst: "repl_sapl/build/prelude/prelude.defs.txt" },
-  { src: "preprocess/typecheck.jmvm", dst: "engine/typecheck.jmvm" },
-  { src: "preprocess/typecheck.jvb", dst: "engine/typecheck.jvb" },   // het binaire laadformaat (laadformaat/)
   { src: "examples/curryvb.cfp", dst: "examples/curryvb.cfp" },
   { src: "examples/curryvbns.cfp", dst: "examples/curryvbns.cfp" },
   { src: "examples/fac.cfp", dst: "examples/fac.cfp" },
@@ -519,22 +506,6 @@ function checkR2wRuntime() {
   return anders.length ? `de runtime van retag2wasm hoort niet (meer) bij zijn bron (${anders.join(", ")}); bash websapl/tools/build_r2w_runtime.sh` : null;
 }
 
-// engine/sapl2c.jvb (de generator) komt uit sapl_compiler/sapl2c.jmvm, en die moet bij de
-// bron horen (sapl2c.cfp met sapl2wasm.cfp en de rest van de #imports). De stempel
-// engine/sapl2c.BRON.txt (websapl/tools/build_sapl2c.sh) bewaart de sha256 van die bron.
-function sapl2cStempelRegel() {
-  const bron = require("child_process").execFileSync("bash", ["sapl_compiler/tools/resolve_imports.sh", "sapl_compiler/sapl2c.cfp"], { cwd: REPO });
-  return `sha256: ${crypto.createHash("sha256").update(bron).digest("hex")} sapl_compiler/sapl2c.cfp (met #imports)`;
-}
-function checkSapl2c() {
-  const stempel = path.join(WEBSAPL, "engine", "sapl2c.BRON.txt");
-  if (!fs.existsSync(stempel)) return "websapl/engine/sapl2c.BRON.txt ontbreekt (bash websapl/tools/build_sapl2c.sh)";
-  let regel;
-  try { regel = sapl2cStempelRegel(); } catch (e) { return `sapl2c: ${e.message}`; }
-  return fs.readFileSync(stempel, "utf8").split("\n").includes(regel) ? null :
-    "sapl2c.jmvm hoort niet (meer) bij sapl2c.cfp/sapl2wasm.cfp; bash websapl/tools/build_sapl2c.sh";
-}
-
 // engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.*,mt.*} (de voorgecompileerde
 // notebook-basismodule) bouwt websapl/tools/build_r2w_nb_base.sh.
 // Its sources: nb_base.spp and everything it imports (sppImportClosure), plus
@@ -604,7 +575,6 @@ function checkR2wTools() {
 }
 
 function main() {
-  if (process.argv.includes("--sapl2c-stempel")) { console.log(sapl2cStempelRegel()); return; }
   if (process.argv.includes("--r2w-stempel")) { console.log(r2wStempelRegels().join("\n")); return; }
   if (process.argv.includes("--r2w-nb-base-stempel")) { console.log(r2wNbBaseStempelRegels().join("\n")); return; }
   if (process.argv.includes("--r2w-tools-stempel")) { console.log(r2wToolsStempelRegels().join("\n")); return; }
@@ -612,7 +582,7 @@ function main() {
   const sandbox = checkCleanSandbox();
   if (sandbox) console.log(`LET OP   ${sandbox}`);
   // each check on its own: one stale piece must not hide the others
-  const r2w = [checkR2wRuntime(), checkSapl2c(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
+  const r2w = [checkR2wRuntime(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
   for (const m of r2w) console.log(`LET OP   ${m}`);
   let drift = (sandbox ? 1 : 0) + r2w.length;
   let written = 0;

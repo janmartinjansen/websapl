@@ -9,7 +9,7 @@
  *
  *   start = taallab_start <naam> (readFile "/workspace/route.txt") (readFile "/workspace/programma.txt")
  *
- * De JIT-route compileert de uitgeschreven Sapl+ daarna met gen1 en draait die
+ * De JIT-route compileert de uitgeschreven Sapl+ daarna met Toolchain v2 (core.jvb) en draait die
  * (zoals taalproto/jit/jit.sh).
  *
  * Werkwijze (dezelfde berichten als de Workbench): PREPROCESS (.spp -> .cfp),

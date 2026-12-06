@@ -27,7 +27,7 @@
 
 Use the **View** button bar above the editor to inspect inferred types or one compiler representation at a time inside the same pane:
 
-`Source` → `types` *(Hindley–Milner inferred types)* → `cfp` *(Sapl+ `.spp` files only)* → `parse` → `strictness` → `bool` → `lazytag` → `lift` → `retag` → `jmvm`
+`Source` → `types` *(Hindley–Milner inferred types)* → `cfp` *(Sapl+ `.spp` files only: what the syntactic sugar turns into)* → `retag` *(what is strict, what stays lazy, what was lifted out)* → `jmvm` *(the bytecode)*
 
 Stage views are read-only snapshots of the current source. Click **Source** or **Edit Source** at any time to resume editing.
 
