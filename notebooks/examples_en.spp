@@ -501,10 +501,10 @@ curvePause m =
 
 curveTick m =
   let c = cCfg m,
-      tot = curveTotal (kind c) (level c),
+      total = curveTotal (kind c) (level c),
       step = clampInt 1 64 (speed c),
       next = drawn m + step in
-  if (paused c) m (CurveModel c (if (drawn m >= tot + 20 * step) 2 next))
+  if (paused c) m (CurveModel c (if (drawn m >= total + 20 * step) 2 next))
 
 curveStep ev m = case ev
   (D.Input fld s -> curveInput fld s m)
@@ -518,11 +518,11 @@ curveView m =
       c = kind cfg,
       lvl = clampInt 1 (maxLevel c) (level cfg),
       pts = curveRoute c lvl,
-      tot = curveTotal c lvl,
-      cur = clampInt 1 tot (drawn m),
+      total = curveTotal c lvl,
+      cur = clampInt 1 total (drawn m),
       part = L.take cur pts,
       headPt = L.last part,
-      label = T.concat [curveName c, " (level ", T.showInt lvl, "): ", T.showInt (cur - 1), " / ", T.showInt (tot - 1), " segments"] in
+      label = T.concat [curveName c, " (level ", T.showInt lvl, "): ", T.showInt (cur - 1), " / ", T.showInt (total - 1), " segments"] in
   D.column
     [D.form cfg,
      D.picture
@@ -537,9 +537,9 @@ D.animated 50 curveInit curveStep curveView
 // `=:` marks cached CAFs preserved across browser reloads when **save values**
 // is enabled. You can also serialize arbitrary heap graphs — even partial
 // function applications or cyclic/shared thunks — directly via `pack`, `unpack`,
-// `packMax`, and typed wrappers in `lib/waarden.spp` (`W.packT` / `W.unpackT`).
+// `packMax`, and typed wrappers in `lib/values.spp` (`W.packT` / `W.unpackT`).
 //%%
-import "lib/waarden.spp" as W
+import "lib/values.spp" as W
 
 fibFast !n = if (n < 2) n (fibFast (n - 1) + fibFast (n - 2))
 

@@ -289,12 +289,12 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     // (hlite/hs2spp.jvb), in de Workbench op de server (/api/notebook/hs).
     st = await open("notebooks/haskell_lite.spp");
     check("haskell_lite.spp: alles via Haskell lite (klassen, records, Double)", /Haskell via Haskell lite/.test(st[0]) && !st[1] &&
-      st.includes("[Rood,Groen,Blauw]") && st.includes("Punt {px = 3, py = 0}") && st.includes("(Punt {px = 0, py = 5},Punt {px = -3, py = 2})") && st.includes('("vierkant: 9","vorm: 10")') &&
+      st.includes("[Red,Green,Blue]") && st.includes("Point {px = 3, py = 0}") && st.includes("(Point {px = 0, py = 5},Point {px = -3, py = 2})") && st.includes('("square: 9","shape: 10")') &&
       st.includes("(2.5,1.4142135,3.1415927,2,[0.0,0.5,1.0,1.5,2.0])"), st.join("\n"));
     // Display-waarden (7 november 2026): tabel en plaatjes, zoals in Sapl-cellen.
     const hsDisp = await ev(`[document.querySelectorAll(".out table").length, document.querySelectorAll(".out canvas").length, [...document.querySelectorAll(".out table")].map((t) => t.textContent).join("")]`);
-    check("haskell_lite.spp: table, bar, plot en picture als tabel en plaatjes", hsDisp[0] === 1 && hsDisp[1] === 4 && /woord.*aantal/.test(hsDisp[2]), JSON.stringify(hsDisp));
-    check("haskell_lite.spp: Data.Map en Data.Set", st.includes("fromList [('a',1),('e',5),('i',1),('o',1),('u',1)]") && st.includes("[0,1,2,3,4,5,6]"), st.join("\n"));
+    check("haskell_lite.spp: table, bar, plot en picture als tabel en plaatjes", hsDisp[0] === 1 && hsDisp[1] === 4 && /word.*count/.test(hsDisp[2]), JSON.stringify(hsDisp));
+    check("haskell_lite.spp: Data.Map en Data.Set", st.includes("fromList [('a',3),('e',4),('o',2),('u',1)]") && st.includes("[0,1,2,3,4,5,6]"), st.join("\n"));
     check("haskell_lite.spp: do in Maybe, lijsten en een eigen monade", st.includes("Just 30") && st.includes("[(1,'a'),(1,'b'),(2,'a'),(2,'b'),(3,'a'),(3,'b')]") && st.includes("(6,[1])") && st.includes("Just [60,30,20]"), st.join("\n"));
     // Incremental (30 November 2026, Haskell cells through :nb): run all
     // again, then change one expression cell and run only that one.
@@ -303,12 +303,12 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       const t1 = ms(st[0]);
       st = await act(`document.getElementById("btn-run").click();`);
       const t2 = ms(st[0]);
-      st = await act(`const ta = [...document.querySelectorAll(".cell textarea")].find((x) => x.value === "[Rood ..]"); ta.value = "[Groen ..]"; ta.dispatchEvent(new Event("input"));
+      st = await act(`const ta = [...document.querySelectorAll(".cell textarea")].find((x) => x.value === "[Red ..]"); ta.value = "[Green ..]"; ta.dispatchEvent(new Event("input"));
         ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true }));`);
       const t3 = ms(st[0]);
       const tv = await ev("window.__hsTranslateMs");
       console.log(`      Haskell: eerste run ${t1} ms, alles opnieuw ${t2} ms, één cel gewijzigd ${t3} ms (waarvan vertalen ${tv} ms)`);
-      check("haskell_lite.spp: één gewijzigde Haskell-cel", /1 cel[,)]/.test(st[0]) && st.includes("[Groen,Blauw]") && t3 >= 0 && t3 < t1, st.join("\n"));
+      check("haskell_lite.spp: één gewijzigde Haskell-cel", /1 cel[,)]/.test(st[0]) && st.includes("[Green,Blue]") && t3 >= 0 && t3 < t1, st.join("\n"));
     }
     fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n");
     st = await open("notebooks/_browser_test.spp");

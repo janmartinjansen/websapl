@@ -1,23 +1,20 @@
-# Kernbenchmarks (Sapl+)
+# Core benchmarks (Sapl+)
 
-Dezelfde algoritmes als `benchmarks_sapl/`, met één op één (op `fib`/
-`sprimes`/`twice` na, die er geen bij hebben — zie hieronder) — maar hier
-handgeschreven in Sapl+ (`.spp`) i.p.v. plain Sapl (`.cfp`). Het doel is
-een directe voor/na-vergelijking: dezelfde logica, maar met guards,
-lambda's, ZF-expressies en `:`-cons-patronen i.p.v. geneste `if`/`case`-
-ketens. Elk bestand se koptekst legt uit wát er precies leesbaarder werd
-t.o.v. de `benchmarks_sapl/`-tegenhanger.
+The same algorithms as `benchmarks_sapl/`, one for one (except `fib`,
+`sprimes` and `twice`, see below), but written by hand in Sapl+ (`.spp`)
+instead of plain Sapl (`.cfp`). The aim is a direct before/after
+comparison: the same logic, but with guards, lambdas, list comprehensions
+and `:` cons patterns instead of nested `if`/`case` chains. The header of
+each file explains what became more readable compared with its
+`benchmarks_sapl/` counterpart.
 
-Zelf proberen: open een bestand en klik **Preprocess (.spp → .cfp)** —
-dat zet de Sapl+-syntax om naar gewone Sapl en opent het resultaat als
-nieuw `.cfp`-tabblad; vanaf daar werkt **Compileer**/**Compileer & Run**
-zoals altijd. Vergelijk het gegenereerde `.cfp`-tabblad met het
-handgeschreven origineel in `benchmarks_sapl/` om te zien wat de
-pre-processor er precies van maakt.
+Try it: open a file and compile it. The Sapl+ front end first turns the
+Sapl+ syntax into plain Sapl; compare that `.cfp` with the hand-written
+original in `benchmarks_sapl/` to see what the front end makes of it.
 
-## Bestanden
+## Files
 
-| Bestand | Tegenhanger in `benchmarks_sapl/` |
+| File | Counterpart in `benchmarks_sapl/` |
 |---|---|
 | `eval.spp` | `eval.cfp` |
 | `hamming.spp` | `hamming.cfp` |
@@ -25,13 +22,11 @@ pre-processor er precies van maakt.
 | `match.spp` | `match.cfp` |
 | `parsetest.spp` | `parsetest.cfp` |
 | `primes.spp` | `primes.cfp` |
-| `prolog.spp` + `prologlib.spp` | `prolog.cfp` (de Sapl+-versie splitst de parser-combinator-/unificatiebibliotheek in een apart, `#import`ed bestand, `prologlib.spp` — niet apart uitvoerbaar, alleen bruikbaar via `prolog.spp`/`parsetest.spp`) |
+| `prolog.spp` + `prologlib.spp` | `prolog.cfp` (the Sapl+ version puts the parser combinator and unification library in a separate imported file, `prologlib.spp`; it does not run on its own, only through `prolog.spp`/`parsetest.spp`) |
 | `queens.spp` | `queens.cfp` |
 | `sort.spp` | `sort.cfp` |
 
-Geen Sapl+-versie (de plain-Sapl `.cfp` is al zo klein dat sugar niets
-toevoegt): `fib.cfp`, `sprimes.cfp`, `twice.cfp`.
+No Sapl+ version (the plain Sapl `.cfp` is already so small that the
+syntax adds nothing): `fib.cfp`, `sprimes.cfp`, `twice.cfp`.
 
-Volledige taalgids voor de syntax die hier gebruikt wordt:
-`parser_combinators/README.md`, of het kortere overzicht in
-`sapl_plus_demo/README.md`.
+A short tour of the Sapl+ syntax used here: `sapl_plus_demo_en/README.md`.

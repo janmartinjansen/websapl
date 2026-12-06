@@ -1,160 +1,161 @@
 //%% [markdown]
 // # Haskell lite
 //
-// Deze Haskell-cellen gaan door de eigen front-end (*Haskell lite*, in
-// Sapl+): typen met klassen, `deriving`, eigen klassen en instances, records.
-// Overladen functies worden per type gespecialiseerd (geen dictionaries), dus
-// `==` op een `Int` is gewoon een vergelijking. Vertalen en compileren kost
-// zo'n 0,1 s. Een getal zonder type is een `Integer` (zonder grens, zoals in
-// Haskell 98; een `Int`-signatuur is sneller), een getal met een punt
-// een `Double` (een float van de VM, 32 bits: zo precies als Haskells
-// `Float`). Dit draait ook in de browser (WebSapl, zonder server); in de
-// Workbench vertaalt MicroHs wat Haskell lite nog niet kent (zie
+// These Haskell cells go through our own front end (*Haskell lite*, written
+// in Sapl+): types with classes, `deriving`, your own classes and instances,
+// records. Overloaded functions are specialized per type (no dictionaries),
+// so `==` on an `Int` is just a comparison. Translating and compiling takes
+// about 0.1 s. A number without a type is an `Integer` (unbounded, as in
+// Haskell 98; an `Int` signature is faster), a number with a decimal point
+// a `Double` (a float of the VM, 32 bits: as precise as Haskell's `Float`).
+// This also runs in the browser (WebSapl, without a server); in the
+// Workbench, MicroHs translates what Haskell lite does not know yet (see
 // `haskell.spp`).
 //%% [hs]
-// data Kleur = Rood | Groen | Blauw deriving (Show, Eq, Ord, Enum)
+// data Colour = Red | Green | Blue deriving (Show, Eq, Ord, Enum)
 //
-// data Punt = Punt { px :: Int, py :: Int } deriving (Show, Eq, Ord)
+// data Point = Point { px :: Int, py :: Int } deriving (Show, Eq, Ord)
 //
-// afstand :: Punt -> Punt -> Int
-// afstand (Punt a b) (Punt c d) = abs (a - c) + abs (b - d)
+// distance :: Point -> Point -> Int
+// distance (Point a b) (Point c d) = abs (a - c) + abs (b - d)
 //%% [hs]
-// [Rood ..]
+// [Red ..]
 //%% [hs]
-// maximum [Punt 1 2, Punt 3 0, Punt 3 (-1)]
+// maximum [Point 1 2, Point 3 0, Point 3 (-1)]
 //%% [markdown]
-// Records maken, veranderen en als patroon:
+// Records: making them, changing them, and as a pattern:
 //%% [hs]
-// oorsprong = Punt { px = 0, py = 0 }
+// origin = Point { px = 0, py = 0 }
 //
-// spiegel :: Punt -> Punt
-// spiegel p@Punt { px = x } = p { px = negate x }
+// mirror :: Point -> Point
+// mirror p@Point { px = x } = p { px = negate x }
 //%% [hs]
-// (oorsprong { py = 5 }, spiegel (Punt { py = 2, px = 3 }))
+// (origin { py = 5 }, mirror (Point { py = 2, px = 3 }))
 //%% [markdown]
-// Een eigen klasse, met een standaardmethode, en een eigen `Show`:
+// Your own class, with a default method, and your own `Show`:
 //%% [hs]
-// class Vorm a where
-//   oppervlak :: a -> Int
-//   naam :: a -> String
-//   naam _ = "vorm"
+// class Shape a where
+//   area :: a -> Int
+//   name :: a -> String
+//   name _ = "shape"
 //
-// data Vierkant = Vierkant Int
-// data Rechthoek = Rechthoek Int Int
+// data Square = Square Int
+// data Rectangle = Rectangle Int Int
 //
-// instance Vorm Vierkant where
-//   oppervlak (Vierkant z) = z * z
-//   naam _ = "vierkant"
+// instance Shape Square where
+//   area (Square z) = z * z
+//   name _ = "square"
 //
-// instance Vorm Rechthoek where
-//   oppervlak (Rechthoek b h) = b * h
+// instance Shape Rectangle where
+//   area (Rectangle b h) = b * h
 //
-// instance Show Vierkant where
-//   show (Vierkant z) = "vierkant met zijde " ++ show z
+// instance Show Square where
+//   show (Square z) = "square with side " ++ show z
 //
-// beschrijf :: Vorm a => a -> String
-// beschrijf v = naam v ++ ": " ++ show (oppervlak v)
+// describe :: Shape a => a -> String
+// describe v = name v ++ ": " ++ show (area v)
 //%% [hs]
-// (beschrijf (Vierkant 3), beschrijf (Rechthoek 2 5))
+// (describe (Square 3), describe (Rectangle 2 5))
 //%% [hs]
-// [Vierkant 1, Vierkant 2]
+// [Square 1, Square 2]
 //%% [markdown]
-// Een type zonder signatuur wordt afgeleid, met klassen:
+// A type without a signature is inferred, with classes:
 //%% [hs]
-// tel x xs = length (filter (== x) xs)
+// count x xs = length (filter (== x) xs)
 //%% [hs]
-// (tel 'a' "banaan", tel Groen [Rood, Groen, Groen], tel (Punt 0 0) [])
+// (count 'a' "banana", count Green [Red, Green, Green], count (Point 0 0) [])
 //%% [markdown]
-// Rekenen met `Double`:
+// Arithmetic with `Double`:
 //%% [hs]
-// gemiddelde :: [Double] -> Double
-// gemiddelde xs = sum xs / fromIntegral (length xs)
+// average :: [Double] -> Double
+// average xs = sum xs / fromIntegral (length xs)
 //%% [hs]
-// (gemiddelde [1, 2, 3, 4], sqrt 2, pi, round 2.5 :: Int, [0, 0.5 .. 2])
+// (average [1, 2, 3, 4], sqrt 2, pi, round 2.5 :: Int, [0, 0.5 .. 2])
 //%% [markdown]
-// Uit `Data.List` en verwanten (`sort`, `sortOn`, `group`, `intercalate`,
-// `isPrefixOf`, `permutations`, `read`, ...):
+// From `Data.List` and related modules (`sort`, `sortOn`, `group`,
+// `intercalate`, `isPrefixOf`, `permutations`, `read`, ...):
 //%% [hs]
-// woordtelling :: String -> [(String, Int)]
-// woordtelling tekst = sortOn (negate . snd) [(head g, length g) | g <- group (sort (words tekst))]
+// wordCount :: String -> [(String, Int)]
+// wordCount text = sortOn (negate . snd) [(head g, length g) | g <- group (sort (words text))]
 //%% [hs]
-// woordtelling "de kat en de hond en de muis"
+// wordCount "the cat and the dog and the mouse"
 //%% [hs]
 // (intercalate ", " (map show (sort [3, 1, 2])), length (permutations "abcd"), sum (map read (words "1 2 3")) :: Int)
 //%% [markdown]
-// ## Tabellen en plaatjes
+// ## Tables and pictures
 //
-// Een cel met een waarde van type `Display` wordt een tabel, Markdown of een
-// plaatje, zoals `D.table` en `D.lineChart` in Sapl-cellen: `table koppen
-// rijen` (rijen van strings), `markdown`, `text`, `bar` en `lineChart` (een
-// lijst getallen), `plot` (punten `(x, y)`), `picture` met vormen (`disc`,
-// `circle`, `rect`, `filledRect`, `line`, `polygon`, `textAt`, met een kleur
-// als `red` of `blue`; x en y van -1 tot 1) en `column` (onder elkaar).
+// A cell with a value of type `Display` becomes a table, Markdown or a
+// picture, like `D.table` and `D.lineChart` in Sapl cells: `table headers
+// rows` (rows of strings), `markdown`, `text`, `bar` and `lineChart` (a list
+// of numbers), `plot` (points `(x, y)`), `picture` with shapes (`disc`,
+// `circle`, `rect`, `filledRect`, `line`, `polygon`, `textAt`, with a colour
+// such as `red` or `blue`; x and y from -1 to 1) and `column` (one below the
+// other).
 //%% [hs]
-// table ["woord", "aantal"] [[w, show n] | (w, n) <- woordtelling "de kat en de hond en de muis"]
+// table ["word", "count"] [[w, show n] | (w, n) <- wordCount "the cat and the dog and the mouse"]
 //%% [hs]
-// bar (map snd (woordtelling "de kat en de hond en de muis"))
+// bar (map snd (wordCount "the cat and the dog and the mouse"))
 //%% [hs]
 // plot [(x, sin x * exp (-x / 5)) | x <- [0, 0.1 .. 12]]
 //%% [hs]
 // picture ([disc yellow (0, 0) 0.6, disc black (-0.2, 0.2) 0.08, disc black (0.2, 0.2) 0.08]
 //          ++ [line red [(x, 1.5 * x * x - 0.35) | x <- [-0.35, -0.3 .. 0.35]]])
 //%% [markdown]
-// ## Data.Map en Data.Set
+// ## Data.Map and Data.Set
 //
-// `import qualified Data.Map as M` (of `Data.Map.Strict`, `Data.Set`) met de
-// gebruikelijke functies: `M.fromList`, `M.fromListWith`, `M.insertWith`,
-// `M.lookup`, `M.!`, `M.toList`, `M.foldrWithKey`, `M.unionWith`, ... Een
-// gebalanceerde boom, in Haskell lite zelf geschreven.
+// `import qualified Data.Map as M` (or `Data.Map.Strict`, `Data.Set`) with the
+// usual functions: `M.fromList`, `M.fromListWith`, `M.insertWith`,
+// `M.lookup`, `M.!`, `M.toList`, `M.foldrWithKey`, `M.unionWith`, ... A
+// balanced tree, written in Haskell lite itself.
 //%% [hs]
 // import qualified Data.Map as M
 // import qualified Data.Set as S
 //
-// klinkers :: String -> M.Map Char Int
-// klinkers t = M.fromListWith (+) [(c, 1) | c <- t, c `elem` "aeiou"]
+// vowels :: String -> M.Map Char Int
+// vowels t = M.fromListWith (+) [(c, 1) | c <- t, c `elem` "aeiou"]
 //%% [hs]
-// klinkers "de kat en de hond en de muis"
+// vowels "the cat and the dog and the mouse"
 //%% [hs]
-// bar (M.elems (klinkers "de kat en de hond en de muis"))
+// bar (M.elems (vowels "the cat and the dog and the mouse"))
 //%% [hs]
 // S.toList (S.map (`mod` 7) (S.fromList [1 .. 20 :: Int]))
 //%% [markdown]
 // ## Functor, Applicative, Monad
 //
-// `do` werkt in elke monade: `Maybe`, lijsten, `Either e`, `IO` en eigen
-// monaden (met instances van `Functor`, `Applicative` en `Monad`). `mapM`,
-// `forM_`, `when`, `foldM`, `<$>`, `<*>`, ... werken in elke monade (over
-// lijsten). Een cel die met `do` begint en geen `IO` is, wordt afgedrukt.
+// `do` works in every monad: `Maybe`, lists, `Either e`, `IO` and your own
+// monads (with instances of `Functor`, `Applicative` and `Monad`). `mapM`,
+// `forM_`, `when`, `foldM`, `<$>`, `<*>`, ... work in every monad (over
+// lists). A cell that starts with `do` and is not `IO` is printed.
 //%% [hs]
-// veiligDelen :: Int -> Int -> Maybe Int
-// veiligDelen _ 0 = Nothing
-// veiligDelen a b = Just (a `div` b)
+// safeDiv :: Int -> Int -> Maybe Int
+// safeDiv _ 0 = Nothing
+// safeDiv a b = Just (a `div` b)
 //
-// data Stapel s a = Stapel (s -> (a, s))
+// data Stack s a = Stack (s -> (a, s))
 //
-// draai :: Stapel s a -> s -> (a, s)
-// draai (Stapel f) s = f s
+// runStack :: Stack s a -> s -> (a, s)
+// runStack (Stack f) s = f s
 //
-// instance Functor (Stapel s) where
-//   fmap f (Stapel g) = Stapel (\s -> let (a, s2) = g s in (f a, s2))
+// instance Functor (Stack s) where
+//   fmap f (Stack g) = Stack (\s -> let (a, s2) = g s in (f a, s2))
 //
-// instance Applicative (Stapel s) where
-//   pure a = Stapel (\s -> (a, s))
-//   Stapel f <*> Stapel g = Stapel (\s -> let (h, s2) = f s
-//                                             (a, s3) = g s2 in (h a, s3))
+// instance Applicative (Stack s) where
+//   pure a = Stack (\s -> (a, s))
+//   Stack f <*> Stack g = Stack (\s -> let (h, s2) = f s
+//                                          (a, s3) = g s2 in (h a, s3))
 //
-// instance Monad (Stapel s) where
-//   Stapel g >>= k = Stapel (\s -> let (a, s2) = g s in draai (k a) s2)
+// instance Monad (Stack s) where
+//   Stack g >>= k = Stack (\s -> let (a, s2) = g s in runStack (k a) s2)
 //
-// duw :: a -> Stapel [a] ()
-// duw x = Stapel (\s -> ((), x : s))
+// push :: a -> Stack [a] ()
+// push x = Stack (\s -> ((), x : s))
 //
-// pak :: Stapel [a] a
-// pak = Stapel (\(x : s) -> (x, s))
+// pop :: Stack [a] a
+// pop = Stack (\(x : s) -> (x, s))
 //%% [hs]
 // do
-//   a <- veiligDelen 100 5
-//   b <- veiligDelen a 2
+//   a <- safeDiv 100 5
+//   b <- safeDiv a 2
 //   return (a + b)
 //%% [hs]
 // do
@@ -162,6 +163,6 @@
 //   y <- "ab"
 //   return (x, y)
 //%% [hs]
-// draai (do { mapM_ duw [1, 2, 3]; a <- pak; b <- pak; duw (a * b); pak }) []
+// runStack (do { mapM_ push [1, 2, 3]; a <- pop; b <- pop; push (a * b); pop }) []
 //%% [hs]
-// mapM (\x -> veiligDelen 60 x) [1, 2, 3]
+// mapM (\x -> safeDiv 60 x) [1, 2, 3]
