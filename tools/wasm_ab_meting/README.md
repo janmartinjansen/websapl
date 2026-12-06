@@ -1,7 +1,7 @@
 # Warme A/B-meting van de VM-wasm (WebSapl)
 
 De client is de belangrijkste doelgroep van Sapl. Meet een VM-wijziging
-(dispatch, instructies, bodies) dus niet alleen native (`vm/tools/ab_meting.py`),
+(dispatch, instructies, bodies) dus niet alleen native (`vm/tools/ab_measure.py`),
 maar ook op de wasm van WebSapl, en dan **warm**. Native winst zegt niets over
 wasm: native is de dispatch musttail (een functie per instructie), WebSapl
 gebruikt de switch-vorm (één grote `runLoop`), en V8 compileert die heel

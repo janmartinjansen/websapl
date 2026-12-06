@@ -17,7 +17,7 @@ V=vm/variant/websapl.h; [ -f $V ] || V=vm/variant/runswitch.h
 em++ -O3 -fwasm-exceptions -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sMODULARIZE=1 \
      -sEXPORT_NAME=createJMVMModule \
      -sEXPORTED_RUNTIME_METHODS='["FS","callMain","stringToUTF8","UTF8ToString","ccall","cwrap"]' \
-     -lidbfs.js -include $V vm/parser.cpp vm/parser_geen_tekst.cpp vm/main_run.cpp \
+     -lidbfs.js -include $V vm/parser.cpp vm/parser_no_text.cpp vm/main_run.cpp \
      -o "$W/wasm_$N/jmvm.js" 2> "$W/wasm_$N/bouw.log" || { cat "$W/wasm_$N/bouw.log" >&2; exit 1; }
 if cmp -s "$W/wasm_$N/jmvm.wasm" websapl/engine/jmvm.wasm; then
   echo "wasm_$N: gelijk aan websapl/engine/jmvm.wasm van $C"
