@@ -41,7 +41,7 @@ const { call, init, repo } = require("./worker_harness.js");
     out.push(r.success ? String(r.output).split("\n")[0] : `fout: ${r.error}`);
   }
   const want = ["defined: f", "defined: big", "42", "43", "imported: L",
-    "fout: de REPL-engine stopte (bv. 1 / 0); de sessie is opnieuw opgebouwd (5 eerdere regels opnieuw uitgevoerd, resN opnieuw berekend)",
+    "fout: the REPL engine stopped (e.g. 1 / 0); the session was rebuilt (5 earlier lines run again, resN computed again)",
     "43", "42", "6", "10", "undone", "43"];
   const okTrap = JSON.stringify(out) === JSON.stringify(want);
   console.log(`${okTrap ? "ok  " : "FOUT"}  rs sessie overleeft een wasm-trap`);
@@ -56,7 +56,7 @@ const { call, init, repo } = require("./worker_harness.js");
     const r = await call({ type: "RSAPL_EVAL", line });
     outT.push(r.success ? String(r.output).split("\n")[0] : `fout: ${r.error}`);
   }
-  const okT = outT[0].startsWith("language: tinyLang") && outT[1] === "defined" && /^fout: de REPL-engine stopte/.test(outT[2]) && outT[3] === "9";
+  const okT = outT[0].startsWith("language: tinyLang") && outT[1] === "defined" && /^fout: the REPL engine stopped/.test(outT[2]) && outT[3] === "9";
   console.log(`${okT ? "ok  " : "FOUT"}  rs taalmodus overleeft een wasm-trap`);
   if (!okT) { fail = 1; console.log(outT.join("\n")); }
   process.exit(fail);

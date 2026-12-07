@@ -1373,7 +1373,7 @@ dialog.itasks-window::backdrop {
       return d;
     });
     const pt = Array.isArray(attrs.value) && attrs.value.length === 2 ? attrs.value.map(Number) : null;
-    wrap._info.textContent = pt ? `Geselecteerd: [${pt[0]}, ${pt[1]}]` : "Klik op een vak op de kaart";
+    wrap._info.textContent = pt ? `Selected: [${pt[0]}, ${pt[1]}]` : "Click a square on the map";
     wrap._cells.forEach((b) => {
       const x = Number(b.dataset.x);
       const y = Number(b.dataset.y);

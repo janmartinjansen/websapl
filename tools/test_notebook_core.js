@@ -54,7 +54,7 @@ check("nb-invoer", gen.input, "@@mode any\n@@defsall\n@@def 0\nf x = x\n@@expr 1
 check("nb-invoer van boven naar beneden", nb.generateNbInput(nb.parseNotebook("//%%\n1\n"), undefined, "top").input, "@@mode top\n@@expr 0 1\n1\n");
 {
   const p = nb.parseNbOutput("@@deferror 0 onbekende naam x\n@@deferror -1 kapot\n@@begin 1\n@@value\n2\n@@end 1\n@@nbdone\n");
-  check("nb-uitvoer", [p.defErrors[0], p.cells[1].blocks[0].content, p.done, p.error], ["onbekende naam x", "2", true, "uitvoerlaag: kapot"]);
+  check("nb-uitvoer", [p.defErrors[0], p.cells[1].blocks[0].content, p.done, p.error], ["onbekende naam x", "2", true, "output layer: kapot"]);
 }
 check("typewaarschuwingen", nb.parseNbOutput("@@typewarn 2 f: kan niet unificeren: Num met Str\n@@nbdone\n").typeWarnings, { 2: ["f: kan niet unificeren: Num met Str"] });
 check("instellingen", [nb.parseSettings("//%% [instellingen] volgorde=boven-naar-beneden\n//%%\n1\n").order, nb.parseSettings("//%%\n1\n").order], ["top", "any"]);
@@ -109,7 +109,7 @@ check("code=verborgen in de instellingen", [nb.parseSettings("//%% [instellingen
   check("stijl en banner heen en terug", nb.serializeNotebook(nb.parseNotebook(t), st).split("\n").slice(0, 2),
     ["//%% [instellingen] code=verborgen stijl=top2026/stijl.css", "//%% [banner] TOP Software | Jan Martin Jansen | {dia} / {n}"]);
 }
-check("cellSummary", [nb.cellSummary(folded[0]), nb.cellSummary(folded[2])], ["f, g (2 regels)", "f 1"]);
+check("cellSummary", [nb.cellSummary(folded[0]), nb.cellSummary(folded[2])], ["f, g (2 lines)", "f 1"]);
 
 // 7. Afhankelijkheden.
 const dep = nb.parseNotebook([
@@ -200,12 +200,12 @@ check("geen =:-tip bij een constructor met letterlijke waarden", nb.cafHintNames
   check("hs: expressie", nb.hsCellKind("map f [1 .. 3]"), "expr");
   check("hs: let-expressie is geen definitie", nb.hsCellKind("let y = 3 in y + 1"), "expr");
   check("hs: vergelijking is geen definitie", nb.hsCellKind("x == 1"), "expr");
-  check("hs: IO-actie", nb.hsCellKind("mapM_ print [1, 2]"), "actie");
+  check("hs: IO-actie", nb.hsCellKind("mapM_ print [1, 2]"), "action");
   const cells = [hs("import Data.List (sort)\nf x = x * 2"), { kind: "markdown", source: "x" }, hs("f 3"), hs("putStrLn \"hoi\""), hs("g 1")];
   const p = nb.hsProgram(cells);
   check("hs: import bovenaan, na de modulekop", p.source.split("\n").slice(0, 2), ["module Nb where", "import Data.List (sort)"]);
   check("hs: comprehensie is geen guard", ["table [\"a\"] [[show x] | x <- [1..3]]", "plot [(x, x) | x <- [0, 0.5 .. 2]]", "f [x] | x > 0 = 1", "f [] = 0", "g x | x > 0 = \"a|b\"", "putStrLn \"a = b\"", "jan { leeftijd = 41 }", "f p = p { px = 1 }", "Punt { px = 1, py = 2 }"].map(nb.hsCellKind),
-    ["expr", "expr", "def", "def", "def", "actie", "expr", "def", "expr"]);
+    ["expr", "expr", "def", "def", "def", "action", "expr", "def", "expr"]);
   check("hs: Display als blokken", nb.hsBlocks("voor\n@@table\na\tb\n1\t2\n@@/\nna\n@@graphics\nGraphDisc 1 0 0 1 1 \n@@/"),
     [{ kind: "print", content: "voor" }, { kind: "table", content: "a\tb\n1\t2" }, { kind: "print", content: "na" }, { kind: "graphics", content: "GraphDisc 1 0 0 1 1 " }]);
   check("hs: gewone tekst geen blokken", nb.hsBlocks("6\nhoi"), null);

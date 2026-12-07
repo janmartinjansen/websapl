@@ -28,7 +28,7 @@ const SCRIPT = (n) => `(async () => {
   $("run").click();
   await new Promise((r) => setTimeout(r, 300));
   for (let i = 0; i < 600 && $("run").disabled; i++) await new Promise((r) => setTimeout(r, 200));
-  return { ...window.sapl2wasmLaatste, verdict: $("verdict").innerText };
+  return { ...window.sapl2wasmLast, verdict: $("verdict").innerText };
 })()`;
 
 (async () => {
@@ -55,7 +55,7 @@ const SCRIPT = (n) => `(async () => {
       const v = r.result && r.result.result && r.result.result.value;
       if (!v) { check(n, false, JSON.stringify(r).slice(0, 300)); continue; }
       // de hele uitvoer gelijk aan die van de JMVM, niet alleen res:
-      const d = v.direct, e = v.eigen;
+      const d = v.direct, e = v.own;
       if (d.ok && d.same) door++;
       const okD = (d.ok && d.same) || (d.stack && !MOET_DOOR.includes(n));
       const okE = e.ok && e.same;

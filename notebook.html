@@ -1,20 +1,18 @@
 <!DOCTYPE html>
-<html lang="nl" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sapl-notebook</title>
+  <title>Sapl notebook</title>
   <script>
     try { document.documentElement.setAttribute("data-theme", localStorage.getItem("websapl_theme") || "dark"); } catch (_) {}
   </script>
   <!--
-    Sapl-notebook (26 september 2026). Ontwerp:
-    docs/2026-09-25_notebook_en_bibliotheken_plan.md, deel 3. De logica
-    (cellen, programma genereren, uitvoer lezen) staat in
-    js/notebook_core.js; de uitvoerlaag aan Sapl-kant in
-    lib/notebook_glue.cfp; de engine is de notebookmodus van de REPL in Sapl
-    (`:nb`, repl_sapl/mini_repl.spp, docs/2026-10-08_notebook_in_sapl_plan.md):
-    NB_RUN in engine/worker.js, of /api/notebook/nb in de Workbench.
+    The Sapl notebook. The logic (cells, generating the program, reading the
+    output) is in js/notebook_core.js; the output layer on the Sapl side in
+    lib/notebook_glue.cfp. The engine is the notebook mode of the REPL in Sapl
+    (`:nb`, repl_sapl/mini_repl.spp): NB_RUN in engine/worker.js, or
+    /api/notebook/nb in the local Workbench.
   -->
   <style>
     :root {
@@ -46,8 +44,6 @@
     }
     button:hover, label.btn:hover { background: var(--bg-hover); }
     label.chk { font-size: 13px; color: var(--text-2); display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
-    a.help-link { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin-left: -4px; border-radius: 50%; border: 1px solid var(--border); color: var(--text-2); font-size: 12px; text-decoration: none; }
-    a.help-link:hover { color: var(--text); border-color: var(--text-2); }
     button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
     button:disabled { opacity: .5; cursor: default; }
     .status { font-size: 12px; color: var(--muted); min-width: 110px; text-align: right; }
@@ -67,7 +63,7 @@
     }
     textarea:focus { border-color: var(--accent); }
     .md-view { padding: 4px 10px; cursor: text; }
-    .md-view:empty::before { content: "Lege tekstcel (dubbelklik om te bewerken)"; color: var(--muted); }
+    .md-view:empty::before { content: "Empty text cell (double-click to edit)"; color: var(--muted); }
     .md-view h1 { font-size: 24px; margin: 6px 0 8px; } .md-view h2 { font-size: 19px; margin: 6px 0; }
     .md-view code { font-family: var(--font-mono); font-size: 13px; background: var(--bg-code); padding: 1px 4px; border-radius: 4px; }
     .md-view p { margin: 6px 0; }
@@ -148,9 +144,9 @@
     .help { color: var(--muted); font-size: 12px; margin: 30px 0 0 64px; }
     .help code { font-family: var(--font-mono); }
     input[type=file] { display: none; }
-    /* Presentatiemodus (30 oktober 2026): hetzelfde notebook, één dia per
-       scherm (een dia begint bij een tekstcel met een kop # of ##, zie
-       slideStarts in js/notebook_core.js). De sessie blijft dezelfde. */
+    /* Present mode: the same notebook, one slide per screen (a slide starts
+       at a text cell with a heading # or ##, see slideStarts in
+       js/notebook_core.js). The session stays the same. */
     .present-bar { display: none; }
     body.present header, body.present .add-row, body.present .help,
     body.present .gutter, body.present .cell-tools, body.present .cell.off-slide { display: none; }
@@ -177,10 +173,11 @@
     }
     body.present .present-bar:hover { opacity: 1; }
     .present-bar button { padding: 4px 10px; }
-    /* De banner onderaan (15 november 2026): `//%% [banner] links | midden | rechts`
-       in het notebook, {dia} en {n} voor het dianummer; niet op de eerste dia.
-       Een eigen stijl (`stijl=pad.css` in de instellingen) kan hem opmaken via
-       .present-banner en de variabelen --banner-bg / --banner-fg / --banner-line. */
+    /* The banner at the bottom: `//%% [banner] left | middle | right` in the
+       notebook, {dia} and {n} for the slide number; not on the first slide.
+       A style sheet of its own (`stijl=path.css` in the settings) can style it
+       through .present-banner and the variables --banner-bg / --banner-fg /
+       --banner-line. */
     .present-banner { display: none; }
     body.present.has-banner:not(.first-slide) .present-banner {
       display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
@@ -202,25 +199,20 @@
   <div class="wrap">
     <header>
       <div class="brand"><a href="index.html">WebSapl ›</a> Notebook <span class="name" id="nb-name"></span></div>
-      <button class="primary" id="btn-run" disabled>▶ Alles uitvoeren</button>
-      <select id="sel-example" title="Voorbeeld openen">
-        <option value="">Voorbeeld…</option>
-        <option value="notebooks/kennismaking.spp">Kennismaking</option>
-        <option value="notebooks/data_verkennen.spp">Data verkennen</option>
-        <option value="notebooks/formulieren.spp">Formulieren</option>
-        <option value="notebooks/interactief.spp">Interactieve cellen</option>
-        <option value="notebooks/lui_rekenen.spp">Lui rekenen zichtbaar</option>
-        <option value="notebooks/taal_bouwen.spp">Een eigen taal bouwen</option>
-        <option value="notebooks/waarden_bewaren.spp">Waarden bewaren</option>
-        <option value="notebooks/vm_metingen.spp">Metingen aan VM en compiler</option>
-        <option value="notebooks/wasm_snelheid.spp">WebAssembly: snelheid en diepe recursie</option>
-        <option value="notebooks/wasm_simulatie.spp">WebAssembly: interactieve 2D-simulatie</option>
-        <option value="notebooks/wasm_auto_animatie.spp">WebAssembly: auto-animatie (JMVM → Wasm)</option>
-        <option value="notebooks/haskell_lite.spp">Haskell lite</option>
-        <option value="notebooks/haskell_course.spp">Haskell lite: a small course (English)</option>
-        <option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells (English)</option>
-        <option value="notebooks/haskell_libraries.spp">Haskell lite: time, randomness and arrays (English)</option>
-        <optgroup label="TOP: tasks (English)">
+      <button class="primary" id="btn-run" disabled>▶ Run all</button>
+      <select id="sel-example" title="Open notebook">
+        <option value="">Notebooks…</option>
+        <option value="notebooks/examples_en.spp">Interactive Examples (Tour)</option>
+        <option value="notebooks/wasm_speed_en.spp">WebAssembly: Speed &amp; Deep Recursion</option>
+        <option value="notebooks/wasm_simulation_en.spp">WebAssembly: Interactive 2D Simulation</option>
+        <option value="notebooks/wasm_auto_animation_en.spp">WebAssembly: Auto-Switch Animation (JMVM → Wasm)</option>
+        <optgroup label="Haskell">
+          <option value="notebooks/haskell_lite.spp">Haskell lite</option>
+          <option value="notebooks/haskell_course.spp">Haskell lite: a small course</option>
+          <option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells</option>
+          <option value="notebooks/haskell_libraries.spp">Haskell lite: time, randomness and arrays</option>
+        </optgroup>
+        <optgroup label="TOP: tasks">
           <option value="notebooks/task/index.spp">Overview of the TOP demos</option>
           <option value="notebooks/task/itasks_basics.spp">iTasks examples: one user</option>
           <option value="notebooks/task/itasks_multiuser.spp">iTasks examples: several users</option>
@@ -233,83 +225,79 @@
           <option value="notebooks/task/location.spp">Where a task runs</option>
         </optgroup>
         <optgroup label="iTasks UI (experiment)">
-          <option value="notebooks/itasks_ui/index.spp">Overzicht: iTasks UI-generatie</option>
-          <option value="notebooks/itasks_ui/01_editors_en_validatie.spp">1. Editors, EditState &amp; validatie</option>
-          <option value="notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp">2. Somtypen, lijsten &amp; recursieve boom</option>
+          <option value="notebooks/itasks_ui/index.spp">Overview: iTasks UI generation</option>
+          <option value="notebooks/itasks_ui/01_editors_en_validatie.spp">1. Editors, EditState &amp; validation</option>
+          <option value="notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp">2. Sum types, lists &amp; recursive tree</option>
           <option value="notebooks/itasks_ui/03_overrides_en_custom_widgets.spp">3. Overrides (gEditor{|Date|}) &amp; custom widgets</option>
-          <option value="notebooks/itasks_ui/04_layout_en_diff_inspector.spp">4. Layout-DSL, tabs &amp; UIChange-inspector</option>
-          <option value="notebooks/itasks_ui/05_openstreetmap_en_formulier.spp">5. OpenStreetMap (Leaflet) &amp; formulier</option>
-          <option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR-meldkamer, split + OSM)</option>
+          <option value="notebooks/itasks_ui/04_layout_en_diff_inspector.spp">4. Layout DSL, tabs &amp; UIChange inspector</option>
+          <option value="notebooks/itasks_ui/05_openstreetmap_en_formulier.spp">5. OpenStreetMap (Leaflet) &amp; form</option>
+          <option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR command center)</option>
         </optgroup>
-        <optgroup label="Presentaties">
-          <option value="top2026/presentatie.spp">TOP Software, 26 November 2026 (English, in progress)</option>
-          <option value="notebookdemo/presentatie.spp">Notebooks: the Killer App (English)</option>
-          <option value="afscheid/presentatie.spp">From Proof-of-Concept to Applications (English)</option>
-          <option value="topdemo/presentatie.spp">TOP Software-demo</option>
+        <optgroup label="Presentations">
+          <option value="top2026/presentatie.spp">TOP Software 2026 Presentation</option>
+          <option value="notebookdemo/presentatie.spp">Notebooks: the Killer App</option>
+          <option value="afscheid/presentatie.spp">From Proof-of-Concept to Applications</option>
         </optgroup>
       </select>
-      <label class="btn" title="Een .spp-notebook openen">Openen<input type="file" id="file-open" accept=".spp,.txt" /></label>
-      <button id="btn-save" title="Opslaan als .spp">Opslaan</button>
-      <select id="sel-engine" title="Uitvoeringsmotor voor notebookcellen (JMVM of gecompileerd WebAssembly)">
+      <label class="btn" title="Open a .spp notebook">Open<input type="file" id="file-open" accept=".spp,.txt" /></label>
+      <button id="btn-save" title="Save as .spp">Save</button>
+      <select id="sel-engine" title="Execution engine for code cells (JMVM or compiled WebAssembly)">
         <option value="jmvm">Engine: JMVM</option>
         <option value="r2w">Engine: Wasm (r2w)</option>
-        <option value="auto">Engine: Auto (JMVM + Wasm per cel)</option>
+        <option value="auto">Engine: Auto (JMVM + Wasm per cell)</option>
       </select>
-      <select id="sel-order" title="Mag een cel een definitie uit een latere cel gebruiken? (wordt in het notebook bewaard)">
-        <option value="any">in elke volgorde</option>
-        <option value="top">van boven naar beneden</option>
+      <select id="sel-order" title="May a cell use a definition from a later cell? (saved in the notebook)">
+        <option value="any">any order</option>
+        <option value="top">top to bottom</option>
       </select>
-      <label class="chk" title="Uitgerekende =:-waarden en het model van interactieve cellen bewaren en bij een volgende sessie terugzetten, zolang hun cellen niet veranderen (wordt in het notebook bewaard)"><input type="checkbox" id="chk-values" checked /> waarden bewaren</label>
-      <a class="help-link" href="ide.html?file=docs/waarden_bewaren.md" target="_blank" title="Gebruiksaanwijzing: waarden bewaren">?</a>
-      <label class="chk" title="Alle codecellen verbergen zodat alleen tekst, formulieren en uitvoer zichtbaar zijn (wordt in het notebook bewaard)"><input type="checkbox" id="chk-hide-code" /> code verbergen</label>
-      <button id="btn-present" title="Presenteren: één dia per scherm; een dia begint bij een tekstcel met een kop # of ## (toets P; Esc terug)">Presenteren</button>
-      <span class="status" id="status">engine laden…</span>
+      <label class="chk" title="Save evaluated =: values and the model of interactive cells, and restore them in a later session as long as their cells do not change (saved in the notebook)"><input type="checkbox" id="chk-values" checked /> save values</label>
+      <label class="chk" title="Hide all code cells so only text, forms and output remain visible (saved in the notebook)"><input type="checkbox" id="chk-hide-code" /> hide code</label>
+      <button id="btn-present" title="Present: one slide per screen; a slide starts at a text cell with a heading # or ## (key P; Esc to return)">Present</button>
+      <span class="status" id="status">loading engine…</span>
     </header>
     <div id="banner" class="banner" hidden></div>
-    <button type="button" id="appmode-back" class="appmode-back" title="Schakel terug naar notebook-weergave">← Notebook</button>
+    <button type="button" id="appmode-back" class="appmode-back" title="Switch back to the notebook view">← Notebook</button>
     <div class="present-banner" id="present-banner"><span class="pb-l"></span><span class="pb-m"></span><span class="pb-r"></span></div>
     <div class="present-bar">
       <span class="pstatus" id="present-status"></span>
-      <button id="btn-present-prev" title="Vorige dia (PageUp, ←)">‹</button>
+      <button id="btn-present-prev" title="Previous slide (PageUp, ←)">‹</button>
       <span class="count" id="present-count"></span>
-      <button id="btn-present-next" title="Volgende dia (PageDown, spatie, →)">›</button>
-      <button id="btn-present-code" title="De code van deze dia tonen of verbergen (C)">code</button>
-      <button id="btn-present-run" title="Alles uitvoeren (Ctrl/⌘+Enter)">▶</button>
-      <button id="btn-present-theme" title="Licht of donker (T)">◐</button>
-      <button id="btn-present-full" title="Volledig scherm (F)">⛶</button>
-      <button id="btn-present-exit" title="Terug naar het notebook (Esc)">✕</button>
+      <button id="btn-present-next" title="Next slide (PageDown, space, →)">›</button>
+      <button id="btn-present-code" title="Show or hide the code on this slide (C)">code</button>
+      <button id="btn-present-run" title="Run all (Ctrl/⌘+Enter)">▶</button>
+      <button id="btn-present-theme" title="Light or dark theme (T)">◐</button>
+      <button id="btn-present-full" title="Full screen (F)">⛶</button>
+      <button id="btn-present-exit" title="Return to the notebook view (Esc)">✕</button>
     </div>
     <div id="cells"></div>
     <div class="add-row">
       <button id="btn-add-code">+ Code</button>
-      <button id="btn-add-md">+ Tekst</button>
-      <button id="btn-add-lc" title="Lambda-calculus via lc_repl">+ λ</button>
-      <button id="btn-add-hs" title="Haskell (Haskell lite, vertaald naar de JMVM; in de Workbench ook via MicroHs)">+ Haskell</button>
-      <button id="btn-add-type" title="Typen van expressies">+ Type</button>
+      <button id="btn-add-md">+ Markdown</button>
+      <button id="btn-add-lc" title="Lambda calculus through lc_repl (local Workbench only)" hidden>+ λ</button>
+      <button id="btn-add-hs" title="Haskell (Haskell lite, translated to the JMVM)">+ Haskell</button>
+      <button id="btn-add-type" title="Types of expressions">+ Type</button>
     </div>
     <p class="help">
-      Een codecel bevat definities óf één expressie. Beschikbaar zonder import:
+      A code cell contains definitions or a single expression. Available without import:
       stdlib, <code>showVal</code>, <code>D</code> (<code>lib/display.spp</code>: <code>D.table</code>,
       <code>D.bar</code>, <code>D.lineChart</code>, <code>D.picture</code>, <code>D.text</code>,
-      <code>D.markdown</code>) en <code>G</code> (<code>grafisch/graphics.cfp</code>).
-      Meer via bijvoorbeeld <code>import "lib/list.spp" as L</code> of
-      <code>import "lib/text.spp" as T</code>. Shift+Enter voert een cel uit
-      (met de cellen die ervan afhangen), Ctrl/⌘+Enter alles. Grijze uitvoer is
-      verouderd. Een λ-cel is pure lambda-calculus (<code>lc_repl</code>, bv.
-      <code>:nf</code>, <code>:seval</code>, <code>:blc</code>); een type-cel
-      toont per regel het type van een expressie. Een Haskell-cel bevat
-      Haskell-definities óf één expressie; alle Haskell-cellen samen zijn één
-      module (Haskell lite: typen met klassen, een getal zonder type is een
-      <code>Integer</code>, zonder grens; met een <code>Int</code>-signatuur is het sneller; in de Workbench vertaalt MicroHs wat Haskell lite nog
-      niet kent; een waarde van type <code>Display</code>, zoals
-      <code>table</code>, <code>bar</code>, <code>plot</code> of
-      <code>picture</code>, wordt een tabel of plaatje; zie de
-      <a href="factsheets/haskell_lite.html" target="_blank">gids</a>, in het Engels). Een cel mag een definitie uit
-      een latere cel gebruiken ("in elke volgorde"), tenzij je de volgorde op
-      "van boven naar beneden" zet; een fout blijft bij haar cel, de cellen
-      die ervan afhangen worden overgeslagen. <b>Presenteren</b> (of de toets
-      P) toont één dia per scherm: een dia begint bij een tekstcel met een kop
-      <code>#</code> of <code>##</code>; C toont de code van de dia, Esc gaat terug.
+      <code>D.markdown</code>) and <code>G</code> (<code>grafisch/graphics.cfp</code>).
+      More through, for example, <code>import "lib/list.spp" as L</code> or
+      <code>import "lib/text.spp" as T</code>. Shift+Enter runs a cell (with the
+      cells that depend on it), Ctrl/⌘+Enter runs all. Grey output is out of date.
+      A type cell shows the type of the expression on each line. A Haskell cell
+      contains Haskell definitions or a single expression; all Haskell cells
+      together form one module (Haskell lite: types with classes; a number without
+      a type is an <code>Integer</code>, without bound, and an <code>Int</code>
+      signature makes it faster; a value of type <code>Display</code>, such as
+      <code>table</code>, <code>bar</code>, <code>plot</code> or <code>picture</code>,
+      becomes a table or a picture; see the
+      <a href="factsheets/haskell_lite.html" target="_blank">Haskell lite guide</a>).
+      A cell may use a definition from a later cell ("any order"), unless you set
+      the order to "top to bottom"; an error stays with its cell, and the cells that
+      depend on it are skipped. <b>Present</b> (or the key P) shows one slide per
+      screen: a slide starts at a text cell with a heading <code>#</code> or
+      <code>##</code>; C shows the code of the slide, Esc returns.
     </p>
   </div>
 
@@ -321,11 +309,10 @@
   <script>
   (function () {
     const NB = window.SaplNotebook;
-    const IS_EN = new URLSearchParams(location.search).get("lang") === "en";
-    // ?engine=server: in de Workbench (workbench/server.js serveert deze
-    // pagina onder /websapl/). Dan draaien de notebookmodus (een eigen
-    // ./rs-driver-proces) en lc_repl native via /api/notebook/*, met de
-    // repo-root als werkmap, en gaan openen en opslaan naar echte bestanden.
+        // ?engine=server: in the local Workbench (workbench/server.js serves this
+    // page under /websapl/). The notebook mode (an ./rs-driver process of its
+    // own) and lc_repl then run natively through /api/notebook/*, with the
+    // repository root as working folder, and open and save use real files.
     const SERVER = new URLSearchParams(location.search).get("engine") === "server";
     // auto: per cel JMVM of Wasm (docs/2026-11-28_per_cel_jmvm_wasm_plan.md)
     const ENGINES = ["jmvm", "r2w", "auto"];
@@ -334,117 +321,16 @@
     const TIMEOUT_MS = 30000;
     const el = (id) => document.getElementById(id);
 
-    function applyEnglishMode() {
-      if (!IS_EN) return;
-      document.documentElement.lang = "en";
-      document.title = "Sapl Notebook";
-      const setLabelText = (lbl, txt) => {
-        if (!lbl) return;
-        for (const n of lbl.childNodes) {
-          if (n.nodeType === 3) { n.textContent = txt; return; }
-        }
-      };
-      el("btn-run").textContent = "▶ Run all";
-      const sel = el("sel-example");
-      sel.title = "Open notebook";
-      sel.innerHTML = [
-        '<option value="">Notebooks\u2026</option>',
-        '<option value="notebooks/examples_en.spp">Interactive Examples (Tour)</option>',
-        '<option value="notebooks/wasm_speed_en.spp">WebAssembly: Speed &amp; Deep Recursion</option>',
-        '<option value="notebooks/wasm_simulation_en.spp">WebAssembly: Interactive 2D Simulation</option>',
-        '<option value="notebooks/wasm_auto_animation_en.spp">WebAssembly: Auto-Switch Animation (JMVM \u2192 Wasm)</option>',
-        '<optgroup label="Haskell">',
-        '<option value="notebooks/haskell_course.spp">Haskell lite: a small course</option>',
-        '<option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells</option>',
-        '<option value="notebooks/haskell_libraries.spp">Haskell lite: time, randomness and arrays</option>',
-        '</optgroup>',
-        '<optgroup label="TOP: tasks">',
-        '<option value="notebooks/task/index.spp">Overview of the TOP demos</option>',
-        '<option value="notebooks/task/itasks_basics.spp">iTasks examples: one user</option>',
-        '<option value="notebooks/task/itasks_multiuser.spp">iTasks examples: several users</option>',
-        '<option value="notebooks/task/step1.spp">Editors from types</option>',
-        '<option value="notebooks/task/layout.spp">Layout and styling</option>',
-        '<option value="notebooks/task/shares.spp">Shared data</option>',
-        '<option value="notebooks/task/server.spp">A server and two tabs</option>',
-        '<option value="notebooks/task/users.spp">Users (C2Sketch)</option>',
-        '<option value="notebooks/task/pool_reflect.spp">A pool, and a value others can see</option>',
-        '<option value="notebooks/task/location.spp">Where a task runs</option>',
-        '</optgroup>',
-        '<optgroup label="iTasks UI (experiment)">',
-        '<option value="notebooks/itasks_ui/index.spp">Overview: iTasks UI generation</option>',
-        '<option value="notebooks/itasks_ui/01_editors_en_validatie.spp">1. Editors, EditState &amp; validation</option>',
-        '<option value="notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp">2. Sum types, lists &amp; recursive tree</option>',
-        '<option value="notebooks/itasks_ui/03_overrides_en_custom_widgets.spp">3. Overrides (gEditor{|Date|}) &amp; custom widgets</option>',
-        '<option value="notebooks/itasks_ui/04_layout_en_diff_inspector.spp">4. Layout DSL, tabs &amp; UIChange inspector</option>',
-        '<option value="notebooks/itasks_ui/05_openstreetmap_en_formulier.spp">5. OpenStreetMap (Leaflet) &amp; form</option>',
-        '<option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR command center)</option>',
-        '</optgroup>',
-        '<optgroup label="Presentations">',
-        '<option value="top2026/presentatie.spp">TOP Software 2026 Presentation</option>',
-        '<option value="notebookdemo/presentatie.spp">Notebooks: the Killer App</option>',
-        '<option value="afscheid/presentatie.spp">From Proof-of-Concept to Applications</option>',
-        '</optgroup>'
-      ].join("");
-      const fileLbl = el("file-open") && el("file-open").closest("label");
-      if (fileLbl) { fileLbl.title = "Open a .spp notebook"; setLabelText(fileLbl, "Open"); }
-      el("btn-save").textContent = "Save";
-      el("btn-save").title = "Save as .spp";
-      const eng = el("sel-engine");
-      if (eng) {
-        eng.title = "Execution engine for code cells (JMVM or compiled WebAssembly)";
-        if (eng.options[2]) eng.options[2].textContent = "Engine: Auto (JMVM + Wasm per cell)";
-      }
-      const order = el("sel-order");
-      order.title = "May a cell use a definition from a later cell? (saved in the notebook)";
-      if (order.options[0]) order.options[0].textContent = "any order";
-      if (order.options[1]) order.options[1].textContent = "top to bottom";
-      const valLbl = el("chk-values") && el("chk-values").closest("label");
-      if (valLbl) {
-        valLbl.title = "Save evaluated =: values and interactive cell state in the browser";
-        setLabelText(valLbl, " save values");
-      }
-      const helpLink = document.querySelector(".help-link");
-      if (helpLink) helpLink.style.display = "none";
-      const hideLbl = el("chk-hide-code") && el("chk-hide-code").closest("label");
-      if (hideLbl) {
-        hideLbl.title = "Hide all code cells so only text, forms and output remain visible";
-        setLabelText(hideLbl, " hide code");
-      }
-      const presBtn = el("btn-present");
-      presBtn.textContent = "Present";
-      presBtn.title = "Present mode: one slide per screen (press P; Esc to return)";
-      el("btn-add-md").textContent = "+ Markdown";
-      el("btn-present-prev").title = "Previous slide (PageUp, \u2190)";
-      el("btn-present-next").title = "Next slide (PageDown, space, \u2192)";
-      el("btn-present-code").title = "Toggle code on this slide (C)";
-      el("btn-present-run").title = "Run all (Ctrl/\u2318+Enter)";
-      el("btn-present-theme").title = "Light or dark theme (T)";
-      el("btn-present-full").title = "Full screen (F)";
-      el("btn-present-exit").title = "Return to notebook view (Esc)";
-      const help = document.querySelector("p.help");
-      if (help) {
-        help.innerHTML = [
-          'A code cell contains definitions or a single expression. Available without import: ',
-          'stdlib, <code>showVal</code>, <code>D</code> (<code>lib/display.spp</code>: ',
-          '<code>D.table</code>, <code>D.bar</code>, <code>D.lineChart</code>, <code>D.picture</code>, ',
-          '<code>D.text</code>, <code>D.markdown</code>) and <code>G</code> (<code>grafisch/graphics.cfp</code>). ',
-          'Press Shift+Enter to run a cell (and dependents), Ctrl/\u2318+Enter to run all. ',
-          'See the <a href="factsheets/haskell_lite.html" target="_blank">Haskell lite guide</a> for Haskell cells. ',
-          '<b>Present</b> (or key P) switches to slide mode (C toggles code, Esc exits).'
-        ].join("");
-      }
-    }
-    applyEnglishMode();
-    // Servermodus: elk tabblad heeft in de Workbench een eigen REPL-proces
-    // (anders maakt een run in het ene tabblad de interactieve cellen van het
-    // andere ongeldig). Een nieuwe sleutel per keer dat de pagina laadt; bij
-    // het sluiten stopt de server dat proces.
+    // Server mode: each tab has a REPL process of its own in the Workbench
+    // (otherwise a run in one tab would invalidate the interactive cells of
+    // the other). A new key each time the page loads; when it closes, the
+    // server stops that process.
     const TAB = SERVER ? Math.random().toString(36).slice(2) + Date.now().toString(36) : "";
     if (SERVER) addEventListener("pagehide", () => navigator.sendBeacon("/api/notebook/close", JSON.stringify({ tab: TAB })));
 
     let cells = [];          // [{ kind, source, output: {…} | null }]
     let notebookGen = 0;
-    let settings = { order: "any" };   // NB.parseSettings; gaat mee in het bestand
+    let settings = { order: "any" };   // NB.parseSettings; saved in the file
     let fileName = "notebook.spp";
     let worker = null;
     let ready = false;
@@ -453,13 +339,13 @@
     let pendingRunAll = false;
     let seq = 0;
     const pending = new Map();
-    let progressText = "";   // NOTEBOOK_PROGRESS van de lopende run
+    let progressText = "";   // NOTEBOOK_PROGRESS of the current run
     let currentGen = null;
 
-    // ?run=1: één keer alles uitvoeren zodra de motor klaar is én het
-    // notebook geladen (in servermodus is de motor meteen klaar, terwijl het
-    // laden via /api/file nog loopt). Niet opnieuw na een herstart van de
-    // worker door de tijdslimiet.
+    // ?run=1: run everything once, as soon as the engine is ready and the
+    // notebook is loaded (in server mode the engine is ready at once, while
+    // loading through /api/file is still going on). Not again after the
+    // worker was restarted by the time limit.
     let loaded = false;
     function maybeAutoRun() {
       if (pendingRunAll && ready && loaded && !running) { pendingRunAll = false; runAll(); return; }
@@ -481,46 +367,46 @@
       if (SERVER) {
         ready = true;
         el("btn-run").disabled = false;
-        setStatus("klaar (lokale tools)");
+        setStatus("ready (local tools)");
         maybeAutoRun();
         return;
       }
       ready = false;
-      setStatus("engine laden…");
+      setStatus("loading engine…");
       worker = new Worker("engine/worker.js?v=" + Date.now() + (/[?&]tellen=1(&|$)/.test(location.search) ? "&tellen=1" : ""));
       valuesInWorker = new Set();
       worker.onmessage = (e) => {
         const m = e.data;
         if (m.type === "INIT_DONE") {
           ready = true; el("btn-run").disabled = false;
-          // Alvast de REPL en de uitvoerlaag laden (de worker zet een run
-          // daarachter in de rij); de eerste run doet dan alleen de cellen.
-          // Pas als ook het notebook er is: zijn instelling engine= bepaalt
-          // welke engine opwarmt (op r2w wordt de JMVM dan niet geladen).
+          // Load the REPL and the output layer ahead (the worker queues a run
+          // behind it); the first run then only does the cells. Only once the
+          // notebook is there too: its setting engine= decides which engine warms
+          // up (on r2w the JMVM is then not loaded).
           warmWhenReady();
-          // Na een tijdslimiet blijft zichtbaar dat de vorige run gestopt is.
-          setStatus((el("status").textContent === "gestopt" || el("status").textContent === "stopped") ? "gestopt (engine opnieuw klaar)" : "klaar");
-          // ?run=1: na het laden één keer alles uitvoeren (demo-links,
-          // tests). Niet opnieuw na een herstart van de worker door de
-          // tijdslimiet: dan zou dezelfde oneindige cel eindeloos herstarten.
+          // After a time limit, it stays visible that the previous run stopped.
+          setStatus(el("status").textContent === "stopped" ? "stopped (engine ready)" : "ready");
+          // ?run=1: run everything once after loading (demo links, tests).
+          // Not again after the worker was restarted by the time limit: the
+          // same infinite cell would then restart forever.
           maybeAutoRun();
           return;
         }
-        // Tussentijdse uitvoer van een notebookrun: bewaren, en tonen welke
-        // cel bezig is (geen antwoord op de call zelf).
+        // Intermediate output of a notebook run: keep it, and show which cell
+        // is busy (not an answer to the call itself).
         if (m.type === "NOTEBOOK_PROGRESS") {
           if (!currentGen || currentGen._nbGen !== notebookGen) return;
           progressText += m.text;
           const begins = [...progressText.matchAll(/^@@begin (\d+)$/gm)];
           const last = begins.length ? +begins[begins.length - 1][1] : 0;
           const e = currentGen && currentGen.exprCells.find((x) => x.n === last);
-          if (e && !new RegExp(`^@@end ${last}$`, "m").test(progressText)) setStatus(`cel [${e.cell + 1}] bezig…`);
+          if (e && !new RegExp(`^@@end ${last}$`, "m").test(progressText)) setStatus(`running cell [${e.cell + 1}]…`);
           return;
         }
         if (m.id !== undefined && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
       };
-      // lazyJmvm: de JMVM pas laden als een bericht hem nodig heeft (een notebook
-      // op engine r2w heeft hem niet nodig; anders laadt het opwarmen hem meteen)
+      // lazyJmvm: load the JMVM only when a message needs it (a notebook on
+      // engine r2w does not; otherwise warming up loads it at once)
       warmed = false;
       worker.postMessage({ type: "INIT", lazyJmvm: true });
     }
@@ -535,7 +421,7 @@
         const r = await post("/api/notebook/nb", { tab: TAB, input: msg.input });
         if (r.timedOut) {
           progressText = r.output;
-          throw new Error(`Tijdslimiet van ${TIMEOUT_MS / 1000} s overschreden (een oneindige berekening?). De engine begint de volgende run opnieuw.`);
+          throw new Error(`Time limit of ${TIMEOUT_MS / 1000} s exceeded (an infinite computation?). The engine starts again on the next run.`);
         }
         return r;
       }
@@ -543,7 +429,7 @@
       if (msg.type === "HS_RUN") return post("/api/notebook/hs", { tab: TAB, source: msg.source });
       if (msg.type === "LC_RUN") {
         const r = await post("/api/notebook/lc", { stdin: msg.stdin });
-        if (r.timedOut) throw new Error(`lc_repl: geen antwoord binnen ${TIMEOUT_MS / 1000} s (divergente term?).`);
+        if (r.timedOut) throw new Error(`lc_repl: no answer within ${TIMEOUT_MS / 1000} s (a divergent term?).`);
         return r;
       }
       throw new Error("onbekend verzoek: " + msg.type);
@@ -555,11 +441,11 @@
         const id = ++seq;
         const timer = setTimeout(() => {
           pending.delete(id);
-          stopAllWidgets("de engine is opnieuw gestart: voer de cel opnieuw uit");
-          // Een oneindige berekening stopt de VM niet; de worker vervangen.
+          stopAllWidgets("the engine was restarted: run the cell again");
+          // An infinite computation does not stop the VM; replace the worker.
           worker.terminate();
           startWorker();
-          reject(new Error(`Tijdslimiet van ${timeoutMs / 1000} s overschreden (een oneindige berekening?). De engine is opnieuw gestart.`));
+          reject(new Error(`Time limit of ${timeoutMs / 1000} s exceeded (an infinite computation?). The engine has been restarted.`));
         }, timeoutMs);
         pending.set(id, (m) => { clearTimeout(timer); resolve(m); });
         worker.postMessage({ ...msg, id });
@@ -567,10 +453,10 @@
     }
 
     // ---- uitvoeren ------------------------------------------------------
-    // Herberekenen per cel: runCells(doelen) voert alleen de gekozen
-    // cellen uit (definitiecellen gaan altijd mee in het programma); de
-    // uitvoer van de andere cellen blijft staan. Een definitiecel neemt haar
-    // afhankelijke cellen mee (NB.dependents), een lc-cel de hele lc-sessie.
+    // Recomputing per cell: runCells(targets) runs only the chosen cells
+    // (definition cells always go into the program); the output of the
+    // other cells stays. A definition cell takes the cells that depend on
+    // it along (NB.dependents), an lc cell the whole lc session.
     function runAll() { return runCells(new Set(cells.map((_, i) => i))); }
 
     function runCell(i) {
@@ -582,7 +468,7 @@
       // definition cell: all Haskell cells (types can change everywhere).
       if (c.kind === "hs" && !SERVER && NB.hsCellKind(c.source) !== "def") return runCells(new Set([i]));
       // stdin (30 November 2026): the Haskell cells below it that run something
-      if (c.kind === "stdin") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "actie" ? j : -1)).filter((j) => j >= 0)));
+      if (c.kind === "stdin") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "action" ? j : -1)).filter((j) => j >= 0)));
       if (c.kind === "hs") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0)));
       return runCells(NB.dependents(cells, i));
     }
@@ -610,14 +496,14 @@
           // WebSapl: Haskell cells go through the :nb session with the Sapl
           // cells (runProgram); a definition cell has no output of its own.
           if (NB.hsCellKind(c.source) === "def") c.output = null;
-          else if (NB.hsCellKind(c.source) !== "leeg") { exprT.add(i); c.output = { pending: true }; }
+          else if (NB.hsCellKind(c.source) !== "empty") { exprT.add(i); c.output = { pending: true }; }
           hsT = true;
         }
         else if (c.kind === "hs") { hsT = true; c.output = { pending: true }; }
         if (c.kind !== "markdown") c.stale = false;
       }
       renderOutputs();
-      setStatus("uitvoeren…");
+      setStatus("running…");
       const t0 = performance.now();
       let n = 0;
       try {
@@ -627,26 +513,26 @@
         if (myGen === notebookGen && lcT) { n += 1; await runLc(myGen); }
         if (myGen === notebookGen && hsT && SERVER) { n += 1; await runHs(myGen); }
         if (myGen === notebookGen) {
-          const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "waarde" : "waarden"} teruggezet` : "")
+          const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "value" : "values"} restored` : "")
             + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
           const nWasm = currentEngine === "auto" && lastAuto ? lastAuto.wasm.length : 0;
-          const tijdTxt = currentEngine === "r2w" && lastNbMs
+          const timeTxt = currentEngine === "r2w" && lastNbMs
             ? `Wasm: ${lastNbMs.compile} ms comp., ${lastNbMs.run} ms run`
-            : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ⚡ ${nWasm} ${nWasm === 1 ? "cel" : "cellen"} in Wasm` : "");
-          setStatus(`klaar (${tijdTxt}, ${targets.size === cells.length ? "alles" : targets.size + " cel" + (targets.size === 1 ? "" : "len")}${rest})`);
+            : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ⚡ ${nWasm} ${nWasm === 1 ? "cell" : "cells"} in Wasm` : "");
+          setStatus(`ready (${timeTxt}, ${targets.size === cells.length ? "all" : targets.size + " cell" + (targets.size === 1 ? "" : "s")}${rest})`);
         }
       } catch (err) {
         if (myGen === notebookGen) {
           showBanner(err.message);
           for (const i of targets) if (cells[i] && cells[i].output && cells[i].output.pending) cells[i].output = { notRun: true };
-          setStatus("gestopt");
+          setStatus("stopped");
         }
       }
       running = false;
       el("btn-run").disabled = !ready;
       if (myGen !== notebookGen) {
         if (pendingRunAll && ready) { pendingRunAll = false; runAll(); return; }
-        if (ready) setStatus(SERVER ? "klaar (lokale tools)" : "klaar");
+        if (ready) setStatus(SERVER ? "ready (local tools)" : "ready");
         return;
       }
       renderOutputs();
@@ -654,9 +540,9 @@
       if (formRunQueued !== null) { const k = formRunQueued; formRunQueued = null; runCell(k); }
     }
 
-    // De notebookmodus van de REPL in Sapl: het hele notebook als `:nb`-
-    // invoer; de engine compileert zelf alleen wat veranderde, typeert de
-    // expressiecellen (Bool als True/False) en zet elke cel in een eigen try.
+    // The notebook mode of the REPL in Sapl: the whole notebook as `:nb`
+    // input; the engine compiles only what changed, types the expression
+    // cells (Bool as True/False) and puts each cell in a try of its own.
     // Haskell cells in WebSapl (30 November 2026): translated per cell by the
     // worker (HS_CELLS, the cell mode of hs2spp) and run in the :nb session
     // with the Sapl cells. Every run needs the translation (the definitions
@@ -666,7 +552,7 @@
     //
     // Errors per cell (step 5): a type or parse error in cell k is shown at
     // k, and the module is translated again without k; a cell that used k
-    // then fails with "onbekende naam" at its own cell, and so on. The
+    // then fails with "unknown name" at its own cell, and so on. The
     // translation then has `errors` { cell: message } for those cells.
     let lastHsSource = null, lastHsTr = null;
     async function hsTranslate(myGen) {
@@ -677,17 +563,17 @@
       let ms = 0;
       for (;;) {
         const prog = NB.hsCellProgram(cells.map((c, i) => (errors[i] !== undefined ? { kind: "skip", source: "" } : c)));
-        const alle = prog.cells.map((h) => h.cell);
-        if (!alle.length) { lastHsSource = source; lastHsTr = { cells: {}, gen: "", errors }; break; }
+        const allCells = prog.cells.map((h) => h.cell);
+        if (!allCells.length) { lastHsSource = source; lastHsTr = { cells: {}, gen: "", errors }; break; }
         const r = await call({ type: "HS_CELLS", source: prog.source }, TIMEOUT_MS);
         if (myGen !== notebookGen) return null;
-        if (!r.success) { alle.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return null; }
+        if (!r.success) { allCells.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return null; }
         ms += r.ms || 0;
         if (r.compileError) {
           const e = NB.hsCellError(r.compileError, prog);
           if (e.cell === null || errors[e.cell] !== undefined) {
             // not at a cell: stop the Haskell cells, as before
-            alle.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+            allCells.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
             for (const [i, t] of Object.entries(errors)) if (cells[+i]) cells[+i].output = { error: t };
             if (e.cell === null) showBanner("Haskell: " + e.text);
             return null;
@@ -729,14 +615,14 @@
         r = await call(msg, TIMEOUT_MS);
       } catch (err) {
         if (myGen !== notebookGen) return;
-        stopAllWidgets("de engine is opnieuw gestart: voer de cel opnieuw uit");
+        stopAllWidgets("the engine was restarted: run the cell again");
         const parsed = NB.parseNbOutput(progressText);
         let hung = false;
         for (const e of gen.exprCells) {
           if (!cells[e.cell]) continue;
           const res = parsed.cells[e.n];
           if (res && res.ended) cells[e.cell].output = { blocks: res.blocks };
-          else if (res && !hung) { hung = true; cells[e.cell].output = { error: `Geen resultaat binnen ${TIMEOUT_MS / 1000} s: deze cel bleef rekenen (een oneindige berekening?).` }; }
+          else if (res && !hung) { hung = true; cells[e.cell].output = { error: `No result within ${TIMEOUT_MS / 1000} s: this cell kept computing (an infinite computation?).` }; }
           else cells[e.cell].output = { notRun: true, afterStop: hung };
         }
         for (const i of defT) if (cells[i]) cells[i].output = { def: true };
@@ -744,9 +630,9 @@
         throw err;
       }
       if (myGen !== notebookGen) return;
-      // Een verse sessie (of een trap/tijdslimiet): de sleutels beginnen
-      // opnieuw, dus geen enkel oud widget mag nog een gebeurtenis sturen.
-      if (r.restarted || r.trapped || r.timedOut) stopAllWidgets("de engine is opnieuw gestart: voer de cel opnieuw uit");
+      // A fresh session (or a trap or time limit): the keys start again, so
+      // no old widget may send an event any more.
+      if (r.restarted || r.trapped || r.timedOut) stopAllWidgets("the engine was restarted: run the cell again");
       if (!r.success) {
         showBanner(r.error);
         for (const e of gen.exprCells) if (cells[e.cell]) cells[e.cell].output = { notRun: true };
@@ -757,19 +643,19 @@
       const p = NB.parseNbOutput(r.output);
       if (!SERVER && vdir) { valuesInWorker.add(vdir); if (r.saved && r.saved.length) { valuesStoreSoon(r.saved); valuesFlush(); } }
       lastRestored = p.restored.length;
-      for (const e of p.valueErrors) console.info(`waarde ${e.name}: ${e.error}`);
+      for (const e of p.valueErrors) console.info(`value ${e.name}: ${e.error}`);
       for (const i of defT) if (cells[i]) cells[i].output = { def: true, warnings: p.typeWarnings[i] || [], defs: p.defs[i] || (p.defsSame.includes(i) && cells[i].output && cells[i].output.defs) || [] };
       // A Haskell definition cell: the Haskell types from hs2spp (not the
       // session's Sapl names and types).
       if (hsTr) for (const [i, h] of Object.entries(hsTr.cells)) if (h.kind === "def" && cells[+i] && cells[+i].kind === "hs" && !(hsTr.errors && hsTr.errors[i])) cells[+i].output = { def: true, defs: h.types || [] };
       for (const i of typeT) if (cells[i]) cells[i].output = { types: p.types[i] || [] };
-      // Alle definitiecellen gaan mee: een fout ook tonen bij een cel die
-      // niet gekozen was (bv. die afhangt van de gewijzigde cel).
+      // All definition cells go along: show an error also at a cell that was
+      // not chosen (e.g. one that depends on the changed cell).
       for (const [i, msg] of Object.entries(p.defErrors)) if (+i >= 0 && cells[+i]) cells[+i].output = { error: msg };
-      // Bij een wasm-trap: de cel die stopte is de laatst begonnen cel als die
-      // geen @@end en geen melding heeft, anders de cel erna (de regel
-      // @@begin n kan nog in de buffer gezeten hebben). Een eerdere cel die
-      // met `error` stopte heeft wel een melding.
+      // On a wasm trap: the cell that stopped is the last cell begun if it has
+      // no @@end and no message, otherwise the cell after it (the line
+      // @@begin n may still have been in the buffer). An earlier cell that
+      // stopped with `error` does have a message.
       let trapAt = -1;
       if (r.trapped) {
         let k = -1;
@@ -780,7 +666,7 @@
       gen.exprCells.forEach((e, j) => {
         if (!cells[e.cell]) return;
         const res = p.cells[e.n];
-        if (j === trapAt) cells[e.cell].output = { error: "De engine stopte in deze cel (bv. 1 / 0 in de browser). De volgende run bouwt het notebook opnieuw op." };
+        if (j === trapAt) cells[e.cell].output = { error: "The engine stopped in this cell (e.g. 1 / 0 in the browser). The next run builds the notebook again." };
         else if (trapAt >= 0 && j > trapAt) cells[e.cell].output = { notRun: true, afterStop: true };
         else if (!res) cells[e.cell].output = { notRun: true };
         // An interactive Haskell cell (hnb_display.spp) is a Sapl interactive cell.
@@ -789,28 +675,30 @@
         else if (res.error) cells[e.cell].output = { error: res.error };
         else cells[e.cell].output = { blocks: res.blocks };
       });
-      for (const k of [NB.HS_PRELUDE_CELL, NB.HS_GEN_CELL]) if (p.defErrors[k]) showBanner("Haskell (" + (k === NB.HS_GEN_CELL ? "gegenereerd" : "Prelude") + "): " + p.defErrors[k]);
+      for (const k of [NB.HS_PRELUDE_CELL, NB.HS_GEN_CELL]) if (p.defErrors[k]) showBanner("Haskell (" + (k === NB.HS_GEN_CELL ? "generated" : "Prelude") + "): " + p.defErrors[k]);
       const banner = [p.error, p.loose].filter(Boolean).join("\n");
       if (banner) showBanner(banner);
       if (r.ms) lastNbMs = r.ms;
-      // auto: welke cellen in Wasm draaiden (⚡ in de kantlijn)
+      // auto: which cells ran in Wasm (⚡ in the margin)
       lastAuto = r.auto || null;
       for (const e of gen.exprCells) {
         const o = cells[e.cell] && cells[e.cell].output;
-        if (o) o.engine = lastAuto && lastAuto.wasm.includes(e.cell) ? "wasm" : (lastAuto && lastAuto.fallback.includes(e.cell) ? "terug" : "");
+        if (o) o.engine = lastAuto && lastAuto.wasm.includes(e.cell) ? "wasm" : (lastAuto && lastAuto.fallback.includes(e.cell) ? "fallback" : "");
       }
     }
 
     let lastNbMs = null;
     let lastAuto = null;
 
-    // ---- bewaarde waarden (fase F, docs/2026-10-23_waarden_bewaren_plan.md) --
-    // Na een run bewaart de REPL elke uitgerekende `=:`-waarde; in een
-    // volgende sessie (de pagina opnieuw geopend) zet hij die terug, als de
-    // cel en alles waar ze van afhangt nog hetzelfde is (een hash per cel).
-    // WebSapl: in IndexedDB (pad -> bytes), één keer per worker meegestuurd.
-    // Workbench: de REPL schrijft zelf in notebooks/.waarden/ (niet in git).
-    let valuesInWorker = new Set();   // mappen die de worker al heeft
+    // ---- saved values ------------------------------------------------------
+    // After a run the REPL saves every evaluated `=:` value; in a later
+    // session (the page opened again) it restores it, if the cell and all it
+    // depends on are still the same (a hash per cell).
+    // WebSapl: in IndexedDB (path -> bytes), sent along once per worker.
+    // Workbench: the REPL itself writes to notebooks/.waarden/ (not in git).
+    // The IndexedDB store keeps its old name: browsers have values in it.
+    const VALUES_STORE = "waarden";
+    let valuesInWorker = new Set();   // folders the worker already has
     let lastRestored = 0;
 
     function valuesDir() {
@@ -822,19 +710,19 @@
     function valuesDb() {
       return new Promise((resolve, reject) => {
         const rq = indexedDB.open("websapl_waarden", 1);
-        rq.onupgradeneeded = () => rq.result.createObjectStore("waarden");
+        rq.onupgradeneeded = () => rq.result.createObjectStore(VALUES_STORE);
         rq.onsuccess = () => resolve(rq.result);
         rq.onerror = () => reject(rq.error);
       });
     }
 
-    // De bewaarde waarden in `dir`: [{ path, bytes }] (leeg als IndexedDB er
-    // niet is, bv. in een privévenster).
+    // The saved values in `dir`: [{ path, bytes }] (empty without IndexedDB,
+    // e.g. in a private window).
     async function valuesLoad(dir) {
       try {
         const db = await valuesDb();
         const range = IDBKeyRange.bound(dir + "/", dir + "/\uffff");
-        const tx = db.transaction("waarden", "readonly").objectStore("waarden");
+        const tx = db.transaction(VALUES_STORE, "readonly").objectStore(VALUES_STORE);
         const [keys, vals] = await Promise.all([tx.getAllKeys(range), tx.getAll(range)].map((rq) => new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); })));
         return keys.map((k, i) => ({ path: k, bytes: vals[i] }));
       } catch (_) { return []; }
@@ -843,7 +731,7 @@
     async function valuesStore(saved) {
       try {
         const db = await valuesDb();
-        const st = db.transaction("waarden", "readwrite").objectStore("waarden");
+        const st = db.transaction(VALUES_STORE, "readwrite").objectStore(VALUES_STORE);
         for (const v of saved) {
           for (const old of v.removed || []) st.delete(old);
           st.put(v.bytes, v.path);
@@ -851,17 +739,17 @@
       } catch (_) {}
     }
 
-    // Het model van een interactieve cel (fase F): na elke stap die het
-    // veranderde een nieuw bestand; een bal geeft er 25 per seconde. Daarom
-    // per pad alleen het laatste, één keer per halve seconde (en bij het
-    // verlaten van de pagina) naar IndexedDB.
+    // The model of an interactive cell: a new file after each step that
+    // changed it; a ball gives 25 a second. So only the last one per path
+    // goes to IndexedDB, once every half second (and when the page is
+    // left).
     const valuesPending = new Map();
     let valuesTimer = null;
 
     function valuesStoreSoon(saved) {
       for (const v of saved) {
         const prev = valuesPending.get(v.path);
-        valuesPending.delete(v.path);   // achteraan: het nieuwste wint
+        valuesPending.delete(v.path);   // to the back: the newest wins
         valuesPending.set(v.path, { ...v, removed: [...new Set([...(prev ? prev.removed || [] : []), ...(v.removed || [])])] });
       }
       if (!valuesTimer) valuesTimer = setTimeout(valuesFlush, 500);
@@ -887,39 +775,39 @@
       cells.forEach((c, i) => { if (c.kind === "lc") c.output = { lc: byCell[i] || [] }; });
     }
 
-    // Haskell-cellen: één module voor allemaal (NB.hsProgram), vertaald en
-    // gedraaid door de server; de uitvoer gaat per cel terug.
-    // De route van de laatste Haskell-run: "hlite" (de eigen front-end,
-    // Haskell lite) of "microhs" (MicroHs, als Haskell lite iets nog niet kent).
+    // Haskell cells: one module for all of them (NB.hsProgram), translated
+    // and run by the server; the output goes back per cell.
+    // The route of the last Haskell run: "hlite" (our own front end, Haskell
+    // lite) or "microhs" (MicroHs, for what Haskell lite does not know yet).
     let lastHsRoute = "";
     async function runHs(myGen) {
       const prog = NB.hsProgram(cells);
       const r = await call({ type: "HS_RUN", source: prog.source }, TIMEOUT_MS);
       if (myGen !== notebookGen) return;
       lastHsRoute = r && r.route ? r.route : "";
-      const alle = prog.cells.map((h) => h.cell);
-      if (!r.success) { alle.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return; }
+      const allCells = prog.cells.map((h) => h.cell);
+      if (!r.success) { allCells.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return; }
       if (r.compileError) {
         const e = NB.hsCompileError(r.compileError, prog);
-        alle.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+        allCells.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
         if (e.cell === null) showBanner("Haskell: " + e.text);
         return;
       }
       const p = NB.parseHsOutput(r.output, r.stderr, prog);
       if (p.all) showBanner("Haskell: " + p.all);
-      for (const i of alle) {
+      for (const i of allCells) {
         if (!cells[i]) continue;
         const o = p.cells[i] || { notRun: true };
         cells[i].output = o.error ? { hs: o.text || "", error: o.error } : o.defs ? null : o.notRun ? { notRun: true } : o.blocks ? { hs: o.text, hsBlocks: o.blocks } : { hs: o.text };
       }
-      if (r.timedOut) showBanner(`Haskell: geen antwoord binnen ${TIMEOUT_MS / 1000} s (een oneindige berekening?).`);
+      if (r.timedOut) showBanner(`Haskell: no answer within ${TIMEOUT_MS / 1000} s (an infinite computation?).`);
     }
 
-    // Een cel gewijzigd: haar uitvoer en die van afhankelijke cellen is
-    // verouderd tot de volgende run (grijs weergegeven).
+    // A cell changed: its output and that of the cells that depend on it is
+    // out of date until the next run (shown in grey).
     function markStale(i) {
       const c = cells[i];
-      const set = c.kind === "stdin" ? cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "actie" ? j : -1)).filter((j) => j >= 0)
+      const set = c.kind === "stdin" ? cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "action" ? j : -1)).filter((j) => j >= 0)
         : c.kind === "hs" && !SERVER ? (NB.hsCellKind(c.source) === "def" ? cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0) : [i])
         : c.kind === "lc" || c.kind === "hs" ? cells.map((x, j) => (x.kind === c.kind && j >= i ? j : -1)).filter((j) => j >= 0)
         : c.kind === "markdown" ? [] : [...NB.dependents(cells, i)];
@@ -951,7 +839,7 @@
       const gutter = document.createElement("div");
       gutter.className = "gutter";
       gutter.textContent = { code: `[${i + 1}]`, markdown: "md", lc: "λ", type: "::", hs: "hs" }[c.kind];
-      gutter.title = { code: "Sapl+-code", markdown: "tekst (Markdown)", lc: "lambda-calculus (lc_repl)", type: "typen van expressies", hs: "Haskell (MicroHs, naar de JMVM)" }[c.kind];
+      gutter.title = { code: "Sapl+ code", markdown: "text (Markdown)", lc: "lambda calculus (lc_repl)", type: "types of expressions", hs: "Haskell (Haskell lite, to the JMVM)" }[c.kind];
       const body = document.createElement("div");
       body.className = "cell-body";
       body.appendChild(renderTools(i));
@@ -966,7 +854,7 @@
         if (c.kind !== "markdown") {
           sum = document.createElement("div");
           sum.className = "folded-summary";
-          sum.title = "Klik om de broncode te tonen";
+          sum.title = "Click to show the source";
           sum.textContent = "▸ " + NB.cellSummary(c);
           sum.addEventListener("click", () => { delete c.folded; save(); renderAll(); focusCell(i); });
           body.appendChild(sum);
@@ -975,10 +863,10 @@
         ta.value = c.source;
         ta.rows = 1;
         ta.spellcheck = false;
-        ta.placeholder = { code: "definities of één expressie", hs: "Haskell: definities of één expressie, bv. sum [x * x | x <- [1 .. 10]]", lc: "lambda-calculus, bv. I = λx.x  of  :nf (λx y.x) 1 2 (typ \\ voor λ)", type: "een expressie per regel", markdown: "tekst" }[c.kind];
+        ta.placeholder = { code: "definitions or a single expression", hs: "Haskell: definitions or a single expression, e.g. sum [x * x | x <- [1 .. 10]]", lc: "lambda calculus, e.g. I = λx.x  or  :nf (λx y.x) 1 2 (type \\ for λ)", type: "one expression per line", markdown: "text" }[c.kind];
         ta.addEventListener("input", () => {
-          // In een λ-cel wordt een getypte `\` meteen een λ (lc_repl accepteert
-          // beide, zie lc_repl/README.md).
+          // In a λ cell a typed `\` becomes a λ at once (lc_repl accepts both,
+          // see lc_repl/README.md).
           if (c.kind === "lc" && ta.value.includes("\\")) {
             const pos = ta.selectionStart;
             ta.value = ta.value.replace(/\\/g, "λ");
@@ -1015,9 +903,9 @@
         b.addEventListener("click", fn);
         tools.appendChild(b);
       };
-      mk("▶", "Deze cel uitvoeren, met wat ervan afhangt (Shift+Enter)", () => runCell(i));
+      mk("▶", "Run this cell, with what depends on it (Shift+Enter)", () => runCell(i));
       if (cells[i].kind !== "markdown") {
-        mk(cells[i].folded ? "code tonen" : "inklappen", cells[i].folded ? "De broncode van deze cel uitklappen" : "De broncode van deze cel inklappen (bewaard in het notebook)", () => {
+        mk(cells[i].folded ? "show code" : "fold", cells[i].folded ? "Unfold the source of this cell" : "Fold the source of this cell (saved in the notebook)", () => {
           if (cells[i].folded) delete cells[i].folded; else cells[i].folded = true;
           save(); renderAll();
         });
@@ -1025,8 +913,8 @@
       mk("↑", "Omhoog", () => move(i, -1));
       mk("↓", "Omlaag", () => move(i, 1));
       const next = { code: "markdown", markdown: "lc", lc: "type", type: "hs", hs: "stdin", stdin: "code" };
-      const label = { code: "code", markdown: "tekst", lc: "λ", type: "type", hs: "Haskell", stdin: "invoer" };
-      mk("soort: " + label[cells[i].kind], "Soort wisselen: code → tekst → λ → type → Haskell → invoer", () => {
+      const label = { code: "code", markdown: "text", lc: "λ", type: "type", hs: "Haskell", stdin: "input" };
+      mk("kind: " + label[cells[i].kind], "Change the kind: code → text → λ → type → Haskell → input", () => {
         cells[i].kind = next[cells[i].kind];
         if (cells[i].kind === "markdown") delete cells[i].folded;
         cells[i].output = null; cells[i].editing = cells[i].kind === "markdown"; save(); renderAll();
@@ -1035,14 +923,14 @@
       return tools;
     }
 
-    const KIND_TITLES = { code: "Sapl+-code", markdown: "tekst (Markdown)", lc: "lambda-calculus (lc_repl)", type: "typen van expressies", hs: "Haskell (MicroHs, naar de JMVM)", stdin: "invoer (stdin) voor de Haskell-cellen eronder" };
+    const KIND_TITLES = { code: "Sapl+ code", markdown: "text (Markdown)", lc: "lambda calculus (lc_repl)", type: "types of expressions", hs: "Haskell (Haskell lite, to the JMVM)", stdin: "input (stdin) for the Haskell cells below" };
 
     function applyCellEngine(row, c) {
       if (!c) return;
       const eng = (c.output && c.output.engine) || "";
       row.dataset.engine = eng;
       const g = row.querySelector(".gutter");
-      if (g) g.title = eng === "wasm" ? "deze cel draaide in WebAssembly (engine auto)" : eng === "terug" ? "deze cel lukte niet in WebAssembly en draaide op de JMVM" : (KIND_TITLES[c.kind] || "");
+      if (g) g.title = eng === "wasm" ? "this cell ran in WebAssembly (engine auto)" : eng === "fallback" ? "this cell did not work in WebAssembly and ran on the JMVM" : (KIND_TITLES[c.kind] || "");
     }
 
     function renderOutputs() {
@@ -1059,9 +947,9 @@
     function fillOutput(out, c) {
       const o = c.output;
       out.classList.toggle("def-out", !!(o && o.def && !(o.warnings && o.warnings.length)));
-      // Een formulier blijft staan terwijl zijn cel opnieuw draait, en krijgt
-      // daarna alleen nieuwe waarden als het verder gelijk is: anders zou een
-      // schuifbalk die je versleept onder je vinger vervangen worden.
+      // A form stays while its cell runs again, and afterwards only gets new
+      // values if it is otherwise the same: otherwise a slider you are
+      // dragging would be replaced under your finger.
       if (out._form && o && (o.pending || (c.stale && !o.blocks))) return;
       if (out._form && o && o.blocks && o.blocks.length === 1 && o.blocks[0].kind === "form" && formSignature(c, o.blocks[0]) === out._form.sig) {
         out._form.update(NB.parseForm(o.blocks[0].content));
@@ -1078,7 +966,7 @@
         return;
       }
       if (o.hs !== undefined) {
-        // Een Display-waarde (Haskell lite): tabel, Markdown, plaatje.
+        // A Display value (Haskell lite): table, Markdown, picture.
         if (o.hsBlocks) renderBlocks(out, c, o.hsBlocks);
         else if (o.hs) pre("print", o.hs);
         // At the end of its input (getLine, getChar): an input box. A line
@@ -1091,30 +979,30 @@
         return;
       }
       if (o.lc) {
-        // lc_repl schrijft lambda's als `\`; hier getoond als λ.
+        // lc_repl writes lambdas as `\`; shown here as λ.
         const lam = (t) => t.replace(/\\/g, "λ");
         for (const l of o.lc) {
           pre("print", "lc> " + lam(l.line));
           if (l.error) pre("err", l.error);
-          else if (l.notRun) pre("note", "niet uitgevoerd: een eerdere regel stopte lc_repl");
+          else if (l.notRun) pre("note", "not run: an earlier line stopped lc_repl");
           else if (l.output) pre("", lam(l.output));
         }
         return;
       }
       if (o.def) {
-        // Wat de cel definieert, met het type (het definitiepaneel).
+        // What the cell defines, with the type (the definition panel).
         const ds = o.defs || [];
         pre("ok", ds.length ? ds.map((d) => "✓ " + d.name + (d.type ? " :: " + d.type : "")).join("\n") : "✓ definities");
-        // Typefouten: de code draait wel (Sapl controleert typen niet bij het
-        // uitvoeren), maar het resultaat kan onzin zijn.
-        for (const w of o.warnings || []) pre("warn", "typefout: " + w);
-        // Beslissing 4 van het CAF-plan: `=:` niet automatisch, wel een hint.
+        // Type errors: the code still runs (Sapl does not check types when it
+        // runs), but the result may be nonsense.
+        for (const w of o.warnings || []) pre("warn", "type error: " + w);
+        // `=:` is not added automatically, but there is a hint.
         const hint = c.kind === "hs" ? [] : NB.cafHintNames(c.source);
-        if (hint.length) pre("note", `tip: ${hint.join(", ")} wordt bij elk gebruik opnieuw uitgerekend; met "=:" (bv. ${hint[0]} =: …) één keer, en gedeeld`);
+        if (hint.length) pre("note", `tip: ${hint.join(", ")} ${hint.length === 1 ? "is" : "are"} computed again on every use; with "=:" (e.g. ${hint[0]} =: …) once, and shared`);
         return;
       }
       if (o.error) return pre("err", o.error);
-      if (o.notRun) return pre("note", o.afterStop ? "niet uitgevoerd: een eerdere cel stopte" : "niet uitgevoerd");
+      if (o.notRun) return pre("note", o.afterStop ? "not run: an earlier cell stopped" : "not run");
       renderBlocks(out, c, o.blocks || []);
     }
 
@@ -1124,7 +1012,7 @@
       if (!done) {
         const inp = document.createElement("input");
         inp.type = "text";
-        inp.placeholder = IS_EN ? "input, then Enter" : "invoer, dan Enter";
+        inp.placeholder = "input, then Enter";
         inp.addEventListener("keydown", (e) => {
           if (e.key !== "Enter") return;
           e.preventDefault();
@@ -1137,8 +1025,8 @@
       }
       if (NB.hsTyped(c).length) {
         const again = document.createElement("button");
-        again.textContent = IS_EN ? "↺ start again" : "↺ opnieuw beginnen";
-        again.title = IS_EN ? "Forget the lines typed here and run the cell again" : "De hier getypte regels vergeten en de cel opnieuw uitvoeren";
+        again.textContent = "↺ start again";
+        again.title = "Forget the lines typed here and run the cell again";
         again.addEventListener("click", () => { c.typed = []; runCell(cells.indexOf(c)); });
         row.appendChild(again);
       }
@@ -1167,25 +1055,25 @@
     }
 
     // ---- interactieve cellen (D.interactive, D.animated; fase E) ---------
-    // Per sleutel één widget, dat renderAll overleeft (het wordt in de nieuwe
-    // uitvoer gehangen). Een klik in de uitvoer of een toets (als de uitvoer de
-    // focus heeft) gaat als `:nbmsg` naar de sessie; het antwoord is de nieuwe
-    // weergave. Hooguit één gebeurtenis tegelijk onderweg; een tik pas na het
-    // antwoord op de vorige. Een widget stopt zodra zijn cel iets anders toont
-    // (opnieuw uitgevoerd, verwijderd, ander notebook) of de sessie weg is.
-    const widgets = new Map();   // generatie:sleutel -> widget
-    window.__nbWidgets = widgets;   // voor de toetsen (notebook_browser_test.js)
-    // Gestopte sleutels (met de reden): zo'n cel toont haar laatste beeld,
-    // zonder gebeurtenissen, tot ze opnieuw draait. Anders maakte de volgende
-    // weergave er weer een widget van, met een sleutel die na een herstart
-    // bij een andere cel kan horen.
+    // One widget per key, which survives renderAll (it is hung into the new
+    // output). A click in the output or a key (when the output has the focus)
+    // goes to the session as `:nbmsg`; the answer is the new view. At most
+    // one event under way at a time; a tick only after the answer to the
+    // previous one. A widget stops as soon as its cell shows something else
+    // (run again, deleted, another notebook) or the session is gone.
+    const widgets = new Map();   // generation:key -> widget
+    window.__nbWidgets = widgets;   // for the tests (notebook_browser_test.js)
+    // Stopped keys (with the reason): such a cell shows its last view,
+    // without events, until it runs again. Otherwise the next view would
+    // make a widget of it again, with a key that after a restart may belong
+    // to another cell.
     const deadToks = new Map();
-    // De sleutels komen van de sessie, en een verse sessie (een nieuw proces of
-    // een nieuwe worker) nummert opnieuw: dezelfde sleutel kan dan bij een
-    // nieuwe cel horen terwijl hij nog als gestopt bekendstaat (dan startte
-    // die cel nooit). Daarom een generatie, één hoger telkens als alle widgets
-    // stoppen; een uitvoer krijgt bij zijn eerste weergave de generatie van dat
-    // moment, en widgets en deadToks gebruiken `generatie:sleutel`.
+    // The keys come from the session, and a fresh session (a new process or
+    // a new worker) numbers again: the same key may then belong to a new
+    // cell while it is still known as stopped (that cell would then never
+    // start). Hence a generation, one higher each time all widgets
+    // stop; an output gets the generation of the moment it is first shown,
+    // and widgets and deadToks use `generation:key`.
     let engineGen = 0;
 
     function renderInteractive(out, c, blocks) {
@@ -1196,7 +1084,7 @@
       if (deadToks.has(key)) {
         out.innerHTML = "";
         renderBlocks(out, c, blocks.slice(1));
-        const p = document.createElement("pre"); p.className = "note"; p.textContent = deadToks.get(key) || "gestopt: voer de cel opnieuw uit"; out.appendChild(p);
+        const p = document.createElement("pre"); p.className = "note"; p.textContent = deadToks.get(key) || "stopped: run the cell again"; out.appendChild(p);
         return;
       }
       let w = widgets.get(key);
@@ -1210,7 +1098,7 @@
       const root = document.createElement("div");
       root.className = "nb-interactive";
       root.tabIndex = 0;
-      root.title = info.url ? `verbonden met ${info.url}: klik of typ (met de focus hier)` : info.ms > 0 ? "interactief, met een klok: klik of typ (met de focus hier)" : "interactief: klik of typ (met de focus hier)";
+      root.title = info.url ? `connected to ${info.url}: click or type (with the focus here)` : info.ms > 0 ? "interactive, with a clock: click or type (with the focus here)" : "interactive: click or type (with the focus here)";
       const view = document.createElement("div");
       const foot = document.createElement("div");
       foot.className = "nb-interactive-foot";
@@ -1218,10 +1106,10 @@
       const w = {
         tok: info.tok, key, ms: info.ms, c, root, stopped: false, busy: false, queue: [], timer: null,
         t0: performance.now(), parts: [], times: [], frames: 0,
-        // Per blok één onderdeel dat blijft staan zolang de soort gelijk is:
-        // een plaatje op hetzelfde canvas (geen nieuwe renderer per beeld), een
-        // formulier met dezelfde velden krijgt alleen nieuwe waarden (een veld
-        // met de focus en een schuifbalk die je versleept blijven staan).
+        // Per block one element that stays as long as the kind is the same: a
+        // picture on the same canvas (no new renderer per frame), a form with
+        // the same fields only gets new values (a field with the focus and a
+        // slider you are dragging stay).
         show(blocks) {
           const same = w.parts.length === blocks.length && blocks.every((b, i) => w.parts[i].kind === b.kind);
           if (!same) { view.innerHTML = ""; w.parts = []; }
@@ -1279,7 +1167,7 @@
         },
       };
       root.addEventListener("click", (e) => {
-        // Een klik in een formulier is invoer, geen Click voor het model.
+        // A click in a form is input, not a Click for the model.
         if (e.target.closest && e.target.closest(".nb-form, .top-ui, .itasks-ui")) return;
         root.focus();
         const p = w.point(e);
@@ -1287,7 +1175,7 @@
       });
       root.addEventListener("keydown", (e) => {
         if (e.target !== root || e.metaKey || e.ctrlKey || e.altKey) return;
-        // Bij het presenteren bladeren PageDown/PageUp (een clicker) altijd.
+        // When presenting, PageDown/PageUp (a clicker) always turn the slide.
         if (present && (e.key === "PageDown" || e.key === "PageUp")) return;
         if (e.key === "Tab" || e.key === "Shift") return;
         e.preventDefault();
@@ -1300,19 +1188,19 @@
       return w;
     }
 
-    // Een verbonden cel (D.connected, docs/2026-10-25_client_server_ontwerp.md):
-    // één WebSocket per widget, dicht in widgetStop. Een regel van de server
-    // wordt een gebeurtenis `message`; de berichten die update teruggeeft
-    // (@@send) gaan naar de socket. Berichten van de server vallen nooit weg
-    // uit de rij (anders bleef de weergave stil op een oude stand staan).
-    // Een verbonden cel (D.connected). Valt de verbinding weg (de server
-    // herstart, het net hapert), dan krijgt de cel `disconnected` en probeert
-    // de pagina het opnieuw, na 1, 2, 4, ... hooguit 10 s; lukt dat, dan
-    // krijgt de cel weer `connected` (en leest ze opnieuw). Een poging die
-    // mislukt, geeft geen nieuwe `disconnected`.
+    // A connected cell (D.connected): one WebSocket per widget, closed in
+    // widgetStop. A line from the server becomes an event `message`; the
+    // messages update returns (@@send) go to the socket. Messages from the
+    // server never drop out of the queue (otherwise the view would silently
+    // stay at an old state).
+    // When the connection drops (the server restarts, the network hiccups),
+    // the cell gets `disconnected` and the page tries again, after 1, 2,
+    // 4, ... at most 10 s; when that works, the cell gets `connected` again
+    // (and reads again). An attempt that fails gives no new
+    // `disconnected`.
     function widgetConnect(w, url) {
       let ws;
-      try { ws = new WebSocket(url); } catch (e) { w.foot.textContent = `verbinding met ${url} mislukt: ${e.message}`; w.foot.className = "nb-interactive-foot err"; return; }
+      try { ws = new WebSocket(url); } catch (e) { w.foot.textContent = `connection to ${url} failed: ${e.message}`; w.foot.className = "nb-interactive-foot err"; return; }
       w.sock = ws;
       let opened = false;
       ws.onopen = () => {
@@ -1323,10 +1211,10 @@
       ws.onmessage = (e) => widgetSend(w, NB.eventLine("message", String(e.data)), false, true);
       ws.onclose = () => {
         if (w.stopped) return;
-        // De melding blijft onder de cel staan (widgetResult schrijft daar
-        // anders de rondgang).
+        // The message stays below the cell (widgetResult would otherwise write
+        // the round trip there).
         w.retryMs = Math.min(10000, (w.retryMs || 500) * 2);
-        w.offline = `verbinding met ${url} verbroken; opnieuw proberen over ${Math.round(w.retryMs / 1000)} s`;
+        w.offline = `connection to ${url} lost; trying again in ${Math.round(w.retryMs / 1000)} s`;
         if (opened) widgetSend(w, NB.eventLine("disconnected"), false, true);
         w.foot.textContent = w.offline; w.foot.className = "nb-interactive-foot err";
         clearTimeout(w.retry);
@@ -1334,19 +1222,19 @@
       };
     }
 
-    // Een rekenproces (lib/compute.spp, server/rekenen/host.js): het bericht
-    // `bron` van een cel wordt de invoer van de laatste run (wat de engine
-    // compileerde), zodat het rekenproces dezelfde definities met dezelfde
-    // namen krijgt. Een cel kent haar eigen notebook niet; de pagina wel.
+    // A compute process (lib/compute.spp, server/rekenen/host.js): the message
+    // `bron` from a cell becomes the input of the last run (what the
+    // engine compiled), so the compute process gets the same definitions
+    // with the same names. A cell does not know its own notebook; the page does.
     function widgetSocketSend(w, line) {
       if (line === "bron") line = "bron " + String(currentGen ? currentGen.input : "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r");
       if (w.sock && w.sock.readyState === 1) { w.sock.send(line); return; }
-      w.foot.textContent = "niet verbonden: bericht niet verstuurd"; w.foot.className = "nb-interactive-foot err";
+      w.foot.textContent = "not connected: message not sent"; w.foot.className = "nb-interactive-foot err";
     }
 
-    // Een formulier in een interactieve cel: een wijziging wordt een
-    // gebeurtenis `input <veld> <waarde>` (D.Input, lib/display.spp), met ""
-    // als veld voor de hele waarde en voor de constructor van een somtype.
+    // A form in an interactive cell: a change becomes an event
+    // `input <field> <value>` (D.Input, lib/display.spp), with "" as the
+    // field for the whole value and for the constructor of a sum type.
     function widgetFormHandlers(w, f) {
       const fieldName = (k) => (k === null || !f.fields || !f.fields[k] ? "" : f.fields[k].name);
       return {
@@ -1356,8 +1244,8 @@
       };
     }
 
-    // De volgende tik `ms` na het versturen van de vorige (niet na het
-    // antwoord): zo is de periode `ms` zolang een rondgang korter duurt.
+    // The next tick `ms` after sending the previous one (not after the
+    // answer): so the period is `ms` as long as a round trip is shorter.
     function widgetTick(w, sentAt) {
       clearTimeout(w.timer);
       const wait = sentAt === undefined ? w.ms : Math.max(0, w.ms - (performance.now() - sentAt));
@@ -1369,11 +1257,11 @@
 
     function widgetSend(w, ev, isTick, keep) {
       if (w.stopped) return;
-      // Een tik wacht niet in de rij: de volgende komt na het antwoord.
+      // A tick does not wait in the queue: the next comes after the answer.
       if (w.busy || running) {
         if (isTick) { setTimeout(() => widgetSend(w, ev, true), Math.max(10, w.ms)); return; }
-        // Een nieuwe waarde voor hetzelfde veld vervangt de oude in de rij
-        // (een schuifbalk geeft veel wijzigingen achter elkaar).
+        // A new value for the same field replaces the old one in the queue
+        // (a slider gives many changes in a row).
         const m = ev.match(/^input\t[^\t]*\t/);
         if (m) w.queue = w.queue.filter((q) => !q.startsWith(m[0]));
         if (w.queue.length < 20 || keep) w.queue.push(ev);
@@ -1402,16 +1290,16 @@
     function widgetResult(w, r, ms) {
       w.times.push(ms);
       if (w.times.length > 50) w.times.shift();
-      if (!r.success) return widgetStop(w, r.error || "de gebeurtenis mislukte");
-      if (r.trapped) return stopAllWidgets("de engine stopte: voer de cel opnieuw uit");
+      if (!r.success) return widgetStop(w, r.error || "the event failed");
+      if (r.trapped) return stopAllWidgets("the engine stopped: run the cell again");
       if (!SERVER && r.saved && r.saved.length) valuesStoreSoon(r.saved);
       const p = NB.parseNbOutput(r.output);
-      if (p.stale.includes(w.tok)) return widgetStop(w, "verlopen: voer de cel opnieuw uit");
+      if (p.stale.includes(w.tok)) return widgetStop(w, "expired: run the cell again");
       const res = Object.values(p.cells)[0];
-      if (!res) return widgetStop(w, p.error || "geen antwoord van de sessie");
-      // Een fout in update of view: het model blijft, de klok staat stil tot
-      // een volgende gebeurtenis (een klik of toets) wel lukt.
-      if (res.error) { w.foot.textContent = "fout: " + res.error; w.foot.className = "nb-interactive-foot err"; clearTimeout(w.timer); w.errored = true; return; }
+      if (!res) return widgetStop(w, p.error || "no answer from the session");
+      // An error in update or view: the model stays, and the clock stands
+      // still until a later event (a click or key) succeeds.
+      if (res.error) { w.foot.textContent = "error: " + res.error; w.foot.className = "nb-interactive-foot err"; clearTimeout(w.timer); w.errored = true; return; }
       if (w.errored) { w.errored = false; if (w.ms > 0) widgetTick(w); }
       for (const s of p.sends || []) if (s.tok === w.tok) widgetSocketSend(w, s.line);
       if (w.c.output && w.c.output.blocks && w.c.output.blocks[0] && NB.parseInteractive(w.c.output.blocks[0].content)?.tok === w.tok) w.c.output.blocks = res.blocks;
@@ -1429,7 +1317,7 @@
             suffix = " · ⚡ Wasm";
             cls = "nb-interactive-foot wasm";
           } else if (r.hot) {
-            suffix = ` · JMVM (${IS_EN ? "hot → next run: ⚡ Wasm" : "heet → volgende run: ⚡ Wasm"})`;
+            suffix = " · JMVM (hot → next run: ⚡ Wasm)";
             cls = "nb-interactive-foot hot";
           } else {
             suffix = " · JMVM";
@@ -1439,7 +1327,7 @@
           cls = "nb-interactive-foot wasm";
         }
         w.foot.className = cls;
-        w.foot.textContent = `${Math.round(avg)} ${IS_EN ? "ms/event" : "ms per gebeurtenis"}${suffix}`;
+        w.foot.textContent = `${Math.round(avg)} ms/event${suffix}`;
       }
     }
 
@@ -1450,7 +1338,7 @@
       clearTimeout(w.retry);
       if (w.sock) { try { w.sock.close(); } catch (e) {} }
       widgets.delete(w.key);
-      deadToks.set(w.key, why || "gestopt: voer de cel opnieuw uit");
+      deadToks.set(w.key, why || "stopped: run the cell again");
       if (why && w.foot) { w.foot.textContent = why; w.foot.className = "nb-interactive-foot note"; }
     }
 
@@ -1459,7 +1347,7 @@
       engineGen++;
     }
 
-    // Widgets waarvan de cel weg is of iets anders toont, stoppen.
+    // Widgets whose cell is gone or shows something else stop.
     function sweepWidgets() {
       for (const w of [...widgets.values()]) {
         const o = w.c.output;
@@ -1469,16 +1357,16 @@
     }
 
     // ---- formulieren (D.form, D.slider, D.choice; lib/display.spp) -------
-    // Een wijziging wordt Sapl-tekst in de definitie die de cel noemt
-    // (`D.form opties` -> `opties = Opties 3 10 True`), en die cel draait
-    // opnieuw met wat ervan afhangt. De waarde staat zo in het notebook zelf.
+    // A change becomes Sapl text in the definition the cell names
+    // (`D.form options` -> `options = Options 3 10 True`), and that cell runs
+    // again with what depends on it. So the value is in the notebook itself.
     function formSignature(c, b) {
       const f = NB.parseForm(b.content);
       if (!f) return "";
       return [NB.formBinding(c.source), formShape(f)].join("|");
     }
 
-    // Wat gelijk moet blijven om een formulier alleen nieuwe waarden te geven.
+    // What must stay the same to give a form only new values.
     function formShape(f) {
       const shape = f.kind === "record" || f.kind === "sum" ? f.fields.map((x) => x.name + ":" + x.type).join(",") + "|" + f.con
         : f.kind === "slider" ? [f.type, f.lo, f.hi].join(",") : f.kind === "choice" ? f.options.join("\t") : f.type;
@@ -1500,19 +1388,19 @@
       if (!def) {
         const p = document.createElement("pre");
         p.className = "note";
-        p.textContent = name ? `alleen lezen: geen definitie ${name} = ... in een codecel` : "alleen lezen: geef als laatste argument de naam van een definitie, bv. x = 5 en D.slider 0 10 x";
+        p.textContent = name ? `read only: no definition ${name} = ... in a code cell` : "read only: give the name of a definition as the last argument, e.g. x = 5 and D.slider 0 10 x";
         out.appendChild(p);
       }
       out._form = { sig: formSignature(c, b), update: form.update };
     }
 
-    // Het formulier zelf (een gewone cel en een interactieve cel). `h` is
-    // null (alleen lezen) of { edit(k, soort, waarde), switchCon(con),
-    // canSwitch(con) }; k is het veldnummer, of null voor de hele waarde.
+    // The form itself (an ordinary cell and an interactive cell). `h` is
+    // null (read only) or { edit(k, kind, value), switchCon(con),
+    // canSwitch(con) }; k is the field number, or null for the whole value.
     function buildForm(f, name, h) {
       const box = document.createElement("div");
       box.className = "nb-form";
-      const inputs = [];   // per veld: { set(value) }
+      const inputs = [];   // per field: { set(value) }
       const edit = (k, type) => h ? (raw) => h.edit(k, type, raw) : null;
       if (f.kind === "record") {
         const con = document.createElement("div");
@@ -1521,7 +1409,7 @@
         box.appendChild(con);
         f.fields.forEach((fl, k) => inputs.push(addInput(box, fl.name, fl.type, fl.value, fieldExtra(fl), edit(k, fl.type))));
       } else if (f.kind === "sum") {
-        // Een somtype: eerst de constructor, dan de velden van die constructor.
+        // A sum type: first the constructor, then the fields of that constructor.
         const lab = document.createElement("label");
         lab.textContent = (name ? name + " :: " : "") + f.type;
         box.appendChild(lab);
@@ -1530,7 +1418,7 @@
         for (const a of f.alts) {
           const op = document.createElement("option");
           op.value = a.con; op.textContent = a.con;
-          if (h && a.con !== f.con && !h.canSwitch(a.con)) { op.disabled = true; op.title = "geen standaardwaarde voor een veld"; }
+          if (h && a.con !== f.con && !h.canSwitch(a.con)) { op.disabled = true; op.title = "no default value for a field"; }
           sel.appendChild(op);
         }
         sel.value = f.con;
@@ -1550,10 +1438,10 @@
       };
     }
 
-    // Een veld van een opsommingstype (soort con): een keuzelijst.
+    // A field of an enumeration type (kind con): a drop-down list.
     function fieldExtra(fl) { return fl.type === "con" ? { kind: "choice", options: fl.opts } : null; }
 
-    // Eén invoerelement; `extra` is het slider-/keuzeformulier zelf.
+    // One input element; `extra` is the slider or choice form itself.
     function addInput(box, label, type, value, extra, onChange) {
       const lab = document.createElement("label");
       lab.textContent = label;
@@ -1580,8 +1468,8 @@
         input.value = value;
         input.addEventListener("change", () => onChange && onChange(input.value));
         box.appendChild(input);
-        // Niet terwijl het veld de focus heeft: in een interactieve cel kan het
-        // antwoord op een tik die al onderweg was nog de oude waarde tonen.
+        // Not while the field has the focus: in an interactive cell the answer
+        // to a tick that was already under way may still show the old value.
         set = (v) => { if (document.activeElement !== input) input.value = v; };
       } else if (type === "bool") {
         input = document.createElement("input");
@@ -1599,7 +1487,7 @@
         box.appendChild(input);
         set = (v) => { if (document.activeElement !== input) input.value = v; };
       } else {
-        // Een veld zonder bekend type (een lijst, een ander record): tonen.
+        // A field without a known type (a list, another record): show it.
         const span = document.createElement("span");
         span.className = "ro";
         span.textContent = value;
@@ -1616,21 +1504,21 @@
     function formEdit(name, field, type, raw) {
       const lit = type === "raw" ? raw : NB.saplLiteral(type, raw);
       const def = NB.findDefinition(cells, name);
-      if (lit === null || !def) return;   // ongeldige invoer: niets doen (het veld blijft staan)
+      if (lit === null || !def) return;   // invalid input: do nothing (the field stays as it is)
       const r = NB.rewriteDefinition(cells[def.cell].source, name, field, lit);
       if (r.error) { showBanner(r.error); return; }
       cells[def.cell].source = r.source;
       const ta = document.querySelector(`.cell[data-index="${def.cell}"] textarea`);
       if (ta) { ta.value = r.source; autoGrow(ta); }
       save();
-      // Draait er al iets (een schuifbalk geeft veel wijzigingen achter
-      // elkaar), dan daarna één keer, met de laatste waarde.
+      // If something is running already (a slider gives many changes in a
+      // row), then once afterwards, with the last value.
       if (running) formRunQueued = def.cell;
       else runCell(def.cell);
     }
 
-    // Een andere constructor van een somtype: de hele definitie wordt de
-    // nieuwe waarde (velden die in beide constructors staan, blijven).
+    // Another constructor of a sum type: the whole definition becomes the
+    // new value (fields that are in both constructors stay).
     function formSwitch(name, f, con) {
       const def = NB.findDefinition(cells, name);
       if (!def) return;
@@ -1648,7 +1536,7 @@
         for (const cellText of line.split("\t")) {
           const td = document.createElement(r === 0 ? "th" : "td");
           td.textContent = cellText;
-          // Getallen rechts, tekst links.
+          // Numbers right, text left.
           if (r > 0 && !/^\s*-?\d+(\.\d+)?(e[+-]?\d+)?\s*$/i.test(cellText)) td.style.textAlign = "left";
           tr.appendChild(td);
         }
@@ -1690,7 +1578,7 @@
       save(); renderAll(); focusCell(cells.length - 1);
     }
 
-    // ---- bestanden ------------------------------------------------------
+    // ---- files ----------------------------------------------------------
     function load(text, name, autoRun) {
       notebookGen++;
       pendingRunAll = !!autoRun;
@@ -1705,7 +1593,7 @@
       el("chk-hide-code").checked = !!settings.hideCode;
       document.body.classList.toggle("hide-code", !!settings.hideCode);
       applyStyle();
-      // engine= uit het notebook, tenzij ?engine= in de adresbalk staat
+      // engine= from the notebook, unless ?engine= is in the address bar
       if (!SERVER && !new URLSearchParams(location.search).get("engine")) {
         const eng = settings.engine || "jmvm";
         if (eng !== currentEngine) {
@@ -1720,7 +1608,7 @@
       if (!(autoRun && ready && !running)) warmWhenReady();
       if (!presentStarted) {
         presentStarted = true;
-        // ?presenteer=1: meteen presenteren, bij #dia=n op die dia.
+        // ?presenteer=1: present at once, with #dia=n on that slide.
         if (new URLSearchParams(location.search).get("presenteer") === "1") {
           const m = location.hash.match(/dia=(\d+)/);
           setPresent(true, m ? Number(m[1]) - 1 : 0);
@@ -1730,9 +1618,9 @@
     }
 
     // ---- presentatiemodus -----------------------------------------------
-    // Dezelfde cellen en dezelfde sessie, alleen een andere weergave: de
-    // cellen van één dia, groter, zonder knoppenbalk. Code is verborgen tot
-    // je hem per dia toont (C); bewerken en uitvoeren werkt dan als altijd.
+    // The same cells and the same session, only another view: the cells
+    // of one slide, larger, without the button bar. Code is hidden until you
+    // show it per slide (C); editing and running then work as always.
     let present = false, slide = 0, presentCode = false, presentStarted = false;
 
     function slideOf(i) {
@@ -1742,8 +1630,8 @@
       return k;
     }
 
-    // De cel waar je in het notebook bent: die met de focus, anders de
-    // eerste die bovenin beeld staat.
+    // The cell where you are in the notebook: the one with the focus,
+    // otherwise the first one at the top of the screen.
     function currentCellIndex() {
       const rows = [...document.querySelectorAll("#cells .cell")];
       const f = rows.find((r) => r.classList.contains("focus"));
@@ -1753,8 +1641,8 @@
       return r ? Number(r.dataset.index) : 0;
     }
 
-    // Een eigen stylesheet (`stijl=pad.css` in de instellingen, het pad vanaf websapl/)
-    // en de banner (`//%% [banner] ...`); zie NB.parseSettings.
+    // A style sheet of its own (`stijl=path.css` in the settings, the path
+    // from websapl/) and the banner (`//%% [banner] ...`); see NB.parseSettings.
     function applyStyle() {
       let link = document.getElementById("nb-style");
       if (settings.style) {
@@ -1788,10 +1676,10 @@
       redrawVisible();
     }
 
-    // Een plaatje opnieuw tekenen op zijn huidige grootte als die verandert:
-    // het werd getekend voordat het canvas zijn maat had, terwijl zijn dia
-    // verborgen was, of in de kleinere notebookweergave. Een verborgen canvas
-    // (breedte 0) blijft zoals het is.
+    // Draw a picture again at its current size when that changes: it was
+    // drawn before the canvas had its size, while its slide was hidden, or
+    // in the smaller notebook view. A hidden canvas (width 0) stays as it
+    // is.
     function watchCanvas(cv, r, content) {
       cv._redraw = () => {
         if (!cv.getBoundingClientRect().width) return;
@@ -1844,9 +1732,9 @@
       else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
     }
 
-    // Toetsen. Wie typt (een codecel, een formulierveld) of een
-    // interactieve cel met de focus bedient, houdt zijn toetsen: dan
-    // bladert niets, behalve PageDown/PageUp (een clicker) bij een
+    // Keys. Whoever types (a code cell, a form field) or works an
+    // interactive cell with the focus keeps their keys: then nothing turns
+    // the slide, except PageDown/PageUp (a clicker) in a
     // interactieve cel.
     document.addEventListener("keydown", (e) => {
       const t = e.target;
@@ -1885,13 +1773,13 @@
     async function saveToServer() {
       let target = fileName.includes("/") ? fileName : null;
       if (!target) {
-        target = prompt("Opslaan als (pad in de repo):", "notebooks/" + fileName);
+        target = prompt("Save as (path in the repository):", "notebooks/" + fileName);
         if (!target) return;
         fileName = target;
         el("nb-name").textContent = fileName;
       }
       const res = await fetch("/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target, content: NB.serializeNotebook(cells, settings) }) });
-      setStatus(res.ok ? "opgeslagen: " + target : "opslaan mislukt");
+      setStatus(res.ok ? "saved: " + target : "save failed");
       save();
     }
 
@@ -1908,15 +1796,15 @@
     async function loadExample(path, autoRun) {
       if (SERVER) {
         const res = await fetch("/api/file?path=" + encodeURIComponent(path));
-        if (!res.ok) return showBanner("Notebook niet gevonden: " + path);
+        if (!res.ok) return showBanner("Notebook not found: " + path);
         return load((await res.json()).content, path, autoRun);
       }
       const res = await fetch(path + "?v=" + Date.now());
-      if (!res.ok) return showBanner("Voorbeeld niet gevonden: " + path);
+      if (!res.ok) return showBanner("Example not found: " + path);
       load(await res.text(), path.split("/").pop(), autoRun);
     }
 
-    // Workbench: alle notebooks onder notebooks/ in de keuzelijst.
+    // Workbench: all notebooks under notebooks/ in the drop-down list.
     async function listServerNotebooks() {
       try {
         const r = await (await fetch("/api/notebook/list")).json();
@@ -1930,36 +1818,8 @@
       } catch (_) {}
     }
 
-    function translateStatus(t) {
-      if (!IS_EN) return t;
-      if (t === "engine laden…") return "loading engine…";
-      if (t === "uitvoeren…") return "running…";
-      if (t === "klaar") return "ready";
-      if (t === "klaar (lokale tools)") return "ready (local tools)";
-      if (t === "gestopt") return "stopped";
-      if (t === "gestopt (engine opnieuw klaar)") return "stopped (engine ready)";
-      if (t === "volgorde gewijzigd: voer opnieuw uit") return "order changed: run again";
-      if (t === "engine gewijzigd: voer opnieuw uit") return "engine changed: run again";
-      if (t === "opslaan mislukt") return "save failed";
-      if (t.startsWith("opgeslagen: ")) return "saved: " + t.slice("opgeslagen: ".length);
-      const cellM = t.match(/^cel \[(\d+)\] bezig…$/);
-      if (cellM) return `running cell [${cellM[1]}]…`;
-      const doneM = t.match(/^klaar \((.+?), (alles|(\d+) cellen?)(.*)\)$/);
-      if (doneM) {
-        const timing = doneM[1]
-          .replace(/(\d+) cel in Wasm/, "$1 cell in Wasm")
-          .replace(/(\d+) cellen in Wasm/, "$1 cells in Wasm");
-        const scope = doneM[2] === "alles" ? "all" : `${doneM[3]} ${doneM[3] === "1" ? "cell" : "cells"}`;
-        const extra = doneM[4]
-          .replace(/waarden teruggezet/, "values restored")
-          .replace(/waarde teruggezet/, "value restored");
-        return `ready (${timing}, ${scope}${extra})`;
-      }
-      return t;
-    }
-
     function setStatus(t) {
-      const s = translateStatus(t);
+      const s = t;
       el("status").textContent = s;
       el("present-status").textContent = s;
     }
@@ -1982,14 +1842,14 @@
         el("sel-engine").addEventListener("change", (e) => {
           const hadRun = running || cells.some((c) => c.output);
           currentEngine = ENGINES.includes(e.target.value) ? e.target.value : "jmvm";
-          // gaat mee in het notebook (engine=wasm|auto), net als de volgorde
+          // saved in the notebook (engine=wasm|auto), like the order
           if (currentEngine === "jmvm") delete settings.engine; else settings.engine = currentEngine;
           save();
           const u = new URL(location.href);
           if (currentEngine === "jmvm") u.searchParams.delete("engine");
           else u.searchParams.set("engine", currentEngine);
           history.replaceState(null, "", u.pathname + u.search + u.hash);
-          stopAllWidgets("engine gewijzigd: voer de cel opnieuw uit");
+          stopAllWidgets("engine changed: run the cell again");
           for (const c of cells) if (c.output) c.stale = true;
           renderOutputs();
           if (hadRun) {
@@ -1998,7 +1858,7 @@
               formRunQueued = null;
               currentGen = null;
               pendingRunAll = true;
-              setStatus("uitvoeren…");
+              setStatus("running…");
             } else if (ready) {
               runAll();
             } else {
@@ -2006,7 +1866,7 @@
             }
           } else {
             if (worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
-            setStatus("engine gewijzigd: voer opnieuw uit");
+            setStatus("engine changed: run again");
           }
         });
       }
@@ -2014,7 +1874,7 @@
     el("sel-order").addEventListener("change", (e) => {
       settings.order = e.target.value;
       save();
-      setStatus("volgorde gewijzigd: voer opnieuw uit");
+      setStatus("order changed: run again");
     });
     el("chk-values").addEventListener("change", (e) => {
       settings.values = e.target.checked;
@@ -2029,6 +1889,7 @@
     el("btn-add-code").addEventListener("click", () => addCell("code"));
     el("btn-add-md").addEventListener("click", () => addCell("markdown"));
     el("btn-add-lc").addEventListener("click", () => addCell("lc"));
+    if (SERVER) el("btn-add-lc").hidden = false;   // lc_repl runs natively there
     el("btn-add-hs").addEventListener("click", () => addCell("hs"));
     el("btn-add-type").addEventListener("click", () => addCell("type"));
     el("btn-save").addEventListener("click", download);
@@ -2049,7 +1910,7 @@
 
     if (SERVER) {
       listServerNotebooks();
-      el("btn-save").title = "Opslaan in de repo";
+      el("btn-save").title = "Save in the repository";
       const back = document.querySelector(".brand a");
       back.href = "/"; back.textContent = "Workbench ›";
     }
@@ -2068,9 +1929,8 @@
       });
     }
     if (nbParam) loadExample(nbParam);
-    else if (IS_EN) loadExample("notebooks/examples_en.spp");
     else if (stored && stored.text) load(stored.text, stored.fileName);
-    else loadExample("notebooks/kennismaking.spp");
+    else loadExample("notebooks/examples_en.spp");
     startWorker();
   })();
   </script>

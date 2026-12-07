@@ -1,25 +1,25 @@
-// r2w_laad.js -- runtime (rt_wasm.c via emcc) + programma (sapl_naar_wasm.py) samen laden en
-// draaien; voor node en de browser (proef retag2wasm, 20 nov 2026, README.md hier).
+// r2w_laad.js -- load and run the runtime (rt_wasm.c through emcc) and a program together;
+// for node and the browser (retag2wasm, 20 Nov 2026, see README.md here).
 //
 //   const { draaiR2w, maakSessie } = require("./r2w_laad.js")
-//   x = await draaiR2w(rt, progModule, meta, io)       // klassiek: één programma per sessie
-//   s = await maakSessie(rt, io)                       // incrementeel: meerdere modules + opruimen
+//   x = await draaiR2w(rt, progModule, meta, io)       // classic: one program per session
+//   s = await maakSessie(rt, io)                       // incremental: several modules + clean-up
 //
-// De voortzettingsvorm (R2W_CPS, *.k.wasm) houdt de aanroepstack in het geheugen van de module;
-// boven de grens env.kspl roept het programma env.kover aan, en dat gooit deze fout.
+// The continuation form (R2W_CPS, *.k.wasm) keeps the call stack in the module's memory;
+// above the limit env.kspl the program calls env.kover, and that throws this error.
 class EigenStackVol extends Error {}
 
 async function draaiR2w(rt, progModule, meta, io = null) {
   const uit = [], fouten = [];
-  const invoer = io ? new TextEncoder().encode(io.stdin) : new Uint8Array(0);
+  const input = io ? new TextEncoder().encode(io.stdin) : new Uint8Array(0);
   let ip = 0, inst = null;
   const exnTag = new WebAssembly.Tag({ parameters: [] });
   const t0 = performance.now();
   const m = await rt.create({
     noInitialRun: true,
-    instantiateWasm: (imp, klaar) => { WebAssembly.instantiate(rt.module, imp).then((i) => { inst = i; klaar(i, rt.module); }); return {}; },
+    instantiateWasm: (imp, done) => { WebAssembly.instantiate(rt.module, imp).then((i) => { inst = i; done(i, rt.module); }); return {}; },
     print: (s) => uit.push(s), printErr: (s) => fouten.push(s),
-    stdin: () => (ip < invoer.length ? invoer[ip++] : null),
+    stdin: () => (ip < input.length ? input[ip++] : null),
     _r2wRaiseExn: () => { throw new WebAssembly.Exception(exnTag, []); },
     _r2wKover: () => { throw new EigenStackVol("the program's own stack is full"); },
   });
@@ -32,11 +32,11 @@ async function draaiR2w(rt, progModule, meta, io = null) {
   const contab = ex.rt_contab();
   const rtImp = {};
   for (const k of Object.keys(ex)) if (k.startsWith("rt_")) rtImp[k] = ex[k];
-  // R2W_TEL=1 (node): tel de aanroepen per runtimefunctie (via een JS-omhulsel: traag, alleen om te tellen)
+  // R2W_TEL=1 (node): count the calls per runtime function (through a JS wrapper: slow, only for counting)
   const tel = typeof process !== "undefined" && process.env && process.env.R2W_TEL ? {} : null;
   if (tel) for (const k of Object.keys(rtImp)) { const f = rtImp[k]; tel[k] = 0; rtImp[k] = (...a) => { tel[k]++; return f(...a); }; }
-  // proef stacksegmenten (meta.seg): seg.call schort de huidige stack op en draait het doel
-  // via de promising export run_seg op een verse stack
+  // trial of stack segments (meta.seg): seg.call suspends the current stack and runs the
+  // target through the promising export run_seg on a fresh stack
   let runSeg = null, nSeg = 0;
   const segImp = meta.seg ? { call: new WebAssembly.Suspending(async (...a) => { nSeg++; return await runSeg(...a); }) } : undefined;
   const p = await WebAssembly.instantiate(progModule, {
@@ -52,13 +52,13 @@ async function draaiR2w(rt, progModule, meta, io = null) {
   if (meta.seg) runSeg = WebAssembly.promising(p.exports.run_seg);
   if (typeof process !== "undefined" && process.env && process.env.R2W_TOON) console.error(JSON.stringify({ tbase, dbase, hendp: ex.rt_hend_addr(), contab, caftab: ex.rt_caftab() }));
   p.exports.init();
-  if (io) for (const [pad, b] of Object.entries(io.bestanden || {})) { const d = pad.slice(0, pad.lastIndexOf("/")); if (d) m.FS.mkdirTree(d); m.FS.writeFile(pad, b); }
+  if (io) for (const [fp, b] of Object.entries(io.bestanden || {})) { const d = fp.slice(0, fp.lastIndexOf("/")); if (d) m.FS.mkdirTree(d); m.FS.writeFile(fp, b); }
   const t1 = performance.now();
-  // fout: de melding; foutSoort: de naam van wat er gegooid werd (RangeError, InternalError, ...),
-  // om een stack-overflow te herkennen zonder op de tekst te gokken
+  // fout: the message; foutSoort: the name of what was thrown (RangeError, InternalError, ...),
+  // to recognize a stack overflow without guessing from the text
   let fout = null, foutSoort = null;
   const vang = (e) => { fout = String(e && e.message || e); foutSoort = (e && e.constructor && e.constructor.name) || typeof e; };
-  // R2W_JSPI=1 (of io.jspi): main op een eigen stack via WebAssembly.promising (proef)
+  // R2W_JSPI=1 (or io.jspi): main on a stack of its own through WebAssembly.promising (a trial)
   const jspi = meta.seg || (io && io.jspi) || (typeof process !== "undefined" && process.env && process.env.R2W_JSPI === "1");
   if (jspi) {
     try { await WebAssembly.promising(ex.main)(0, 0); }
@@ -73,9 +73,9 @@ async function draaiR2w(rt, progModule, meta, io = null) {
   return { nSeg, ms: t2 - t1, totaal: t2 - t0, uit, fouten, fout, foutSoort, uitBestand, geheugen: ex.memory.buffer.byteLength };
 }
 
-// Was de fout van draaiR2w een stack-overflow van de engine (niet een eigen fout van de
-// runtime)? V8 en JavaScriptCore gooien een RangeError, SpiderMonkey een InternalError.
-// de eigen stack van de voortzettingsvorm vol (zie EigenStackVol)
+// Was the error of draaiR2w a stack overflow of the engine (not an error of the runtime
+// itself)? V8 and JavaScriptCore throw a RangeError, SpiderMonkey an InternalError.
+// the own stack of the continuation form full (see EigenStackVol)
 draaiR2w.isOwnStackFull = function (x) { return x.foutSoort === "EigenStackVol"; };
 
 draaiR2w.isStackOverflow = function (x) {
@@ -85,19 +85,20 @@ draaiR2w.isStackOverflow = function (x) {
   return false;
 };
 
-// Incrementele sessie: meerdere losse wasm-modules tegen één gedeeld WebAssembly.Memory en één
-// groeiende WebAssembly.Table laden, gebruiken, afschrijven en na gcollect() opruimen.
+// Incremental session: load several separate wasm modules against one shared
+// WebAssembly.Memory and one growing WebAssembly.Table, use them, write them off and clean
+// them up after gcollect().
 async function maakSessie(rt, io = null) {
-  let uit = [], fouten = [];
-  const invoer = io && io.stdin ? new TextEncoder().encode(io.stdin) : new Uint8Array(0);
+  let out = [], fouten = [];
+  const input = io && io.stdin ? new TextEncoder().encode(io.stdin) : new Uint8Array(0);
   let ip = 0, inst = null;
   const exnTag = new WebAssembly.Tag({ parameters: [] });
   const m = await rt.create({
     noInitialRun: true,
-    instantiateWasm: (imp, klaar) => { WebAssembly.instantiate(rt.module, imp).then((i) => { inst = i; klaar(i, rt.module); }); return {}; },
-    print: (s) => uit.push(s),
+    instantiateWasm: (imp, done) => { WebAssembly.instantiate(rt.module, imp).then((i) => { inst = i; done(i, rt.module); }); return {}; },
+    print: (s) => out.push(s),
     printErr: (s) => fouten.push(s),
-    stdin: () => (ip < invoer.length ? invoer[ip++] : null),
+    stdin: () => (ip < input.length ? input[ip++] : null),
     _r2wRaiseExn: () => { throw new WebAssembly.Exception(exnTag, []); },
     _r2wKover: () => { throw new EigenStackVol("the program's own stack is full"); },
   });
@@ -159,7 +160,7 @@ async function maakSessie(rt, io = null) {
     const tbase = allocTable(tlen);
     const dlen = (meta.data || 0) + 16;
     const dbase = ex.malloc(dlen);
-    if (!dbase) throw new Error(`malloc mislukt voor dbase (${dlen} bytes)`);
+    if (!dbase) throw new Error(`malloc failed for dbase (${dlen} bytes)`);
     const modId = ex.rt_mod_begin(tbase, tlen, dbase, dlen, meta.ncon || 0, meta.ncaf || 0, meta.ntid || 0);
     const contab = ex.rt_mod_contab(modId);
     const caftab = ex.rt_mod_caftab(modId);
@@ -248,7 +249,7 @@ async function maakSessie(rt, io = null) {
       if (argRoots.length === 0) return ex.rt_call0(tidx, mode);
       if (argRoots.length === 1) return ex.rt_call1(tidx, mode, argRoots[0]);
       if (argRoots.length === 2) return ex.rt_call2(tidx, mode, argRoots[0], argRoots[1]);
-      throw new Error(`call ondersteunt hoogstens 2 argumenten (kreeg ${argRoots.length})`);
+      throw new Error(`call supports at most 2 arguments (got ${argRoots.length})`);
     }, () => ex.rt_resume_exn(mode));
   }
 
@@ -267,7 +268,7 @@ async function maakSessie(rt, io = null) {
   function rootString(s) {
     const bytes = new TextEncoder().encode(String(s));
     const buf = ex.malloc(Math.max(1, bytes.length));
-    if (!buf) throw new Error(`malloc mislukt voor string (${bytes.length} bytes)`);
+    if (!buf) throw new Error(`malloc failed for string (${bytes.length} bytes)`);
     const h = ex.rt_root_new();
     try {
       if (bytes.length > 0) new Uint8Array(ex.memory.buffer).set(bytes, buf);
@@ -294,7 +295,7 @@ async function maakSessie(rt, io = null) {
     try {
       const ptr = ex.rt_str_data(sh);
       const len = ex.rt_str_len(sh);
-      if (!ptr || len < 0) throw new Error("packRoot: geen string");
+      if (!ptr || len < 0) throw new Error("packRoot: not a string");
       return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
     } finally {
       ex.rt_root_free(sh);
@@ -304,7 +305,7 @@ async function maakSessie(rt, io = null) {
   function tryUnpack(strOrBytes) {
     const bytes = typeof strOrBytes === "string" ? new TextEncoder().encode(strOrBytes) : strOrBytes;
     const buf = ex.malloc(bytes.length + 1);
-    if (!buf) throw new Error(`malloc mislukt voor unpack (${bytes.length} bytes)`);
+    if (!buf) throw new Error(`malloc failed for unpack (${bytes.length} bytes)`);
     try {
       const mem = new Uint8Array(ex.memory.buffer);
       mem.set(bytes, buf);
@@ -312,7 +313,7 @@ async function maakSessie(rt, io = null) {
       const rh = ex.rt_unpack_try(buf, bytes.length);
       if (rh >= 0) return { ok: true, root: rh };
       if (rh === -2) return { ok: false, missing: readCString(ex.rt_last_missing()) };
-      return { ok: false, error: readCString(ex.rt_last_error()) || "unpack mislukt" };
+      return { ok: false, error: readCString(ex.rt_last_error()) || "unpack failed" };
     } finally {
       ex.free(buf);
     }
@@ -323,11 +324,11 @@ async function maakSessie(rt, io = null) {
       const r = tryUnpack(strOrBytes);
       if (r.ok) return r.root;
       if (r.missing) {
-        const geladen = await losOp(r.missing);
-        if (!geladen) throw new Error(`onbekend symbool bij unpack: ${r.missing}`);
+        const loaded = await losOp(r.missing);
+        if (!loaded) throw new Error(`unknown symbol at unpack: ${r.missing}`);
         continue;
       }
-      throw new Error(r.error || "unpack mislukt");
+      throw new Error(r.error || "unpack failed");
     }
     throw new Error("unpackMetBijladen: te veel bijlaad-stappen (> 16)");
   }
@@ -368,7 +369,7 @@ async function maakSessie(rt, io = null) {
       stackCap: ex.rt_stats_stack_cap ? ex.rt_stats_stack_cap() : 0,
       memoryBytes: ex.memory.buffer.byteLength,
     }),
-    output: () => { const r = uit.slice(); uit.length = 0; return r; },
+    output: () => { const r = out.slice(); out.length = 0; return r; },
     errors: () => { const r = fouten.slice(); fouten.length = 0; return r; },
   };
 }

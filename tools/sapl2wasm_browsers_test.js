@@ -23,29 +23,29 @@ const stop = (code) => { try { browser && browser.kill(); } catch (_) {} try { p
 
 const srv = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
-  if (req.method === "POST" && url.pathname === "/rapport") {
+  if (req.method === "POST" && url.pathname === "/report") {
     let body = ""; req.on("data", (d) => (body += d));
     req.on("end", () => {
       res.end("ok");
       const r = JSON.parse(body);
       console.log(r.userAgent);
-      const vormen = [...new Set(r.rijen.map((x) => x.eigen.vorm + (x.eigen.auto ? " (automatisch)" : "")))];
+      const vormen = [...new Set(r.rows.map((x) => x.own.form + (x.own.auto ? " (automatisch)" : "")))];
       console.log("eigen stack via: " + vormen.join(", "));
       let fail = 0, door = 0;
       let doorE = 0;
       const f = (x) => (x.ok ? `${x.ms} ms (${(r0.jmvm / Math.max(1, x.ms)).toFixed(1)}×)${x.same ? "" : " ANDERE UITVOER"}` : x.stack ? "stack" : `fout (${x.stage})`);
       let r0;
-      for (const x of r.rijen) {
+      for (const x of r.rows) {
         r0 = x;
-        const d = x.direct, e = x.eigen;
+        const d = x.direct, e = x.own;
         if (d.ok && d.same) door++;
         if (e.ok && e.same) doorE++;
         // direct: dezelfde uitvoer of de stackmelding; eigen stack: altijd dezelfde uitvoer
         const ok = ((d.ok && d.same) || d.stack) && e.ok && e.same;
         if (!ok) fail = 1;
-        console.log(`${ok ? "ok  " : "FOUT"}  ${x.naam.padEnd(10)} JMVM ${x.jmvm} ms · direct ${f(d)} · eigen stack ${f(e)}`);
+        console.log(`${ok ? "ok  " : "FOUT"}  ${x.name.padEnd(10)} JMVM ${x.jmvm} ms · direct ${f(d)} · eigen stack ${f(e)}`);
       }
-      console.log(`direct ${door} van ${r.rijen.length}, eigen stack ${doorE} van ${r.rijen.length} via wasm (zelfde uitvoer als de JMVM)`);
+      console.log(`direct ${door} van ${r.rows.length}, eigen stack ${doorE} van ${r.rows.length} via wasm (zelfde uitvoer als de JMVM)`);
       stop(fail);
     });
     return;
@@ -57,7 +57,7 @@ const srv = http.createServer((req, res) => {
   fs.createReadStream(p).pipe(res);
 });
 srv.listen(0, "127.0.0.1", () => {
-  const url = `http://127.0.0.1:${srv.address().port}/sapl2wasm.html?alles=1&rapport=/rapport&eigen=${vorm}`;
+  const url = `http://127.0.0.1:${srv.address().port}/sapl2wasm.html?all=1&report=/report&own=${vorm}`;
   console.error(`pagina: ${url}`);
   const headless = !!process.env.HEADLESS;
   if (welke === "firefox") {

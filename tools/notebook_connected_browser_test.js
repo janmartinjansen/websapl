@@ -71,7 +71,7 @@ async function pagina(wsUrl) {
       await p.send("Page.navigate", { url: `${page}nb=${NB_REL}&run=1` });
     }
     check("A en B: verbonden, versie 0", await A.waitFor(`/versie 0/.test(${BEELD})`, 90000) && await B.waitFor(`/versie 0/.test(${BEELD})`, 90000), `A: ${await A.beeld()}\nB: ${await B.beeld()}`);
-    check("de widget kent de url", (await A.ev(`${W}.root.title`)) === `verbonden met ws://localhost:${HOST_PORT}/: klik of typ (met de focus hier)`, await A.ev(`${W}.root.title`));
+    check("de widget kent de url", (await A.ev(`${W}.root.title`)) === `connected to ws://localhost:${HOST_PORT}/: click or type (with the focus here)`, await A.ev(`${W}.root.title`));
 
     const klik = `(() => { const r = ${W}.root; r.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 5, clientY: 5 })); })()`;
     const toets = (k) => `(() => { const r = ${W}.root; r.focus(); r.dispatchEvent(new KeyboardEvent("keydown", { key: "${k}", bubbles: true })); })()`;
@@ -123,7 +123,7 @@ async function pagina(wsUrl) {
 
     // De server stopt: de cel meldt dat de verbinding weg is.
     host.kill("SIGKILL");
-    check("server weg: A meldt het onder de cel", await A.waitFor(`/verbinding .* verbroken/.test(${W}.foot.textContent) && /de verbinding is weg/.test(${BEELD})`), (await A.ev(`${W}.foot.textContent`)) + " / " + (await A.beeld()));
+    check("server weg: A meldt het onder de cel", await A.waitFor(`/connection .* lost/.test(${W}.foot.textContent) && /de verbinding is weg/.test(${BEELD})`), (await A.ev(`${W}.foot.textContent`)) + " / " + (await A.beeld()));
     A.ws.close(); B.ws.close();
   } catch (e) {
     console.log("FOUT  " + e.stack);

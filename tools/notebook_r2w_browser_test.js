@@ -78,7 +78,7 @@ const RUNNER_HTML = `<!doctype html><meta charset="utf-8"><title>nb r2w browser 
         const st = d.getElementById("status").textContent;
         const ban = d.getElementById("banner") && !d.getElementById("banner").hidden ? d.getElementById("banner").textContent : "";
         if (ban) return { fail: ban + " (" + st + ")" };
-        if (/^(klaar|ready) \\(/.test(st) || /^(gestopt|stopped)$/.test(st)) return { ok: true };
+        if (/^(ready) \\(/.test(st) || /^(stopped)$/.test(st)) return { ok: true };
         return null;
       }, 60000);
       if (done.fail) throw new Error("banner: " + done.fail);
@@ -101,9 +101,9 @@ const RUNNER_HTML = `<!doctype html><meta charset="utf-8"><title>nb r2w browser 
     sel.value = "jmvm";
     sel.dispatchEvent(new Event("change"));
     d.getElementById("btn-run").click();
-    await waitFor(() => /^klaar \\(\\d+ ms/.test(statusOf(d)));
+    await waitFor(() => /^ready \\(\\d+ ms/.test(statusOf(d)));
     st = statusOf(d);
-    rec("wisselen naar JMVM en draaien werkt", /^klaar \\(\\d+ ms/.test(st) && !d.querySelector(".out .err"), st);
+    rec("wisselen naar JMVM en draaien werkt", /^ready \\(\\d+ ms/.test(st) && !d.querySelector(".out .err"), st);
     sel.value = "r2w";
     sel.dispatchEvent(new Event("change"));
     d.getElementById("btn-run").click();

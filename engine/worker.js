@@ -4,9 +4,9 @@
  * codegen.jvb) completely client-side in the browser.
  */
 
-// De VM-wasm: jmvm.wasm telt alleen calls en creates; met `?tellen=1` op de
-// worker (de pagina geeft dat door als ze zelf `?tellen=1` heeft) de versie
-// die ook elke instructie telt (jmvm_tel.wasm, ~8% trager; 28 oktober 2026,
+// The VM wasm: jmvm.wasm counts only calls and creates; with `?tellen=1` on
+// the worker (the page passes it on when it has `?tellen=1` itself) the
+// version that also counts every instruction (jmvm_tel.wasm, ~8% slower;
 // websapl/tools/build_wasm.sh).
 const JMVM_WASM = (typeof location !== "undefined" && /[?&]tellen=1(&|$)/.test(location.search)) ? "./jmvm_tel.wasm" : "./jmvm.wasm";
 
@@ -18,12 +18,11 @@ let stdlibContent = "";
 // lamlift.jvb (.lfp, private to this repo, D5 of the public-repo plan) is
 // fetched on the first .lfp, not at start-up.
 let lamliftBytecode = null;
-// Het binaire laadformaat (laadformaat/ANALYSE.md, 9 oktober 2026): een
-// compiler als .jvb ophalen (zo'n 2,7x kleiner, en de VM hoeft niets te
-// tokenizen). Sinds 11 oktober 2026 leest de VM-wasm alleen nog .jvb
-// (parser_geen_tekst.cpp); is er alleen een .jmvm, dan zet de tool-wasm die
-// eerst om (textToJvb hieronder). enginePath zegt onder welke naam hij in het
-// VFS staat; de VM herkent het formaat aan de extensie.
+// The binary load format (laadformaat/ANALYSE.md): fetch a compiler as .jvb
+// (about 2.7x smaller, and the VM need not tokenize anything). The VM wasm
+// reads only .jvb; when there is only a .jmvm, the tool wasm converts it
+// first (textToJvb below). enginePath says under which name it is in the
+// VFS; the VM recognizes the format by the extension.
 const enginePath = { lamlift: "/lamlift.jvb", core: "/core.jvb", spp_frontend: "/spp_frontend.jvb" };
 // Toolchain v2 (toolchain/): core.jvb generates Retag and bytecode, builds and
 // links modules; spp_frontend.jvb preprocesses and typechecks .spp. Since 6
@@ -39,8 +38,8 @@ function needCore() {
 function needSppFrontend() {
   if (!sppFrontendBytecode) throw new Error("engine/spp_frontend.jvb (Toolchain v2) could not be loaded");
 }
-// Alleen een echt .jvb-bestand (begint met "JVB0"): een server die voor een
-// ontbrekend bestand een HTML-pagina teruggeeft, mag geen .jvb opleveren.
+// Only a real .jvb file (starts with "JVB0"): a server that returns an HTML
+// page for a missing file must not yield a .jvb.
 function isJvb(bytes) {
   return bytes.length >= 4 && bytes[0] === 74 && bytes[1] === 86 && bytes[2] === 66 && bytes[3] === 48;
 }
@@ -57,18 +56,18 @@ async function fetchEngine(name) {
   return null;
 }
 
-// .jvb of .jmvm-tekst (bytes) -> .jvb.
+// .jvb or .jmvm text (bytes) -> .jvb.
 async function asJvb(bytes) {
   return isJvb(bytes) ? bytes : await textToJvb(new TextDecoder().decode(bytes));
 }
 
-// == De tool-wasm (jvbtool.js: jmvm2jvb + jvb2jmvm, laadformaat/jvbtool_wasm.cpp) ==
-// Zelfde rolverdeling als native: de tekstlezer zit in de converter, niet in
-// de VM. core.jvb schrijft hier .jvb (één compileerrun); de tekst
-// voor het jmvm-tabblad komt uit jvb2jmvm (jvbToText). Tekst die alleen als
-// tekst bestaat (een bewerkt .jmvm-tabblad, een .jmvm uit de bestandsboom,
-// lc_repl.jmvm) zet jmvm2jvb om (textToJvb). jvbForText onthoudt per tekst
-// de bytes, zodat Run na Compile niets hoeft om te zetten.
+// == The tool wasm (jvbtool.js: jmvm2jvb + jvb2jmvm, laadformaat/jvbtool_wasm.cpp) ==
+// The same division of labour as native: the text reader is in the converter,
+// not in the VM. core.jvb writes .jvb here (one compile run); the text for
+// the jmvm tab comes from jvb2jmvm (jvbToText). Text that exists only as text
+// (an edited .jmvm tab, a .jmvm from the file tree, lc_repl.jmvm) is
+// converted by jmvm2jvb (textToJvb). jvbForText remembers the bytes per
+// text, so Run after Compile need not convert anything.
 const jvbForText = new Map();
 function rememberJvb(text, bytes) {
   jvbForText.delete(text);
@@ -88,7 +87,7 @@ async function runJvbTool(args, inPath, inData, outPath, asText) {
   let status = 0;
   try { status = tool.callMain(args); } catch (e) { status = (e && typeof e.status === "number") ? e.status : 1; }
   const meldingen = log.filter((r) => r && !/^Reading file|instr read/.test(r)).join("\n");
-  if (status !== 0 || !tool.FS.analyzePath(outPath).exists) throw new Error(meldingen || args[0] + " mislukt");
+  if (status !== 0 || !tool.FS.analyzePath(outPath).exists) throw new Error(meldingen || args[0] + " failed");
   return tool.FS.readFile(outPath, asText ? { encoding: "utf8" } : undefined);
 }
 async function textToJvb(text) {
@@ -103,8 +102,8 @@ async function jvbToText(bytes) {
   rememberJvb(text, bytes);
   return text;
 }
-// Een .jvb die een compiler in `instance` schreef: de bytes, en in jmvmModule
-// de tekst onder `jmvmPath` en de bytes ernaast (voor RUN met isPath).
+// A .jvb a compiler wrote in `instance`: the bytes, and in jmvmModule the
+// text under `jmvmPath` with the bytes next to it (for RUN with isPath).
 async function takeJvbOutput(instance, jvbPath, jmvmPath) {
   const bytes = instance.FS.readFile(jvbPath);
   const text = await jvbToText(bytes);
@@ -160,10 +159,10 @@ async function resolveImports(source, currentFile = "/workspace/main.cfp", seen 
     const trimmed = line.trim();
     if (trimmed.startsWith("||")) continue;
 
-    // Strip trailing || comments outside string literals. In een string slaat
-    // een backslash het volgende teken over (19 oktober 2026: "/\\" eindigt
-    // op een escape, niet op een escaped quote; daarna werd een "||" in een
-    // string voor commentaar gehouden en de regel afgekapt).
+    // Strip trailing || comments outside string literals. In a string a
+    // backslash skips the next character (19 October 2026: "/\\" ends in an
+    // escape, not in an escaped quote; after it a "||" in a string was taken
+    // for a comment and the line was cut off).
     let inStr = false;
     let cleanLine = "";
     for (let i = 0; i < line.length; i++) {
@@ -205,11 +204,11 @@ async function resolveImports(source, currentFile = "/workspace/main.cfp", seen 
             importedContent = jmvmModule.FS.readFile("/grafisch/graphics.cfp", { encoding: "utf8" });
           }
         } else {
-          // Nog niet in de VFS: een project-eigen bestand (bv. een ander
-          // voorbeeld in dezelfde map) dat nooit apart geopend/gemount is.
-          // Eenmalig ophalen zoals app.js's getFileContentForPath() ook
-          // doet, en in de VFS cachen zodat een herhaalde #import (of een
-          // tweede compilatie) niet opnieuw hoeft te fetchen.
+          // Not in the VFS yet: a file of the project (e.g. another example
+          // in the same directory) that was never opened or mounted on its
+          // own. Fetch it once, as app.js's getFileContentForPath() does,
+          // and cache it in the VFS, so a repeated #import (or a second
+          // compilation) need not fetch it again.
           const fetchPath = importPath.startsWith("/") ? importPath.slice(1) : importPath;
           const res = await fetch("../" + fetchPath);
           if (res.ok) {
@@ -239,9 +238,9 @@ async function resolveImports(source, currentFile = "/workspace/main.cfp", seen 
 /**
  * Initialize the JMVM Module and VFS
  */
-// data.lazyJmvm (28 november 2026): de JMVM (jmvm.js/.wasm en de compilers als
-// .jvb) pas laden bij het eerste bericht dat hem nodig heeft (ensureJmvm); een
-// notebook op engine r2w heeft hem niet nodig (docs/2026-11-28_per_cel_jmvm_wasm_plan.md).
+// data.lazyJmvm (28 November 2026): load the JMVM (jmvm.js/.wasm and the
+// compilers as .jvb) only at the first message that needs it (ensureJmvm); a
+// notebook on engine r2w does not need it.
 let jmvmLazyData = null, jmvmLoadPromise = null;
 async function initEngine(data = {}) {
   if (isInitialized && (jmvmModule || jmvmLazyData)) {
@@ -270,14 +269,14 @@ function ensureJmvm() {
   return jmvmLoadPromise;
 }
 
-// alleen de notebookberichten van engine r2w kunnen zonder JMVM
+// only the notebook messages of engine r2w can do without the JMVM
 function needsJmvm(msg) {
   if (msg.type === "INIT") return false;
   if (["NB_RUN", "NB_MSG", "NB_WARM", "NB_RESET"].includes(msg.type) && msg.engine === "r2w") return false;
   return true;
 }
 
-// stdlib en de bronnen voor #import (ook voor de compiler-tools van r2w)
+// stdlib and the sources for #import (also for the compiler tools of r2w)
 async function initEngineBasis(data) {
   stdlibContent = data.stdlib || "";
   if (!stdlibContent) {
@@ -303,7 +302,7 @@ async function initEngineBasis(data) {
   }
 }
 
-// de JMVM: jmvm.js, de compilers als .jvb, de VM zelf en het opwarmen
+// the JMVM: jmvm.js, the compilers as .jvb, the VM itself and the warm-up
 async function initEngineJmvm(data) {
   if (typeof importScripts === "function") {
     importScripts("./jmvm.js?v=" + Date.now());
@@ -348,20 +347,19 @@ async function initEngineJmvm(data) {
 }
 
 /**
- * Opwarmrun (29 september 2026). V8 (Chrome, Edge) kan een wasm-functie die
- * al draait niet halverwege omzetten naar geoptimaliseerde code. De
- * interpreterlus van de engine blijft daardoor de hele eerste run op de
- * basiscompiler (Liftoff) staan: de eerste zware run van een sessie was ~2x
- * trager dan alle latere (primes 1,13 s tegen 0,57 s, een compilatie van gen1
- * 1,57 s tegen 0,90 s). Een piepkleine run hier start de optimalisatie
- * alvast; die loopt op de achtergrond (~50 ms nodig) terwijl de gebruiker nog
- * typt, en elke latere instantie van dezelfde jmvm.wasm krijgt de
- * geoptimaliseerde code. Kost ~5 ms. In Safari (JavaScriptCore) is er geen
- * verschil tussen koud en warm, daar doet dit niets. Gemeten met
- * websapl/wasm_test/opwarm/; zie wasm_compiler/README.md §8.
+ * Warm-up run (29 September 2026). V8 (Chrome, Edge) cannot switch a wasm
+ * function that is already running to optimized code halfway. The engine's
+ * interpreter loop therefore stays on the baseline compiler (Liftoff) for
+ * the whole first run: the first heavy run of a session was ~2x slower than
+ * all later ones (primes 1.13 s against 0.57 s, a compilation of gen1 1.57 s
+ * against 0.90 s). A tiny run here starts the optimization early; it runs in
+ * the background (~50 ms needed) while the user is still typing, and every
+ * later instance of the same jmvm.wasm gets the optimized code. Costs ~5 ms.
+ * In Safari (JavaScriptCore) there is no difference between cold and warm;
+ * there this does nothing.
  */
-// De opwarmrun als .jvb (de VM-wasm leest geen tekst; 11 oktober 2026),
-// gemaakt met `./jmvm2jvb --nosrc` uit deze tekst (nfib 18, res: 8361):
+// The warm-up run as .jvb (the VM wasm reads no text), made with
+// `./jmvm2jvb --nosrc` from this text (nfib 18, res: 8361):
 //   start_lazy start nfib_lazy nfib nfib_then #
 //               call 1
 //               print 4
@@ -395,7 +393,7 @@ async function warmUpEngine() {
     inst.FS.writeFile("/tmp/warmup.jvb", base64ToUint8Array(WARMUP_JVB));
     try { inst.callMain(["/tmp/warmup.jvb"]); } catch (_) {}
   } catch (_) {
-    // Opwarmen is alleen een versnelling; een fout hier mag het laden niet breken.
+    // Warming up only speeds things up; an error here must not break loading.
   }
 }
 
@@ -489,16 +487,15 @@ async function compileRetag(source, srcPath) {
 }
 
 /**
- * Verzamelt (recursief) elk bestand achter een `#import "pad"` of een
- * Sapl+-module-import `import "pad" as Naam` (preprocess/modules.cfp) dat
- * niet al in de vaste sppDeps-lijst staat, zodat driver.jmvm het in zijn
- * verse instantie kan `readFile`-en. Tot 26 september 2026 vond een .spp in
- * WebSapl alleen die vaste lijst. Bronnen, in volgorde: de eigen VFS van
- * deze worker (op "/pad" of "/workspace/pad", waar geopende en eerder
- * opgehaalde bestanden staan), anders één keer ophalen van de server (zoals
- * resolveImports hierboven). Resultaat: VFS-pad ("/pad") -> tekst.
+ * Collects (recursively) every file behind an `#import "path"` or a Sapl+
+ * module import `import "path" as Name` (preprocess/modules.cfp) that is not
+ * already in the fixed sppDeps list, so driver.jmvm can `readFile` it in its
+ * fresh instance. Sources, in order: this worker's own VFS (at "/path" or
+ * "/workspace/path", where opened and earlier fetched files are), otherwise
+ * fetched once from the server (like resolveImports above). Result: VFS path
+ * ("/path") -> text.
  */
-// De lc_repl-bytecode voor de lc-cellen van het notebook (LC_RUN).
+// The lc_repl bytecode for the notebook's lc cells (LC_RUN).
 let lcReplBytecode = null;
 
 const SPP_IMPORT_RE = /^(?:#import|import(?:\s+extern)?)\s+"([^"]+)"/;
@@ -529,8 +526,8 @@ async function collectSppImports(source, found = {}) {
         }
       } catch (_) {}
     }
-    // Niet gevonden: niets mounten; de preprocessor meldt dan zelf
-    // "import: bestand niet gevonden of leeg: <pad>".
+    // Not found: mount nothing; the preprocessor then reports it itself
+    // (the file is missing or empty).
     if (content === null) continue;
     found[vfsPath] = content;
     await collectSppImports(content, found);
@@ -539,10 +536,10 @@ async function collectSppImports(source, found = {}) {
 }
 
 /**
- * Databestanden voor een notebook: elke string-literal in de bron die op
- * een datapad lijkt ("notebooks/data/fruit.csv", ook via C.read "..."), uit
- * de eigen VFS of van de server, op hetzelfde pad (relatief aan "/") in de
- * run-instantie. Zonder dit ziet readFile in de notebook niets.
+ * Data files for a notebook: every string literal in the source that looks
+ * like a data path ("notebooks/data/fruit.csv", also through C.read "..."),
+ * from the own VFS or from the server, at the same path (relative to "/") in
+ * the run instance. Without this readFile sees nothing in the notebook.
  */
 const DATA_PATH_RE = /"([^"\n]+\.(?:csv|tsv|txt|dat|json))"/g;
 
@@ -662,7 +659,7 @@ async function preprocessSpp(source, srcPath) {
     }] : [],
     durationMs: durationMs,
     stdout: compilerOutput.join(""),
-    stderr: outExists ? "" : "Preprocessing (.spp -> .cfp) mislukt -- zie uitvoer hierboven."
+    stderr: outExists ? "" : "Preprocessing (.spp -> .cfp) failed -- see the output above."
   };
 }
 
@@ -679,7 +676,7 @@ async function preprocessSpp(source, srcPath) {
 async function preprocessLfp(source, srcPath) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
   if (!lamliftBytecode) lamliftBytecode = await fetchEngine("lamlift");
-  if (!lamliftBytecode) throw new Error(".lfp preprocessor (lamlift.jvb) kon niet geladen worden.");
+  if (!lamliftBytecode) throw new Error(".lfp preprocessor (lamlift.jvb) could not be loaded.");
 
   const startTime = performance.now();
   const baseName = srcPath.split("/").pop().replace(/\.lfp$/, "");
@@ -735,7 +732,7 @@ async function preprocessLfp(source, srcPath) {
     }] : [],
     durationMs: durationMs,
     stdout: compilerOutput.join(""),
-    stderr: outExists ? "" : "Lambda-lifting (.lfp -> .cfp) mislukt -- zie uitvoer hierboven."
+    stderr: outExists ? "" : "Lambda lifting (.lfp -> .cfp) failed -- see the output above."
   };
 }
 
@@ -787,7 +784,7 @@ async function typecheckSource(source, srcPath) {
   for (const [depPath, content] of Object.entries(sppDeps)) {
     instance.FS.writeFile(depPath, content);
   }
-  // Zelfde aanvulling als in preprocessSpp: modules achter `import "..."`.
+  // The same addition as in preprocessSpp: the modules behind `import "..."`.
   const extraDeps = await collectSppImports(source);
   for (const [depPath, content] of Object.entries(extraDeps)) {
     mkdirsFor(instance.FS, depPath);
@@ -825,24 +822,22 @@ async function typecheckSource(source, srcPath) {
 }
 
 /**
- * Modulegewijs compileren (docs/2026-09-13_modules_compileren_en_linken_
- * gebruik.md #"Bouwvolgorde automatiseren"): een JS-poort van
- * sapl_compiler/tools/build_modules.py's orkestratie -- leest een
+ * Compiling module by module: a JS port of the orchestration of
+ * sapl_compiler/tools/build_modules.py -- reads an
  * explicit manifest, sorts topologically, and runs core.jvb per module in
  * order (defs, typedefs and Retag against the dependencies' defs/typedefs;
  * a module has no #import lines of its own, so resolveImports() is skipped),
  * then core.jvb once more to link (merge, prune from the entry function) and
  * compile to bytecode.
  *
- * BEWUST GEEN staleness/make-achtige overslaan-als-ongewijzigd zoals de
- * CLI-versie (mtime-vergelijking tegen een bestaand .retag.txt) -- er is
- * hier geen persistente "laatst gebouwde versie op schijf" tussen
- * paginaherladingen, en elke module opnieuw bouwen is in WASM goedkoop
- * genoeg voor de kleine, samenhorende module-mapjes waar dit spoor voor
- * bedoeld is (zelfde schaal-aanname als suggest_manifest.py hieronder in
- * de UI-laag). `moduleSources` (path -> broncode) komt van de hoofdthread
- * mee -- de worker heeft geen eigen bestandssysteem met de gebruiker se
- * bestanden, alleen de gedeelde `jmvmModule.FS` voor compiler-artefacten.
+ * DELIBERATELY no make-like skipping of unchanged modules as in the CLI
+ * version (an mtime comparison against an existing .retag.txt) -- there is
+ * no persistent "last built version on disk" between page reloads here, and
+ * building every module again is cheap enough in WASM for the small,
+ * related module directories this path is meant for. `moduleSources`
+ * (path -> source) comes from the main thread -- the worker has no file
+ * system of its own with the user's files, only the shared `jmvmModule.FS`
+ * for compiler artifacts.
  */
 function parseManifestText(text) {
   const deps = {};
@@ -851,7 +846,7 @@ function parseManifestText(text) {
     const line = raw.split("#")[0].trim();
     if (!line) continue;
     const idx = line.indexOf(":");
-    if (idx === -1) throw new Error(`ongeldige manifestregel (geen ':' gevonden): ${raw}`);
+    if (idx === -1) throw new Error(`invalid manifest line (no ':' found): ${raw}`);
     const mod = line.slice(0, idx).trim();
     const rest = line.slice(idx + 1).trim();
     deps[mod] = rest ? rest.split(/\s+/) : [];
@@ -866,10 +861,10 @@ function topoOrderModules(deps, entry) {
   function visit(mod, stack) {
     if (visited.has(mod)) return;
     if (visiting.has(mod)) {
-      throw new Error(`circulaire afhankelijkheid: ${stack.concat([mod]).join(" -> ")}`);
+      throw new Error(`circular dependency: ${stack.concat([mod]).join(" -> ")}`);
     }
     if (!(mod in deps)) {
-      throw new Error(`'${mod}' wordt als afhankelijkheid genoemd maar staat niet in het manifest`);
+      throw new Error(`'${mod}' is named as a dependency but is not in the manifest`);
     }
     visiting.add(mod);
     for (const dep of deps[mod]) visit(dep, stack.concat([mod]));
@@ -929,8 +924,8 @@ async function runCoreStage(input, inPath, target, outPath, defsContents = [], t
 }
 
 /**
- * Orkestreert de volledige modulegewijze build -- de kern van
- * build_modules.py, hierboven in JS herschreven (zie de toelichting bij
+ * Orchestrates the whole module-by-module build -- the core of
+ * build_modules.py, rewritten in JS above (see the notes at
  * parseManifestText/topoOrderModules).
  */
 async function buildModules(manifestText, entryModule, entryFunc, moduleSources, outPath) {
@@ -939,7 +934,7 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
   const startTime = performance.now();
   const deps = parseManifestText(manifestText);
   if (!(entryModule in deps)) {
-    throw new Error(`entry-module '${entryModule}' staat niet in het manifest`);
+    throw new Error(`entry module '${entryModule}' is not in the manifest`);
   }
   const order = topoOrderModules(deps, entryModule);
 
@@ -952,7 +947,7 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
     const mod = order[i];
     const src = moduleSources[mod];
     if (src === undefined) {
-      throw new Error(`geen broncode gevonden voor module '${mod}' -- is dat bestand geopend (of aanwezig) in de bestandsboom?`);
+      throw new Error(`no source found for module '${mod}' -- is that file open (or present) in the file tree?`);
     }
     log += `build_modules: bouw ${mod} ...\n`;
 
@@ -964,15 +959,15 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
     // against the defs/typedefs of its dependencies; core links them below.
     const modIn = `/tmp/mods/${i}.in.cfp`;
     const defsRes = await runCoreStage(src, modIn, "defs", `/tmp/mods/${i}.defs.txt`, defsContents, typedefsContents);
-    if (!defsRes.success) throw new Error(`defs-extractie mislukt voor ${mod}:\n${defsRes.output}`);
+    if (!defsRes.success) throw new Error(`defs extraction failed for ${mod}:\n${defsRes.output}`);
     defsCache[mod] = defsRes.content;
 
     const typedefsRes = await runCoreStage(src, modIn, "typedefs", `/tmp/mods/${i}.typedefs.txt`);
-    if (!typedefsRes.success) throw new Error(`typedefs-extractie mislukt voor ${mod}:\n${typedefsRes.output}`);
+    if (!typedefsRes.success) throw new Error(`typedefs extraction failed for ${mod}:\n${typedefsRes.output}`);
     typedefsCache[mod] = typedefsRes.content;
     const retagRes = await runCoreStage(src, modIn, "retag", `/tmp/mods/${i}.retag.txt`, defsContents, typedefsContents);
     log += retagRes.output;
-    if (!retagRes.success) throw new Error(`retag-compilatie mislukt voor ${mod}:\n${retagRes.output}`);
+    if (!retagRes.success) throw new Error(`Retag compilation failed for ${mod}:\n${retagRes.output}`);
     retagCache[mod] = retagRes.content;
   }
 
@@ -982,8 +977,8 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
   const compRes = await runCoreStage(retagContents, order.map((_, i) => `/tmp/mods/${i}.retag.txt`), "jvb-legacy", outPath,
     [], [], `link=${entryFunc || "start"}`);
   log += compRes.output;
-  if (!compRes.success) throw new Error(`linken mislukt:\n${compRes.output}`);
-  log += `build_modules: klaar -- ${outPath}\n`;
+  if (!compRes.success) throw new Error(`linking failed:\n${compRes.output}`);
+  log += `build_modules: done -- ${outPath}\n`;
 
   if (compRes.content) {
     try {
@@ -1014,17 +1009,17 @@ async function buildModules(manifestText, entryModule, entryFunc, moduleSources,
 /**
  * Execute a compiled .jmvm file on JMVM WASM
  */
-// `files`: optioneel {pad: inhoud}, in het bestandssysteem van de run gezet
-// (de taallab-pagina geeft zo het programma mee, voor readFile).
+// `files`: optional {path: content}, put into the run's file system (the
+// language lab page passes the program this way, for readFile).
 async function executeJmvm(contentOrPath, isPath = false, customStdin = "", runId = null, files = null) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
 
-  // De VM-wasm leest alleen .jvb (sinds 11 oktober 2026): de tekst eerst
-  // omzetten. Na Compile kent jvbForText hem al; anders doet jmvm2jvb het
-  // (een bewerkt .jmvm-tabblad), met zijn foutmelding als het niet lukt.
+  // The VM wasm reads only .jvb: convert the text first. After Compile
+  // jvbForText knows it already; otherwise jmvm2jvb does it (an edited .jmvm
+  // tab), with its error message when that fails.
   let program;
   if (isPath) {
-    if (!jmvmModule.FS.analyzePath(contentOrPath).exists) throw new Error(`${contentOrPath} bestaat niet`);
+    if (!jmvmModule.FS.analyzePath(contentOrPath).exists) throw new Error(`${contentOrPath} does not exist`);
     program = await asJvb(jmvmModule.FS.readFile(contentOrPath));
   } else {
     program = typeof contentOrPath === "string" ? await textToJvb(contentOrPath) : await asJvb(contentOrPath);
@@ -1133,34 +1128,33 @@ async function executeJmvm(contentOrPath, isPath = false, customStdin = "", runI
   });
 }
 
-// De REPL draait sinds 8 oktober 2026 als de REPL in Sapl (rsEval hieronder,
-// repl_sapl/). De vorige JavaScript-REPL (replSession, replEvalLine, ...)
-// is weggehaald; zie git-geschiedenis vóór die datum.
+// The REPL runs as the REPL in Sapl (rsEval below, repl_sapl/). The earlier
+// JavaScript REPL (replSession, replEvalLine, ...) was removed on 8 October
+// 2026.
 
-// == De REPL in Sapl (stap 6 van docs/2026-10-07_repl_in_sapl_plan.md) ======
-// Eén Sapl-programma (repl_sapl/build/mini_repl.jmvm: preprocessor,
-// compiler en typechecker als modules, plus de sessie) in een EIGEN
-// wasm-exemplaar, dat tussen de regels gepauzeerd staat bij readLine
-// (jmvm_rs_start/jmvm_rs_feed in vm.cpp). Dat exemplaar wordt voor niets
-// anders gebruikt: de gepauzeerde run bezit alle globale toestand van de VM.
-// Sterft het (een wasm-trap, bv. 1 / 0), dan speelt de worker alle eerder
-// verwerkte regels opnieuw af in een vers exemplaar (rsJournal, rsReplay):
-// de sessie komt terug, met `resN` opnieuw berekend; wijkt een uitkomst af
-// (bv. door readFile), dan wordt dat gemeld.
+// == The REPL in Sapl ==========================================================
+// One Sapl program (repl_sapl/build/mini_repl.jmvm: preprocessor, compiler
+// and typechecker as modules, plus the session) in a wasm instance of its
+// OWN, paused between lines at readLine (jmvm_rs_start/jmvm_rs_feed in
+// vm.cpp). That instance is used for nothing else: the paused run owns all
+// global state of the VM. If it dies (a wasm trap, e.g. 1 / 0), the worker
+// replays all lines processed before in a fresh instance (rsJournal,
+// rsReplay): the session comes back, with `resN` computed again; if a result
+// differs (e.g. because of readFile), that is reported.
 let rsInstance = null;
 let rsOutput = [];
-// Optioneel: krijgt elk uitvoerteken (de notebookmodus meldt zo voortgang).
+// Optional: receives every output character (notebook mode reports progress this way).
 let rsOnChar = null;
-// De regels die de engine verwerkte (zonder de regel die de trap gaf), met
-// de eerste uitvoerregel om na het opnieuw afspelen te vergelijken.
+// The lines the engine processed (without the line that trapped), with the
+// first output line, to compare after the replay.
 let rsJournal = [];
-// De bestanden die de interface meegaf (RSAPL_EVAL's `files`, bv. de taal van
-// het taallab): ook in een vers exemplaar, zodat het opnieuw afspelen na een
-// trap ze nog vindt.
+// The files the interface passed (RSAPL_EVAL's `files`, e.g. the language of
+// the language lab): also in a fresh instance, so the replay after a trap
+// still finds them.
 const rsGivenFiles = {};
-// De REPL zelf als .jvb (het binaire laadformaat: 2,3 i.p.v. 6 MB, en geen
-// tokenizen bij de start); de .jmvm alleen als terugval (rsStart), omgezet
-// met de tool-wasm.
+// The REPL itself as .jvb (the binary load format: 2.3 instead of 6 MB, and
+// no tokenizing at the start); the .jmvm only as a fallback (rsStart),
+// converted with the tool wasm.
 const RS_MAIN = "repl_sapl/build/mini_repl";
 const RS_FILES = ["repl_sapl/build/prelude/prelude.cfp",
   "repl_sapl/build/prelude/prelude.pp.cfp", "repl_sapl/build/prelude/prelude.defs.txt"];
@@ -1183,26 +1177,26 @@ async function rsStart() {
     if (!res.ok) continue;
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (ext === ".jvb" && !isJvb(bytes)) continue;
-    rsMain = RS_MAIN + ".jvb";   // de VM-wasm leest alleen .jvb: een .jmvm eerst omzetten
+    rsMain = RS_MAIN + ".jvb";   // the VM wasm reads only .jvb: convert a .jmvm first
     mkdirsFor(inst.FS, "/" + rsMain);
     inst.FS.writeFile("/" + rsMain, await asJvb(bytes));
     break;
   }
-  if (!rsMain) throw new Error("REPL in Sapl: " + RS_MAIN + ".jvb/.jmvm niet gevonden");
+  if (!rsMain) throw new Error("REPL in Sapl: " + RS_MAIN + ".jvb/.jmvm not found");
   for (const rel of RS_FILES) {
     const res = await fetch("../" + rel + "?v=" + Date.now());
-    if (!res.ok) throw new Error("REPL in Sapl: " + rel + " niet gevonden");
+    if (!res.ok) throw new Error("REPL in Sapl: " + rel + " not found");
     mkdirsFor(inst.FS, "/" + rel);
     inst.FS.writeFile("/" + rel, new Uint8Array(await res.arrayBuffer()));
   }
-  // De vooraf gebouwde modules en uitvoerlaag (repl_sapl/build/modules/,
-  // zie :prebuild): de index, en per regel de vier bestanden van het stuk.
+  // The prebuilt modules and output layer (repl_sapl/build/modules/, see
+  // :prebuild): the index, and per line the four files of the piece.
   const pbRes = await fetch("../repl_sapl/build/modules/index.txt?v=" + Date.now());
   if (pbRes.ok) {
     const index = await pbRes.text();
     mkdirsFor(inst.FS, "/repl_sapl/build/modules/index.txt");
     inst.FS.writeFile("/repl_sapl/build/modules/index.txt", index);
-    // `@prelude` (sinds 11 oktober 2026) heeft alleen de typeschema's.
+    // `@prelude` has only the type schemes.
     const rows = index.split("\n").map((l) => l.trim().split(/\s+/)).filter((w) => w[3]);
     await Promise.all(rows.flatMap(([key, , , b]) => (key === "@prelude" ? [".schemes.txt"] : [".jvb", ".defs.txt", ".pp.cfp", ".adts.cfp", ".schemes.txt", ".names.txt"]).map(async (ext) => {
       const r = await fetch("../" + b + ext);
@@ -1217,22 +1211,22 @@ async function rsStart() {
   inst.FS.chdir("/");
   rsOutput = [];
   const st = inst.ccall("jmvm_rs_start", "number", ["string"], [rsMain]);
-  if (st !== 1) throw new Error("REPL in Sapl startte niet: " + rsText());
+  if (st !== 1) throw new Error("the REPL in Sapl did not start: " + rsText());
   rsInstance = inst;
 }
 
-// Bestanden die een regel nodig heeft vóór hij naar de VM gaat: bij
-// `:import "pad" as X` de module en (transitief) haar imports, bij `:load
-// pad` het bestand en zijn imports. De VM kan in een worker niet zelf
-// ophalen.
+// Files a line needs before it goes to the VM: for `:import "path" as X` the
+// module and (transitively) its imports, for `:load path` the file and its
+// imports. The VM cannot fetch them itself in a worker.
 async function rsPrepare(line) {
   let src = "";
   const mi = line.match(/^:import\s+(.*)$/);
   if (mi) src = "import " + mi[1].trim();
   const ml = line.match(/^:load\s+(\S+)/);
   if (ml) { const content = await rsFetchFile(ml[1]); if (content !== null) src = content; }
-  // `:lang "pad" naam ...` (een eigen taal, taalproto/): de taal en
-  // repl_taal.spp met hun #imports; `:prog pad`: een programma in die taal.
+  // `:lang "path" name ...` (a language of your own, taalproto/): the
+  // language and repl_taal.spp with their #imports; `:prog path`: a program
+  // in that language.
   const mg = line.match(/^:lang\s+"([^"]+)"/);
   if (mg) {
     const lp = "/" + mg[1].replace(/^\//, "");
@@ -1241,17 +1235,16 @@ async function rsPrepare(line) {
   }
   const mp = line.match(/^:prog\s+(\S+)/);
   if (mp) await rsFetchFile(mp[1]);
-  // `:nb pad` (de notebookmodus): het bestand staat al in het
-  // bestandssysteem van de engine (RSAPL_EVAL's `files`); daarbij de
-  // uitvoerlaag met haar imports, de imports van de cellen en de
-  // databestanden die de cellen noemen.
+  // `:nb path` (notebook mode): the file is already in the engine's file
+  // system (RSAPL_EVAL's `files`); add the output layer with its imports, the
+  // imports of the cells and the data files the cells name.
   const mn = line.match(/^:nb\s+(\S+)/);
   if (mn) {
     const vp = "/" + mn[1].replace(/^\//, "");
     const nb = rsInstance.FS.analyzePath(vp).exists ? rsInstance.FS.readFile(vp, { encoding: "utf8" }) : "";
     if (!rsInstance.FS.analyzePath("/lib/notebook_glue.cfp").exists) {
       const res = await fetch("../lib/notebook_glue.cfp");
-      if (!res.ok) throw new Error("lib/notebook_glue.cfp niet gevonden");
+      if (!res.ok) throw new Error("lib/notebook_glue.cfp not found");
       mkdirsFor(rsInstance.FS, "/lib/notebook_glue.cfp");
       rsInstance.FS.writeFile("/lib/notebook_glue.cfp", await res.text());
     }
@@ -1259,8 +1252,8 @@ async function rsPrepare(line) {
     const data = await collectDataFiles(nb);
     for (const [p, c] of Object.entries(data)) { mkdirsFor(rsInstance.FS, p); rsInstance.FS.writeFile(p, c); }
   }
-  // Databestanden die de regel noemt (`C.read "notebooks/data/fruit.csv"`),
-  // zoals het notebook (collectDataFiles); anders leest readFile niets.
+  // Data files the line names (`C.read "notebooks/data/fruit.csv"`), as in
+  // the notebook (collectDataFiles); otherwise readFile reads nothing.
   const data = await collectDataFiles(line);
   for (const [p, c] of Object.entries(data)) { mkdirsFor(rsInstance.FS, p); rsInstance.FS.writeFile(p, c); }
   if (!src) return;
@@ -1268,8 +1261,8 @@ async function rsPrepare(line) {
   for (const [p, c] of Object.entries(found)) { mkdirsFor(rsInstance.FS, p); rsInstance.FS.writeFile(p, c); }
 }
 
-// Een bestand in het bestandssysteem van de engine zetten (uit de werkmap van
-// de worker, of van de server); geeft de inhoud, of null.
+// Put a file into the engine's file system (from the worker's working
+// directory, or from the server); returns the content, or null.
 async function rsFetchFile(p) {
   const rel = p.startsWith("/") ? p.slice(1) : p;
   let content = null;
@@ -1288,7 +1281,7 @@ function rsFirstLine(text) {
   return t.split("\n")[0];
 }
 
-// Eén invoerregel: de uitvoer van de REPL tot de volgende prompt.
+// One input line: the REPL's output up to the next prompt.
 async function rsEval(line) {
   if (!rsInstance) await rsStart();
   await rsPrepare(line);
@@ -1302,12 +1295,12 @@ async function rsEval(line) {
     return { output: "", restarted: true, replay };
   }
   const text = rsText();
-  if (st !== 1) { rsInstance = null; rsJournal = []; }   // het programma stopte (quit)
+  if (st !== 1) { rsInstance = null; rsJournal = []; }   // the program stopped (quit)
   else rsJournal.push({ line, first: rsFirstLine(text) });
   return { output: text.endsWith("repl> ") ? text.slice(0, -6) : text, restarted: false };
 }
 
-// Na een trap: een vers exemplaar en alle verwerkte regels opnieuw.
+// After a trap: a fresh instance and all processed lines again.
 async function rsReplay() {
   const lines = rsJournal;
   const differ = [];
@@ -1327,17 +1320,16 @@ async function rsReplay() {
   return { ok: true, n: lines.length, differ };
 }
 
-// De notebookmodus (`:nb`, docs/2026-10-08_notebook_in_sapl_plan.md stap 3):
-// één run van het notebook in de REPL in Sapl. Geen logboek zoals bij de
-// REPL: na een wasm-trap (bv. 1 / 0) komt de uitvoer tot dan toe terug, en
-// begint de volgende run in een vers exemplaar (het notebook zelf is het
-// logboek; alles wordt dan opnieuw gecompileerd). onProgress krijgt de
-// uitvoer telkens als een regel @@begin/@@end af is (NOTEBOOK_PROGRESS).
+// Notebook mode (`:nb`): one run of the notebook in the REPL in Sapl. No
+// journal as in the REPL: after a wasm trap (e.g. 1 / 0) the output up to
+// then comes back, and the next run starts in a fresh instance (the notebook
+// itself is the journal; everything is compiled again then). onProgress gets
+// the output each time a line @@begin/@@end is complete (NOTEBOOK_PROGRESS).
 const NB_INPUT = "repl_sapl/gen/notebook_in.txt";
 
-// Notebookruns achter elkaar (10 oktober 2026): NB_WARM (bij het laden van de
-// pagina) en NB_RUN gebruiken dezelfde REPL, en een run mag nooit midden in
-// het opwarmen beginnen.
+// Notebook runs one after the other: NB_WARM (when the page loads) and
+// NB_RUN use the same REPL, and a run must never start in the middle of the
+// warm-up.
 let nbChain = Promise.resolve();
 function nbQueued(fn) {
   const p = nbChain.then(fn, fn);
@@ -1345,13 +1337,12 @@ function nbQueued(fn) {
   return p;
 }
 
-// Bewaarde waarden van het notebook (fase F, docs/2026-10-23_waarden_bewaren_
-// plan.md): pad -> bytes. Hier en niet alleen in het bestandssysteem van het
-// exemplaar: na een trap begint een vers exemplaar met een leeg
-// bestandssysteem. De pagina stuurt ze één keer per worker (NB_RUN.values,
-// uit IndexedDB); de worker zet ze vóór elke run in het bestandssysteem, met
-// een regel `@@restore <naam> <hash> <pad>` per bestand in de map van
-// `@@values` (de REPL zet een waarde alleen terug als de hash klopt).
+// The notebook's kept values: path -> bytes. Here and not only in the
+// instance's file system: after a trap a fresh instance starts with an empty
+// file system. The page sends them once per worker (NB_RUN.values, from
+// IndexedDB); the worker puts them into the file system before every run,
+// with a line `@@restore <name> <hash> <path>` per file in the directory of
+// `@@values` (the REPL restores a value only when the hash matches).
 const nbValueStore = new Map();
 
 function nbValuesDir(input) {
@@ -1373,8 +1364,8 @@ function nbWithRestores(input) {
   return lines.length ? input + (input.endsWith("\n") ? "" : "\n") + lines.join("\n") + "\n" : input;
 }
 
-// Na een run: de nieuw bewaarde waarden (`@@saved <naam> <hash> <pad>`) in de
-// opslag, en per naam de oudere versies weg (ook uit het bestandssysteem).
+// After a run: the newly kept values (`@@saved <name> <hash> <path>`) into
+// the store, and per name the older versions removed (also from the file system).
 function nbCollectSaved(output) {
   const saved = [];
   for (const m of output.matchAll(/^@@saved (\S+) (\S+) (\S+)$/gm)) {
@@ -1397,8 +1388,8 @@ function nbCollectSaved(output) {
 }
 
 async function nbRun(input, onProgress) {
-  // Een verse sessie (de eerste run, of na een trap): de sleutels van de
-  // interactieve cellen beginnen dan opnieuw, dus de pagina stopt de oude.
+  // A fresh session (the first run, or after a trap): the keys of the
+  // interactive cells start again, so the page stops the old ones.
   const restarted = !rsInstance;
   if (!rsInstance) await rsStart();
   input = nbWithRestores(input);
@@ -1409,9 +1400,9 @@ async function nbRun(input, onProgress) {
   rsOutput = [];
   let lineBuf = [];
   let sent = 0;
-  // rekentijd per expressiecel (ms, op nummer n van @@begin/@@end): de REPL
-  // schrijft die regels synchroon tijdens jmvm_rs_feed, dus de tijd ertussen
-  // is wat de cel kostte (voor de keuze JMVM of Wasm per cel)
+  // compute time per expression cell (ms, by number n of @@begin/@@end): the
+  // REPL writes those lines synchronously during jmvm_rs_feed, so the time
+  // between them is what the cell cost (for choosing JMVM or Wasm per cell)
   const cellMs = {};
   let tBegin = 0;
   rsOnChar = (c) => {
@@ -1442,13 +1433,12 @@ async function nbRun(input, onProgress) {
   return { trapped: false, restarted, output: text.endsWith("repl> ") ? text.slice(0, -6) : text, saved: nbCollectSaved(text), cellMs };
 }
 
-// Een gebeurtenis voor een interactieve cel (fase E van het notebookplan,
-// 23 oktober 2026): `:nbmsg <sleutel> <gebeurtenis>` in dezelfde REPL als de
-// runs (via nbQueued, nooit midden in een run). Rechtstreeks gevoerd, niet via
-// rsEval: een gebeurtenis hoort niet in rsJournal, anders zou een herstart na
-// een wasm-trap elke tik opnieuw afspelen. Na een trap is de sessie weg: de
-// pagina stopt dan haar interactieve cellen. Met waarden bewaren komt het
-// laatst bewaarde model (fase F) bij de volgende run terug.
+// An event for an interactive cell: `:nbmsg <key> <event>` in the same REPL
+// as the runs (through nbQueued, never in the middle of a run). Fed directly,
+// not through rsEval: an event does not belong in rsJournal, otherwise a
+// restart after a wasm trap would replay every tick. After a trap the
+// session is gone: the page then stops its interactive cells. With kept
+// values the last kept model comes back at the next run.
 async function nbMsg(tok, ev) {
   if (!rsInstance) return { trapped: true, output: "" };
   const line = ":nbmsg " + tok + " " + ev;
@@ -1461,26 +1451,26 @@ async function nbMsg(tok, ev) {
     return { trapped: true, output: rsText() };
   }
   const text = rsText();
-  // Het model van de cel (fase F): na een stap die het veranderde, een regel
-  // `@@saved`, net als na een run.
+  // The cell's model: after a step that changed it, a line `@@saved`, as
+  // after a run.
   return { trapped: false, output: text.endsWith("repl> ") ? text.slice(0, -6) : text, saved: nbCollectSaved(text) };
 }
 
 function rsTrapMessage(replay) {
-  if (!replay || !replay.ok) return "de REPL-engine stopte (bv. 1 / 0), en opnieuw opbouwen lukte niet: de sessie is weg";
-  let m = "de REPL-engine stopte (bv. 1 / 0); de sessie is opnieuw opgebouwd";
-  if (replay.n > 0) m += ` (${replay.n} eerdere regel${replay.n === 1 ? "" : "s"} opnieuw uitgevoerd, resN opnieuw berekend)`;
-  if (replay.differ.length) m += `; andere uitkomst dan eerst bij: ${replay.differ.join(" | ")}`;
+  if (!replay || !replay.ok) return "the REPL engine stopped (e.g. 1 / 0), and rebuilding failed: the session is gone";
+  let m = "the REPL engine stopped (e.g. 1 / 0); the session was rebuilt";
+  if (replay.n > 0) m += ` (${replay.n} earlier line${replay.n === 1 ? "" : "s"} run again, resN computed again)`;
+  if (replay.differ.length) m += `; a different result than before at: ${replay.differ.join(" | ")}`;
   return m;
 }
 
-/** Draait een gecompileerd .jmvm-programma en geeft de VOLLEDIGE stdout
- * in één keer terug (geen live per-regel postMessage zoals executeJmvm,
- * die is voor de "Run"-knop se terminal-streaming) -- nodig om printVal's
- * eigen uitvoer achteraf uit de vaste vm.cpp-banner (`VM starting for
- * .../execution started.../res: <code>/stop/...`) te kunnen isoleren. */
-// onProgress (optioneel): krijgt de nieuwe uitvoer telkens als er een regel
-// `@@begin N`/`@@end N` af is. Gebruikt voor de lc-cellen van het notebook
+/** Runs a compiled .jmvm program and returns the WHOLE stdout at once (no
+ * live per-line postMessage as in executeJmvm, which is for the "Run"
+ * button's terminal streaming) -- needed to isolate printVal's own output
+ * from the fixed vm.cpp banner (`VM starting for
+ * .../execution started.../res: <code>/stop/...`) afterwards. */
+// onProgress (optional): gets the new output each time a line
+// `@@begin N`/`@@end N` is complete. Used for the notebook's lc cells
 // (LC_RUN).
 async function runJmvmCapture(jmvmContent, extraFiles = {}, stdinText = "", onProgress = null) {
   const program = typeof jmvmContent === "string" ? await textToJvb(jmvmContent) : await asJvb(jmvmContent);
@@ -1523,21 +1513,21 @@ async function runJmvmCapture(jmvmContent, extraFiles = {}, stdinText = "", onPr
 
 
 
-// Wat het beeld bij de laatste REPL-regel deed (voor tests).
-// Draaide de laatste regel op het beeld (dan is `resN` een momentopname daar).
+// What the image did at the last REPL line (for tests).
+// Did the last line run on the image (then `resN` is a snapshot there).
 
-// De resN die als momentopname in het repl-exemplaar staan, en die verliepen
-// doordat het exemplaar zelf stierf (een wasm-trap, 7 oktober 2026: na `5`,
-// `1 / 0` gaf `res0 + 1` stil een opnieuw berekende waarde). Het nieuwe
-// exemplaar weet daar niets van, dus houdt de worker het bij.
-
-
+// The resN that are snapshots in the repl instance and that expired because
+// the instance itself died (a wasm trap, 7 October 2026: after `5`, `1 / 0`
+// made `res0 + 1` silently a recomputed value). The new instance knows
+// nothing of that, so the worker keeps track of it.
 
 
 
-// == Haskell-cellen in de browser (6 november 2026) =========================
-// Haskell lite (haskell_lite/, docs/2026-11-04_haskell_lite_frontend_
-// plan.md): the front end in Sapl+ (haskell_lite/hs2spp.jvb). Until 30 November 2026
+
+
+// == Haskell cells in the browser (6 November 2026) ============================
+// Haskell lite (haskell_lite/): the front end in Sapl+
+// (haskell_lite/hs2spp.jvb). Until 30 November 2026
 // the worker translated and ran all Haskell cells as one program here
 // (HS_RUN); now it only translates them per cell (hsCells below) and the
 // notebook runs them in its :nb session. There is no MicroHs here to fall
@@ -1547,10 +1537,10 @@ async function hliteLoad() {
   if (hliteFiles) return hliteFiles;
   const get = async (name, binary) => {
     const res = await fetch("../haskell_lite/" + name + "?v=" + Date.now());
-    if (!res.ok) throw new Error("haskell_lite/" + name + " niet gevonden");
+    if (!res.ok) throw new Error("haskell_lite/" + name + " not found");
     return binary ? new Uint8Array(await res.arrayBuffer()) : await res.text();
   };
-  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), typen: await get("hprelude_types.hs", false), inter: await get("hnb_display.spp", false) };
+  hliteFiles = { hs2spp: await get("hs2spp.jvb", true), types: await get("hprelude_types.hs", false), inter: await get("hnb_display.spp", false) };
   // the parsed Prelude (hs2spp's cache; without it hs2spp parses the Prelude)
   try { hliteFiles.pack = await get("hprelude_types.pack", true); } catch (_) { hliteFiles.pack = null; }
   return hliteFiles;
@@ -1566,7 +1556,7 @@ function hliteLib() {
   if (!hliteLibPromise) {
     hliteLibPromise = (async () => {
       const res = await fetch("../manifest.json?v=" + Date.now());
-      if (!res.ok) throw new Error("manifest.json niet gevonden");
+      if (!res.ok) throw new Error("manifest.json not found");
       const paths = [];
       const walk = (items) => { for (const it of items || []) { if (it.type === "directory") walk(it.children); else if (/^haskell_lite\/lib\/.*\.hs$/.test(it.path)) paths.push(it.path); } };
       walk((await res.json()).tree);
@@ -1581,8 +1571,8 @@ function hliteLib() {
   return hliteLibPromise;
 }
 
-// De uitvoer van een VM-run: { ok, body } -- ok als het programma tot
-// "res: N" kwam (body: wat ervoor stond), anders body = de melding (tot "stop").
+// The output of a VM run: { ok, body } -- ok when the program reached
+// "res: N" (body: what came before), otherwise body = the message (up to "stop").
 function hliteVmOutput(raw) {
   const text = new TextDecoder().decode(Uint8Array.from(raw, (ch) => ch.charCodeAt(0) & 255));
   const m = text.match(/execution started, progsize=\d+\r?\n?/);
@@ -1604,7 +1594,7 @@ async function hsCells(source) {
   const f = await hliteLoad();
   const t0 = performance.now();
   // hnb_display.spp: what hs2spp adds for interactive cells
-  const files = { "/Nb.hs": source, "/haskell_lite/hprelude_types.hs": f.typen, "/haskell_lite/hnb_display.spp": f.inter };
+  const files = { "/Nb.hs": source, "/haskell_lite/hprelude_types.hs": f.types, "/haskell_lite/hnb_display.spp": f.inter };
   if (f.pack) files["/haskell_lite/hprelude_types.pack"] = f.pack;
   if (/^import\s/m.test(source)) Object.assign(files, await hliteLib());
   const v = hliteVmOutput(await runJmvmCapture(f.hs2spp, files, "/Nb.hs\n"));
@@ -1617,26 +1607,25 @@ async function hsCells(source) {
   return { success: true, output: v.body, ms: Math.round(performance.now() - t0) };
 }
 
-// == retag2wasm: Sapl naar WebAssembly in de browser (24 november 2026) =====
-// docs/2026-11-24_retag2wasm_in_websapl_plan.md, voor de pagina sapl2wasm.html.
+// == retag2wasm: Sapl to WebAssembly in the browser (24 November 2026) ========
+// For the page sapl2wasm.html.
 // Since 5 December 2026 on Toolchain v2: core.jvb to Retag, then the v2
 // generator codegen.jvb (mode mk, mt or mt-tr) in a fresh VM instance: retag
 // -> .wasm + .json (the same .json as sapl2c, the .wasm a few bytes smaller).
-// Then
-// WebAssembly.compile en draaien tegen de runtime (r2w/rt.js + rt.wasm, rt.h
-// van sapl2c via emcc) met r2w/r2w_laad.js. De generator kent geen try/catch
-// en geen float-literals (hij stopt met een melding); een programma dat te
-// diep gaat voor de stack van de browser geeft een RangeError (V8, JSC) of
+// Then WebAssembly.compile and run against the runtime (r2w/rt.js + rt.wasm,
+// rt.h of sapl2c through emcc) with r2w/r2w_laad.js. The generator knows no
+// try/catch and no float literals (it stops with a message); a program that
+// goes too deep for the browser's stack gives a RangeError (V8, JSC) or
 // InternalError (SpiderMonkey).
 let codegenBytecode = null, r2wRuntime = null, r2wLoadPromise = null;
 
-// == Vaste URL's voor de bestanden van retag2wasm ==
-// De drie stempels (r2w/BRON.txt, nb_base.BRON.txt, tools.BRON.txt) noemen de
-// sha256 van elk gebouwd bestand. Die hash (en niet Date.now()) gaat als ?v=
-// mee, zodat de browser de ~20 MB wasm uit zijn HTTP-cache haalt zolang het
-// bestand niet veranderd is (en Chrome dan ook zijn gecompileerde code van
-// compileStreaming hergebruikt). Alleen de kleine stempels zelf halen we
-// altijd vers op. Een bestand zonder hash in een stempel: Date.now().
+// == Fixed URLs for the files of retag2wasm ==
+// The three stamps (r2w/BRON.txt, nb_base.BRON.txt, tools.BRON.txt) name the
+// sha256 of every built file. That hash (and not Date.now()) goes along as
+// ?v=, so the browser takes the ~20 MB of wasm from its HTTP cache as long as
+// the file has not changed (and Chrome then also reuses its compiled code of
+// compileStreaming). Only the small stamps themselves are always fetched
+// fresh. A file without a hash in a stamp: Date.now().
 let r2wVersiesPromise = null;
 function r2wVersies() {
   if (!r2wVersiesPromise) {
@@ -1661,25 +1650,25 @@ async function r2wUrl(file) {
   const v = (await r2wVersies()).get(file);
   return `./r2w/${file}?v=${v || Date.now()}`;
 }
-// fetch + compileren; in de browser via compileStreaming (sneller, en Chrome
-// bewaart dan de machinecode bij het gecachete antwoord), anders via de bytes
+// fetch + compile; in the browser through compileStreaming (faster, and
+// Chrome then keeps the machine code with the cached response), otherwise from the bytes
 async function r2wCompileUrl(file) {
   const res = await fetch(await r2wUrl(file));
-  if (!res.ok) throw new Error(`engine/r2w/${file} niet gevonden`);
+  if (!res.ok) throw new Error(`engine/r2w/${file} not found`);
   if (typeof WebAssembly.compileStreaming === "function" && typeof Response !== "undefined" && res instanceof Response) {
     const reserve = res.clone();
     try { return await WebAssembly.compileStreaming(res); }
-    catch (_) { return WebAssembly.compile(await reserve.arrayBuffer()); }  // bv. geen application/wasm
+    catch (_) { return WebAssembly.compile(await reserve.arrayBuffer()); }  // e.g. no application/wasm
   }
   return WebAssembly.compile(await res.arrayBuffer());
 }
 async function r2wFetchTxt(file) {
   const res = await fetch(await r2wUrl(file));
-  if (!res.ok) throw new Error(`engine/r2w/${file} niet gevonden`);
+  if (!res.ok) throw new Error(`engine/r2w/${file} not found`);
   return res.text();
 }
 
-// alleen de runtime (rt.js, r2w_laad.js, rt.wasm): genoeg voor de notebooks
+// only the runtime (rt.js, r2w_laad.js, rt.wasm): enough for the notebooks
 let r2wRuntimePromise = null;
 function r2wLoadRuntime() {
   if (r2wRuntime) return Promise.resolve(r2wRuntime);
@@ -1713,18 +1702,18 @@ function r2wLoad() {
   return r2wLoadPromise;
 }
 
-// Antwoord: { success, stage (waar het misging: imports, gen1, generator,
+// Answer: { success, stage (where it went wrong: imports, gen1, generator,
 // compile, run), message, output, res, ms: {gen1, generator, compile, run},
-// wasmSize, wasm (de bytes, voor de downloadknop), stackOverflow, foutSoort }.
-// compileOnly: stoppen na de generator, met wasm en meta (de .json) in het
-// antwoord: sapl2wasm.html draait de module in de pagina zelf, want de stack
-// van een worker is in Chrome en Safari kleiner (in een worker liep in Chromium
-// maar 5 van de 13 benchmarks door, 24 november 2026).
-// cps: de voortzettingsvorm (eigen stack in het geheugen van de module, doel *.k.wasm):
-// loopt niet vast op de stack van de browser, maar is trager (in Safari veel); kan dus
-// gewoon in de worker draaien. Een te diep programma geeft ownStackFull (EigenStackVol).
-// tramp: dezelfde eigen stack, maar met een trampoline in plaats van staartsprongen (doel
-// *.t.wasm): in Safari (JavaScriptCore) ~2× sneller, in Chrome en Firefox 3-7× trager
+// wasmSize, wasm (the bytes, for the download button), stackOverflow, foutSoort }.
+// compileOnly: stop after the generator, with wasm and meta (the .json) in the
+// answer: sapl2wasm.html runs the module in the page itself, because a
+// worker's stack is smaller in Chrome and Safari (in a worker only 5 of the
+// 13 benchmarks got through in Chromium, 24 November 2026).
+// cps: the continuation form (its own stack in the module's memory, target *.k.wasm):
+// does not get stuck on the browser's stack, but is slower (much so in Safari); so it
+// can simply run in the worker. A program that goes too deep gives ownStackFull (EigenStackVol).
+// tramp: the same own stack, but with a trampoline instead of tail calls (target
+// *.t.wasm): in Safari (JavaScriptCore) ~2x faster, in Chrome and Firefox 3-7x slower
 // (experiments/sapl2c/wasm/r2w/trampoline/README.md).
 async function compileWasm(source, srcPath, stdinText, strictness, compileOnly = false, cps = false, runs = 1, tramp = false) {
   if (!isInitialized) throw new Error("JMVM engine is not initialized.");
@@ -1743,37 +1732,37 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
   // own stack with tail calls (.k), mt-tr own stack with a trampoline (.t);
   // stdin: input, output, meta, mode, ext (none).
   t = performance.now();
-  const uit = [];
-  const doel = tramp ? "/uit.t.wasm" : cps ? "/uit.k.wasm" : "/uit.wasm";
-  const invoer = "/in.retag.txt\n" + doel + "\n/uit.json\n" + (tramp ? "mt-tr" : cps ? "mt" : "mk") + "\n\n";
+  const out = [];
+  const target = tramp ? "/out.t.wasm" : cps ? "/out.k.wasm" : "/out.wasm";
+  const input = "/in.retag.txt\n" + target + "\n/out.json\n" + (tramp ? "mt-tr" : cps ? "mt" : "mk") + "\n\n";
   let ip = 0;
   const vm = await createJMVMModule({
     noInitialRun: true,
     locateFile: (p, prefix) => (p.endsWith(".wasm") ? JMVM_WASM : (prefix || "") + p),
-    stdin: () => (ip < invoer.length ? invoer.charCodeAt(ip++) : null),
-    stdout: (c) => uit.push(String.fromCharCode(c)),
-    stderr: (c) => uit.push(String.fromCharCode(c))
+    stdin: () => (ip < input.length ? input.charCodeAt(ip++) : null),
+    stdout: (c) => out.push(String.fromCharCode(c)),
+    stderr: (c) => out.push(String.fromCharCode(c))
   });
   vm.FS.writeFile("/prog.jvb", codegenBytecode);
   vm.FS.writeFile("/in.retag.txt", retag.content);
   try { vm.callMain(["/prog.jvb"]); } catch (_) {}
   let wasm = null, meta = null;
-  try { wasm = vm.FS.readFile(doel); meta = JSON.parse(vm.FS.readFile("/uit.json", { encoding: "utf8" })); } catch (_) {}
+  try { wasm = vm.FS.readFile(target); meta = JSON.parse(vm.FS.readFile("/out.json", { encoding: "utf8" })); } catch (_) {}
   ms.generator = Math.round(performance.now() - t);
   if (!wasm || !meta) {
-    // de banner van de VM weg; wat overblijft is de melding van de generator
-    const tekst = uit.join("").replace(/^[\s\S]*?execution started[^\n]*\n/, "").replace(/\n?(res:|stop)[\s\S]*$/, "").trim();
-    return { success: false, stage: "generator", message: tekst || "the generator wrote no wasm", ms };
+    // the VM's banner removed; what is left is the generator's message
+    const text = out.join("").replace(/^[\s\S]*?execution started[^\n]*\n/, "").replace(/\n?(res:|stop)[\s\S]*$/, "").trim();
+    return { success: false, stage: "generator", message: text || "the generator wrote no wasm", ms };
   }
   if (compileOnly) return { success: true, stage: null, ms, wasmSize: wasm.length, wasm, meta };
-  // 3. compileren door de engine (V8 compileert lui: de echte kosten zitten in de run)
+  // 3. compiling by the engine (V8 compiles lazily: the real cost is in the run)
   t = performance.now();
   let mod;
   try { mod = await WebAssembly.compile(wasm); }
   catch (err) { return { success: false, stage: "compile", message: String(err && err.message || err), ms, wasmSize: wasm.length }; }
   ms.compile = Math.round(performance.now() - t);
-  // 4. draaien
-  // runs: zo vaak draaien (elk een vers exemplaar) en de snelste tijd nemen; stopt bij een fout
+  // 4. run
+  // runs: run this many times (each a fresh instance) and take the fastest time; stops at an error
   let x = null;
   for (let i = 0; i < Math.max(1, runs); i++) {
     const y = await draaiR2w(rt, mod, meta, { stdin: stdinText || "", bestanden: {}, uitPad: null });
@@ -1781,7 +1770,7 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
     if (!x || y.ms < ms.run) ms.run = Math.round(y.ms);
     if (!x) x = y;
   }
-  // de runtime sluit af met "tijd .. ms, gc .., heap .." (stderr); die regel hoort niet bij het programma
+  // the runtime ends with "tijd .. ms, gc .., heap .." (stderr); that line is not part of the program
   const output = x.uit.join("\n") + (x.uit.length ? "\n" : "");
   x.fouten = x.fouten.filter((l) => !/^tijd [0-9.]+ ms, gc /.test(l));
   const resMatch = output.match(/res:\s*([^\n\r]+)/);
@@ -1795,14 +1784,14 @@ async function compileWasm(source, srcPath, stdinText, strictness, compileOnly =
   };
 }
 
-// == Incrementeel Wasm-notebook (`?engine=r2w`) ================================
-// Draait naast `nbRun`/`nbMsg` (JMVM-REPL) zonder daar iets aan te wijzigen.
-// De basismodule `nb_base` (stdlib, stddyn, D, G, notebook_glue) wordt één keer
-// geladen; de 4 compiler-tools (`tool_driver`, `tool_typecheck`,
-// `tool_saplcomp_module`, `tool_sapl2c`) draaien zelf ook als incrementele
-// Wasm-modules in één vaste `nbR2wCompilerSession`. Elke notebookcel en elke
-// geïmporteerde bibliotheek wordt afzonderlijk naar incrementeel Wasm
-// gecompileerd en in `nbR2wSession` (`maakSessie`) geladen.
+// == Incremental Wasm notebook (`?engine=r2w`) ==================================
+// Runs next to `nbRun`/`nbMsg` (the JMVM REPL) without changing anything there.
+// The base module `nb_base` (stdlib, stddyn, D, G, notebook_glue) is loaded
+// once; the 4 compiler tools (`tool_driver`, `tool_typecheck`,
+// `tool_saplcomp_module`, `tool_sapl2c`) run as incremental Wasm modules
+// themselves, in one fixed `nbR2wCompilerSession`. Every notebook cell and
+// every imported library is compiled to incremental Wasm on its own and
+// loaded into `nbR2wSession` (`maakSessie`).
 let nbR2wAssetsCache = null;
 let nbR2wAssetsPromise = null;
 let nbR2wSession = null;
@@ -1869,7 +1858,7 @@ function nbR2wLoadAssets() {
 
 async function nbR2wEnsureCompiler() {
   if (nbR2wCompilerSession) return nbR2wCompilerSession;
-  // één belofte tegelijk: nbR2wWarm en een eerste NB_RUN mogen niet elk een sessie bouwen
+  // one promise at a time: nbR2wWarm and a first NB_RUN must not each build a session
   if (!nbR2wCompilerPromise) {
     const tE0 = performance.now();
     nbR2wCompilerPromise = nbR2wEnsureCompiler1()
@@ -1924,7 +1913,7 @@ async function nbR2wMountCompilerDeps(cs, source) {
   }
 }
 
-// Tijd per compileerstap (ms), per NB_RUN opnieuw op nul; gaat mee in `ms.prof`.
+// Time per compile step (ms), back to zero per NB_RUN; goes along in `ms.prof`.
 const NB_R2W_PROF_STAP = { r2wDriverRun: "preprocess", r2wTypecheckRun: "typecheck", r2wScmRun: "saplcomp", r2wSapl2cRun: "sapl2c" };
 let nbR2wProf = {};
 function nbR2wProfAdd(k, ms) { nbR2wProf[k] = (nbR2wProf[k] || 0) + ms; }
@@ -1962,7 +1951,7 @@ async function nbR2wToolPreprocess(source, tag = "") {
   nbR2wUnlink(cs.fs, "/tmp/nb_out.cfp");
   const { rc, output } = nbR2wCallTool(cs, cs.driverMod, "r2wDriverRun", `/tmp/nb_in.spp\n/tmp/nb_out.cfp\n${tag}`);
   if (rc !== 0 || !cs.fs.analyzePath("/tmp/nb_out.cfp").exists) {
-    throw new Error(nbR2wCleanVmText(output) || "preprocessen mislukt");
+    throw new Error(nbR2wCleanVmText(output) || "preprocessing failed");
   }
   return cs.fs.readFile("/tmp/nb_out.cfp", { encoding: "utf8" });
 }
@@ -1998,7 +1987,7 @@ async function nbR2wToolScmBoth(cfpSource, defsList, typedefsList) {
     `/tmp/nb_mod.cfp\n/tmp/nb_mod.defs.txt\nboth\n${defsLine}\n${tdsLine}\n/tmp/nb_mod.retag.txt`
   );
   if (rc !== 0 || !cs.fs.analyzePath("/tmp/nb_mod.defs.txt").exists || !cs.fs.analyzePath("/tmp/nb_mod.retag.txt").exists) {
-    throw new Error(nbR2wCleanVmText(output) || "saplcomp_module mislukt");
+    throw new Error(nbR2wCleanVmText(output) || "saplcomp_module failed");
   }
   return {
     defsText: cs.fs.readFile("/tmp/nb_mod.defs.txt", { encoding: "utf8" }),
@@ -2130,8 +2119,8 @@ function nbR2wParseNbInput(raw) {
     let m;
     if ((m = l.match(/^@@mode\s+(any|top)$/))) { flush(); mode = m[1]; continue; }
     if (l === "@@defsall") { flush(); defsAll = true; continue; }
-    // @@prune: alleen de definitiecellen die de expressie-/typecellen van deze run
-    // (transitief) nodig hebben (per cel kiezen tussen JMVM en Wasm)
+    // @@prune: only the definition cells the expression/type cells of this run
+    // need (transitively) (choosing between JMVM and Wasm per cell)
     if (l === "@@prune") { flush(); prune = true; continue; }
     if (/^@@values\b/.test(l)) { flush(); continue; }
     if ((m = l.match(/^@@def\s+(\d+)$/))) { flush(); cur = { kind: "def", cellId: +m[1], lines: [] }; continue; }
@@ -2154,10 +2143,10 @@ function nbR2wExtractImports(source) {
   return { imports: out, body: body.join("\n") };
 }
 
-// Compileer .retag.txt (+ samengevoegde typedefs van afhankelijkheden) met tool_sapl2c
-// in nbR2wCompilerSession naar incrementeel Wasm (.mk.wasm of .mt.wasm + .json).
-// defsList: de defs van nb_base, bibliotheken en eerdere cellen; sapl2c krijgt ze als
-// ariteit van de externe namen (anders gaat `f 4` mis als f een CAF met een functie is)
+// Compile .retag.txt (+ merged typedefs of dependencies) with tool_sapl2c in
+// nbR2wCompilerSession to incremental Wasm (.mk.wasm or .mt.wasm + .json).
+// defsList: the defs of nb_base, libraries and earlier cells; sapl2c gets them as
+// the arity of the external names (otherwise `f 4` goes wrong when f is a CAF holding a function)
 async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = []) {
   const rtLines = retagText.split("\n").filter((l) => l.trim() !== "");
   const adtsOut = [];
@@ -2166,7 +2155,7 @@ async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = [])
     const key = l.split("=")[0].trim();
     if (!seenType.has(key)) { seenType.add(key); adtsOut.push(l); }
   };
-  // ::list altijd eerst, gevolgd door nb_base + geladen modules, daarna eigen ADT's
+  // ::list always first, followed by nb_base + loaded modules, then own ADTs
   for (const l of allTypedefsList) if (l.startsWith("::list ")) addAdt(l);
   for (const l of allTypedefsList) if (l.startsWith("::") && !l.startsWith("::__Char")) addAdt(l);
   const fnLines = [];
@@ -2174,9 +2163,9 @@ async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = [])
     if (l.startsWith("::")) addAdt(l);
     else fnLines.push(l);
   }
-  // Alleen ADT's die deze module noemt (plus ::list en de eigen ADT's): sapl2c maakt
-  // voor elke meegegeven ADT constructorfuncties (met t_/a_/s_-varianten); die van
-  // Display/Graphics/... staan al in nb_base. Scheelt ~500 wasm-functies per cel.
+  // Only ADTs this module names (plus ::list and its own ADTs): sapl2c makes
+  // constructor functions for every ADT passed (with t_/a_/s_ variants); those
+  // of Display/Graphics/... are already in nb_base. Saves ~500 wasm functions per cell.
   const fnTokens = new Set();
   for (const l of fnLines) for (const m of l.replace(/'(?:\\.|[^'\\])'/g, " ").replace(/"(?:\\.|[^"\\])*"/g, " ").matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)) fnTokens.add(m[0]);
   const ownAdts = new Set(rtLines.filter((l) => l.startsWith("::")).map((l) => l.split("=")[0].trim()));
@@ -2202,9 +2191,9 @@ async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = [])
     } catch (_) {}
   }
   if (!wasmBytes || !meta) {
-    throw new Error(nbR2wCleanVmText(output) || "sapl2c leverde geen module");
+    throw new Error(nbR2wCleanVmText(output) || "sapl2c gave no module");
   }
-  // diagnose (alleen tests in Node zetten dit): wat ging er in en wat kwam eruit
+  // diagnosis (only tests in Node set this): what went in and what came out
   if (typeof self.nbR2wDump === "function") self.nbR2wDump(combined, wasmBytes, meta);
   const tW0 = performance.now();
   const wasmMod = await WebAssembly.compile(wasmBytes);
@@ -2213,8 +2202,8 @@ async function nbR2wRetagToWasm(retagText, allTypedefsList, mode, defsList = [])
   return { wasmMod, meta };
 }
 
-// Haalt alleen de eigen ADT's en functies (+ bereikbare driver-hulpfuncties) uit
-// driver.jmvm's uitvoer; wat al in `nb_base` of geladen bibliotheken zit vervalt.
+// Takes only the own ADTs and functions (+ reachable driver helper functions)
+// from driver.jmvm's output; what is already in `nb_base` or loaded libraries is dropped.
 function nbR2wFilterCfp(cfpText, isLib, libCanon, dropPrefixes, dropFuncSet, dropAdtSet, dropAdtPrefixes = []) {
   const lowCanon = libCanon ? (libCanon[0].toLowerCase() + libCanon.slice(1) + "__") : "";
   const adts = [];
@@ -2252,9 +2241,9 @@ function nbR2wFilterCfp(cfpText, isLib, libCanon, dropPrefixes, dropFuncSet, dro
         roots.push(fn);
       }
     } else if (!isDropped(fn) && !/^__(?:lam|let|pat|zf|ap)\w|^__[a-z]+\d+_/.test(fn)) {
-      // opgetilde hulpfuncties (__lam_/__let_/__pat_/__zf_/__apN) alleen als iets ze bereikt:
-      // de driver tilt ook de lambda's van geïmporteerde bibliotheken op (met een
-      // tag per run), en die zitten al in nb_base of de bibliotheekmodule.
+      // lifted helper functions (__lam_/__let_/__pat_/__zf_/__apN) only when something reaches them:
+      // the driver also lifts the lambdas of imported libraries (with a tag per
+      // run), and those are already in nb_base or the library module.
       // The v2 frontend names them __<tag>_<function>__pat<N> / __zf (tag d3, e7, ...).
       roots.push(fn);
     }
@@ -2323,7 +2312,7 @@ async function nbR2wCompileCfpToMod(sessState, cfpSource, defsList, typedefsList
   const tdLines = rtLines.filter((l) => l.startsWith("::") && !l.startsWith("::__Char"));
   const typedefsText = tdLines.join("\n") + (tdLines.length ? "\n" : "");
   const funcSet = new Set(defsText.split("\n").map((l) => l.trim().split(/\s+/)[0]).filter(Boolean));
-  // Alleen functie- of type-dragende modules laden (bij enkel imports is niets te laden)
+  // Load only modules that carry functions or types (with only imports there is nothing to load)
   const hasFn = rtLines.some((l) => l.trim() && !l.startsWith("::"));
   if (!hasFn && !tdLines.length) {
     return { modHandle: null, defsText, typedefsText, funcSet };
@@ -2338,7 +2327,7 @@ async function nbR2wCompileCfpToMod(sessState, cfpSource, defsList, typedefsList
 const NB_R2W_BUILTIN_LIBS = new Set(["lib/display.spp", "grafisch/graphics.cfp"]);
 
 async function nbR2wEnsureLibs(sessState, allImports) {
-  // Topologische volgorde van alle benodigde (niet-ingebouwde) bibliotheken
+  // Topological order of all needed (not built-in) libraries
   const seed = allImports.filter((im) => !NB_R2W_BUILTIN_LIBS.has(im.path));
   if (!seed.length) return;
   const header = seed.map((s) => `import "${s.path}" as T${s.alias}`).join("\n") + "\n";
@@ -2437,7 +2426,7 @@ function nbR2wBuildUnits(defCells, mode) {
       };
     });
   }
-  // `any`: onderlinge afhankelijkheden -> Tarjan SCC -> topologische volgorde
+  // `any`: mutual dependencies -> Tarjan SCC -> topological order
   const adj = Array.from({ length: n }, () => new Set());
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < n; j++) {
@@ -2463,7 +2452,7 @@ function nbR2wBuildUnits(defCells, mode) {
     }
   }
   for (let i = 0; i < n; i++) if (indices[i] === -1) strong(i);
-  // Tarjan levert SCC's al in omgekeerde topologische volgorde (dependencies eerst!)
+  // Tarjan yields SCCs in reverse topological order already (dependencies first!)
   const sccOf = new Array(n);
   sccs.forEach((comp, si) => comp.forEach((v) => { sccOf[v] = si; }));
   return sccs.map((comp, si) => {
@@ -2513,7 +2502,7 @@ async function nbR2wRun(input, onProgress) {
   const parsed = nbR2wParseNbInput(input);
   const out = [];
 
-  // 1. Verzamel imports & databestanden uit het hele notebook
+  // 1. Collect imports & data files from the whole notebook
   const allDefsSrc = parsed.defs.map((d) => d.source).join("\n");
   const allExprsSrc = parsed.exprs.map((e) => e.source).join("\n");
   const allCombinedSrc = allDefsSrc + "\n" + allExprsSrc;
@@ -2536,7 +2525,7 @@ async function nbR2wRun(input, onProgress) {
   }
   compileMs += Math.round(performance.now() - tc0);
 
-  // tbl voor nbCellI: "<lowCanon> <Alias> ..."
+  // tbl for nbCellI: "<lowCanon> <Alias> ..."
   const tblParts = [];
   for (const im of nbImps) {
     const lib = sessState.libs.get(im.path);
@@ -2556,7 +2545,7 @@ async function nbR2wRun(input, onProgress) {
     }
   }
 
-  // @@prune: welke eenheden de expressie-/typecellen transitief nodig hebben
+  // @@prune: which units the expression/type cells need transitively
   let needed = null;
   if (parsed.prune) {
     const refs = nbR2wReferencedNames(parsed.exprs.map((e) => e.source).concat(parsed.types.map((t) => t.source)).join("\n"));
@@ -2570,7 +2559,7 @@ async function nbR2wRun(input, onProgress) {
   const prunedCells = new Set();
   if (needed) units.forEach((u, i) => { if (!needed.has(i)) for (const c of u.cells) prunedCells.add(c.cellId); });
 
-  const activeUnits = []; // gecompileerde/geldige eenheden tot nu toe
+  const activeUnits = []; // compiled/valid units so far
   const unitFailed = new Array(units.length).fill(false);
   const brokenCells = new Set();
   const unitHashes = new Array(units.length).fill("");
@@ -2585,7 +2574,7 @@ async function nbR2wRun(input, onProgress) {
       unitFailed[i] = true;
       for (const c of u.cells) {
         brokenCells.add(c.cellId);
-        out.push(`@@deferror ${c.cellId} overgeslagen door fout in een cel waar deze van afhangt`);
+        out.push(`@@deferror ${c.cellId} skipped because of an error in a cell it depends on`);
       }
       const prev = sessState.units.get(u.key);
       if (prev && prev.modHandle) sess.schrijfModuleAf(prev.modHandle);
@@ -2665,7 +2654,7 @@ async function nbR2wRun(input, onProgress) {
     compileMs += Math.round(performance.now() - tcU0);
   }
 
-  // 3. Typechecking voor Bool-herkenning, @@def-typen, @@typewarn en @@type-cellen
+  // 3. Typechecking for Bool detection, @@def types, @@typewarn and @@type cells
   const tcT0 = performance.now();
   const validDefs = parsed.defs.filter((d) => !brokenCells.has(d.cellId) && !prunedCells.has(d.cellId));
   const validDefSrc = '#import "lib/stdlib.cfp"\n#import "repl/stddyn.cfp"\n' + impHeader + validDefs.map((d) => nbR2wExtractImports(d.source).body).join("\n") + "\n";
@@ -2691,8 +2680,8 @@ async function nbR2wRun(input, onProgress) {
       report = r.report || "";
     } catch (_) {}
     let { ok: tcOk, err: tcErr } = nbR2wParseTypeReport(report);
-    // Als één expressie- of typecel een syntaxfout had, viel de hele parse weg;
-    // val dan terug op defs-only + individueel checken zodat geldige cellen gewoon typen krijgen.
+    // If one expression or type cell had a syntax error, the whole parse failed;
+    // then fall back to defs only + checking one by one, so valid cells still get types.
     if (!tcOk.size && !tcErr.size && tcExtras.length) {
       try {
         const rDefs = await nbR2wToolTypecheck(validDefSrc, "/tmp/nb_tc_defs.spp");
@@ -2731,7 +2720,7 @@ async function nbR2wRun(input, onProgress) {
         metas.push({ name: nm, type: ty });
         out.push(`@@def ${d.cellId} ${nm}${ty ? " :: " + ty : ""}`);
       }
-      // Bewaar in cache voor latere @@defsall
+      // Keep in the cache for a later @@defsall
       for (const u of activeUnits) if (u.cellIds.includes(d.cellId)) u.defsByCell[d.cellId] = metas;
     }
     for (const ec of parsed.exprs) exprTypes[ec.n] = tcOk.get(exprTcName(ec.n)) || "";
@@ -2811,29 +2800,29 @@ async function nbR2wRun(input, onProgress) {
   return { output: out.join("\n") + "\n", trapped: false, restarted: wasRestarted, saved: [], ms: { compile: compileMs, run: runMs, prof: nbR2wProfOut() } };
 }
 
-// == Engine "auto": per cel kiezen tussen JMVM en Wasm (28 november 2026) ==
-// docs/2026-11-28_per_cel_jmvm_wasm_plan.md. De JMVM draait alles behalve de
-// hete expressiecellen; die draait r2w (met @@prune: alleen de definities die
-// ze nodig hebben). De blokken @@begin n .. @@end n van r2w komen in de uitvoer
-// van de JMVM; elke cel houdt zijn eigen n (de worker filtert de invoer zelf),
-// dus de pagina merkt niets. Heet wordt een cel die op de JMVM langer dan
-// NB_AUTO_DREMPEL_MS rekende (of een interactieve cel die per stap langer dan
-// NB_AUTO_TIK_MS nodig had), of met `// @wasm` als eerste regel; nooit met
-// `// @jmvm` of met reflectie. Een hete cel die in r2w niet afmaakt draait
-// meteen nog eens op de JMVM; na een trap in r2w, of als de JMVM hem wel
-// afmaakt, gaat hij daarna niet meer naar r2w (ook niet met @wasm). Alleen in
-// de sessie onthouden (niet in het notebook).
+// == Engine "auto": choosing between JMVM and Wasm per cell (28 November 2026) ==
+// The JMVM runs everything except the hot expression cells; r2w runs those
+// (with @@prune: only the definitions they need). The blocks @@begin n ..
+// @@end n of r2w go into the JMVM's output; every cell keeps its own n (the
+// worker filters the input itself), so the page notices nothing. A cell gets
+// hot when it computed longer than NB_AUTO_DREMPEL_MS on the JMVM (or an
+// interactive cell that needed longer than NB_AUTO_TIK_MS per step), or with
+// `// @wasm` as its first line; never with `// @jmvm` or with reflection. A
+// hot cell that does not finish in r2w runs on the JMVM right away; after a
+// trap in r2w, or when the JMVM does finish it, it no longer goes to r2w
+// afterwards (not even with @wasm). Remembered only in the session (not in
+// the notebook).
 const NB_AUTO_DREMPEL_MS = 300;
 const NB_AUTO_TIK_MS = 8;
 const nbAuto = {
-  hot: new Set(),       // cel-id's die naar r2w gaan
-  noWasm: new Set(),    // cel-id's die in r2w faalden en op de JMVM niet
-  tokEngine: new Map(), // sleutel van een interactieve cel -> "r2w"
+  hot: new Set(),       // cell ids that go to r2w
+  noWasm: new Set(),    // cell ids that failed in r2w and not on the JMVM
+  tokEngine: new Map(), // key of an interactive cell -> "r2w"
   tokCell: new Map(),   // sleutel -> cel-id
 };
 const NB_AUTO_REFLECTIE = /lookup\s*"@|\btypeId\b|\bfuncAddr\b|\bcodehash\b|@meta:/;
 
-// de invoer in blokken: een kopregel (@@...) met de regels erna
+// the input in blocks: a header line (@@...) with the lines after it
 function nbAutoBlocks(input) {
   const blocks = [];
   for (const l of input.split("\n")) {
@@ -2846,15 +2835,15 @@ function nbAutoBlocks(input) {
 const nbAutoText = (blocks) => blocks.map((b) => [b.head, ...b.lines].filter((x, i) => i > 0 || x !== "").join("\n")).join("\n").replace(/\n*$/, "\n");
 
 function nbAutoWil(cellId, src) {
-  const eerste = (src.split("\n").find((l) => l.trim() !== "") || "").trim();
-  if (/^\/\/\s*@jmvm\b/.test(eerste)) return false;
+  const first = (src.split("\n").find((l) => l.trim() !== "") || "").trim();
+  if (/^\/\/\s*@jmvm\b/.test(first)) return false;
   if (NB_AUTO_REFLECTIE.test(src) || nbAuto.noWasm.has(cellId)) return false;
-  if (/^\/\/\s*@wasm\b/.test(eerste)) return true;
+  if (/^\/\/\s*@wasm\b/.test(first)) return true;
   return nbAuto.hot.has(cellId);
 }
 
-// uit een uitvoer de blokken @@begin n .. @@end n van de nummers in `ns`;
-// een blok zonder @@end telt als niet afgemaakt
+// from an output the blocks @@begin n .. @@end n of the numbers in `ns`;
+// a block without @@end counts as unfinished
 function nbAutoTake(output, ns) {
   const got = new Map();
   let cur = null;
@@ -2870,7 +2859,7 @@ function nbAutoTake(output, ns) {
   return got;
 }
 
-// sleutels van interactieve cellen in een blok (de regel na @@interactive)
+// keys of interactive cells in a block (the line after @@interactive)
 function nbAutoToks(lines) {
   const toks = [];
   lines.forEach((l, i) => { if (l === "@@interactive" && lines[i + 1]) toks.push(lines[i + 1].split(/\s+/)[0]); });
@@ -2897,7 +2886,7 @@ async function nbAutoRun(input, onProgress) {
   const modeLine = (blocks.find((b) => /^@@mode /.test(b.head)) || { head: "@@mode any" }).head;
   const defBlocks = blocks.filter((b) => /^@@def /.test(b.head));
 
-  // 1. de JMVM: alles behalve de hete expressiecellen
+  // 1. the JMVM: everything except the hot expression cells
   const jInput = nbAutoText(blocks.filter((b) => !hotSet.has(b)));
   const rJ = await nbRun(jInput, onProgress);
   const nToCell = new Map(exprs.map((e) => [e.n, e.cellId]));
@@ -2912,37 +2901,37 @@ async function nbAutoRun(input, onProgress) {
                    auto: { wasm: [], fallback: [], hot: [] }, ms: null };
   if (!hot.length || rJ.trapped) { result.auto.hot = [...nbAuto.hot]; return result; }
 
-  // 2. r2w: alleen de hete cellen, met de definities die ze nodig hebben
+  // 2. r2w: only the hot cells, with the definitions they need
   const wInput = nbAutoText([{ head: modeLine, lines: [] }, { head: "@@prune", lines: [] }, ...defBlocks, ...hot.map((e) => e.block)]);
   let rW;
   try { rW = await nbR2wRun(wInput, null); }
   catch (err) { rW = { output: "", trapped: true, restarted: true }; nbR2wSession = null; }
   const hotNs = new Set(hot.map((e) => e.n));
   const wTaken = nbAutoTake(rW.output || "", hotNs);
-  const klaar = [], terug = [];
+  const done = [], fallback = [];
   for (const e of hot) {
     const b = wTaken.get(e.n);
-    if (b && b.ended) klaar.push(b); else terug.push(e);
+    if (b && b.ended) done.push(b); else fallback.push(e);
   }
-  for (const b of klaar) {
+  for (const b of done) {
     for (const t of nbAutoToks(b.lines)) { nbAuto.tokEngine.set(t, "r2w"); nbAuto.tokCell.set(t, nToCell.get(b.n)); }
   }
-  // 3. terugvallen: wat r2w niet afmaakte, op de JMVM (de definities zijn er al)
-  const extra = [...klaar];
-  if (terug.length) {
-    const fInput = nbAutoText([{ head: modeLine, lines: [] }, ...defBlocks, ...terug.map((e) => e.block)]);
+  // 3. fall back: what r2w did not finish, on the JMVM (the definitions are there already)
+  const extra = [...done];
+  if (fallback.length) {
+    const fInput = nbAutoText([{ head: modeLine, lines: [] }, ...defBlocks, ...fallback.map((e) => e.block)]);
     const rF = await nbRun(fInput, null);
-    const fTaken = nbAutoTake(rF.output, new Set(terug.map((e) => e.n)));
-    // alleen de eerste cel die r2w niet afmaakte kan de oorzaak zijn; de cellen
-    // erna draaiden na een trap gewoon niet
-    const schuldig = terug.reduce((a, e) => (a && a.n < e.n ? a : e), null);
-    for (const e of terug) {
+    const fTaken = nbAutoTake(rF.output, new Set(fallback.map((e) => e.n)));
+    // only the first cell r2w did not finish can be the cause; the cells
+    // after it simply did not run after a trap
+    const culprit = fallback.reduce((a, e) => (a && a.n < e.n ? a : e), null);
+    for (const e of fallback) {
       const b = fTaken.get(e.n);
       if (!b) continue;
       extra.push(b);
-      // na een trap (heap of stack vol in r2w; de JMVM vangt dat per cel) altijd, na een
-      // gewone fout alleen als de JMVM de cel wel afmaakt
-      if (e === schuldig && (b.ended || rW.trapped)) nbAuto.noWasm.add(e.cellId);
+      // after a trap (heap or stack full in r2w; the JMVM catches that per cell) always,
+      // after an ordinary error only when the JMVM does finish the cell
+      if (e === culprit && (b.ended || rW.trapped)) nbAuto.noWasm.add(e.cellId);
       for (const t of nbAutoToks(b.lines)) nbAuto.tokCell.set(t, e.cellId);
     }
     if (rF.trapped) result.trapped = true;
@@ -2951,13 +2940,13 @@ async function nbAutoRun(input, onProgress) {
   result.output = nbAutoMerge(rJ.output, extra.sort((a, b) => a.n - b.n));
   result.restarted = result.restarted || !!rW.restarted;
   result.ms = rW.ms || null;
-  result.auto = { wasm: klaar.map((b) => nToCell.get(b.n)), fallback: terug.map((e) => e.cellId), hot: [...nbAuto.hot] };
+  result.auto = { wasm: done.map((b) => nToCell.get(b.n)), fallback: fallback.map((e) => e.cellId), hot: [...nbAuto.hot] };
   return result;
 }
 
-// een gebeurtenis van een interactieve cel naar de engine die hem draait; duurt
-// een stap op de JMVM langer dan NB_AUTO_TIK_MS, dan wordt de cel heet (bij de
-// volgende run, als de cel opnieuw start)
+// an event of an interactive cell to the engine that runs it; if a step on
+// the JMVM takes longer than NB_AUTO_TIK_MS, the cell gets hot (at the next
+// run, when the cell starts again)
 async function nbAutoMsg(tok, event) {
   if (nbAuto.tokEngine.get(tok) === "r2w") return { ...(await nbR2wMsg(tok, event)), engine: "wasm", hot: true };
   const t0 = performance.now();
@@ -2968,9 +2957,9 @@ async function nbAutoMsg(tok, event) {
 }
 
 async function nbR2wMsg(tok, event) {
-  if (!nbR2wSession) return { trapped: false, output: "@@error de Wasm-sessie is niet actief\n", saved: [] };
+  if (!nbR2wSession) return { trapped: false, output: "@@error the Wasm session is not active\n", saved: [] };
   const w = nbR2wSession.widgets.get(tok);
-  if (!w) return { trapped: false, output: "@@error interactieve cel niet meer actief\n", saved: [] };
+  if (!w) return { trapped: false, output: "@@error interactive cell no longer active\n", saved: [] };
   const { sess, baseMod } = nbR2wSession;
   sess.output();
   let evRoot = 0;
@@ -2995,10 +2984,10 @@ async function nbR2wMsg(tok, event) {
  */
 self.onmessage = async function (e) {
   const msg = e.data;
-  // lui geladen JMVM (INIT met lazyJmvm): eerst laden als dit bericht hem nodig heeft
+  // lazily loaded JMVM (INIT with lazyJmvm): load it first when this message needs it
   if (jmvmLazyData && !jmvmModule && needsJmvm(msg)) {
     try { await ensureJmvm(); }
-    catch (err) { console.error("JMVM laden mislukt: " + err.message); }
+    catch (err) { console.error("loading the JMVM failed: " + err.message); }
   }
   switch (msg.type) {
     case "INIT":
@@ -3126,8 +3115,8 @@ self.onmessage = async function (e) {
       break;
 
     case "LC_RUN":
-      // lc-cellen van de notebook: lc_repl/lc_repl.jmvm met alle lc-regels
-      // als stdin (notebook_core.js's lcInput/parseLcOutput).
+      // the notebook's lc cells: lc_repl/lc_repl.jmvm with all lc lines as
+      // stdin (notebook_core.js's lcInput/parseLcOutput).
       try {
         if (!lcReplBytecode) {
           const res = await fetch("../lc_repl/lc_repl.jmvm");
@@ -3152,9 +3141,9 @@ self.onmessage = async function (e) {
       break;
 
     case "RSAPL_EVAL":
-      // De REPL in Sapl (rsEval hierboven). `files`: bestanden die de
-      // interface al heeft (bv. :load van een open tabblad), eerst in het
-      // bestandssysteem van de engine.
+      // The REPL in Sapl (rsEval above). `files`: files the interface
+      // already has (e.g. :load of an open tab), first into the engine's
+      // file system.
       try {
         if (msg.files) {
           if (!rsInstance) await rsStart();
@@ -3204,10 +3193,10 @@ self.onmessage = async function (e) {
       });
       break;
 
-    // Opwarmen (10 oktober 2026): de REPL starten en een leeg notebook draaien,
-    // zodat de uitvoerlaag met display en graphics al geladen is voordat de
-    // eerste echte run komt (die hergebruikt ze, zoals bij een tweede run).
-    // Geen antwoord; mislukt het, dan begint de eerste run gewoon vers.
+    // Warming up: start the REPL and run an empty notebook, so the output
+    // layer with display and graphics is loaded already before the first
+    // real run comes (which reuses them, as a second run does). No answer;
+    // if it fails, the first run simply starts fresh.
     case "NB_WARM":
       nbQueued(async () => {
         if (msg.engine === "r2w" || (msg.engine === "auto" && nbAuto.hot.size)) {
@@ -3223,7 +3212,7 @@ self.onmessage = async function (e) {
       if (msg.engine === "r2w") {
         nbR2wSession = null;
       } else if (msg.engine === "auto") {
-        // de sessies opnieuw; welke cellen heet zijn blijft (dat is kennis over de cellen)
+        // the sessions again; which cells are hot stays (that is knowledge about the cells)
         nbR2wSession = null;
         rsInstance = null;
         rsJournal = [];
@@ -3237,13 +3226,13 @@ self.onmessage = async function (e) {
       break;
 
     case "RSAPL_SAVE":
-      // :save: de REPL in Sapl schrijft de sessie in zijn eigen
-      // bestandssysteem; de tekst gaat terug (de interface opent hem als
-      // nieuw tabblad, zoals bij de huidige REPL).
+      // :save: the REPL in Sapl writes the session in its own file system;
+      // the text goes back (the interface opens it as a new tab, as in the
+      // current REPL).
       try {
         const path = "repl_sapl/gen/websapl_save.cfp";
         const r = await rsEval(":save " + path);
-        if (r.restarted || !rsInstance) throw new Error("opslaan mislukt");
+        if (r.restarted || !rsInstance) throw new Error("saving failed");
         const content = rsInstance.FS.readFile("/" + path, { encoding: "utf8" });
         postMessage({ type: "RSAPL_RESULT", id: msg.id, success: true, content });
       } catch (err) {

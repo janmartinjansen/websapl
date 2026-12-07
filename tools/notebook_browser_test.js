@@ -37,7 +37,7 @@ function check(label, ok, detail) {
 const STATE = `[document.getElementById("status").textContent,
   document.getElementById("banner").hidden ? "" : document.getElementById("banner").textContent,
   ...[...document.querySelectorAll(".cell")].map((c) => ((c.querySelector(".out") ? c.querySelector(".out").innerText.replace(/\\s+/g, " ") : "") + (c.querySelector("canvas") ? " [canvas]" : "")).trim())]`;
-const DONE = `document.getElementById("status").textContent.startsWith("klaar (") && document.getElementById("status").textContent !== window.__mark`;
+const DONE = `document.getElementById("status").textContent.startsWith("ready (") && document.getElementById("status").textContent !== window.__mark`;
 // Vóór een actie de status op een vaste tekst: twee runs na elkaar kunnen
 // precies dezelfde "klaar (36 ms, alles)" geven (15 oktober 2026).
 const mark = `document.getElementById("status").textContent = "(wacht)"; window.__mark = "(wacht)";`;
@@ -78,7 +78,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
 
     let st = await open("notebooks/kennismaking.spp");
     const [status, banner, ...outs] = st;
-    check("kennismaking.spp: alles uitgevoerd, geen melding", status.startsWith("klaar (") && !banner, st.join("\n"));
+    check("kennismaking.spp: alles uitgevoerd, geen melding", status.startsWith("ready (") && !banner, st.join("\n"));
     check("kennismaking.spp: priemen, tabel, grafieken, render-haak, type- en λ-cellen",
       outs[2].startsWith("[2, 3, 5, 7") && /n-de priemgetal/.test(outs[5]) && outs[6] === "[canvas]" && outs[7] === "[canvas]" &&
       outs[10] === "🌡 21 °C" && /zeef ::/.test(outs[16]) && /^lc>/.test(outs[17]) && outs[22] === "[canvas]", st.join("\n"));
@@ -97,10 +97,10 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       check("na een gestopt proces: de volgende run bouwt het notebook opnieuw op", st[3] === "42" && st[4] === "au" && st[6] === "7", st.join("\n"));
     } else
     check("wasm-trap: bij de goede cel, de cel met error houdt haar melding",
-      st[3] === "42" && st[4] === "au" && /engine stopte in deze cel/.test(st[5]) && /niet uitgevoerd/.test(st[6]), st.join("\n"));
+      st[3] === "42" && st[4] === "au" && /engine stopped in this cell/.test(st[5]) && /not run/.test(st[6]), st.join("\n"));
     st = await act(`const ta = document.querySelectorAll(".cell textarea")[3]; ta.value = "7 / 1"; ta.dispatchEvent(new Event("input"));
       ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true }));`);
-    check("Shift+Enter na de trap: alleen die cel, opnieuw opgebouwd", /1 cel\)/.test(st[0]) && st[5] === "7", st.join("\n"));
+    check("Shift+Enter na de trap: alleen die cel, opnieuw opgebouwd", /1 cell\)/.test(st[0]) && st[5] === "7", st.join("\n"));
     st = await act(`document.getElementById("btn-run").click();`);
     check("daarna alles", st[3] === "42" && st[5] === "7" && st[6] === "7", st.join("\n"));
     // Cel 0 is niet opnieuw gecompileerd: de REPL stuurt @@defsame, het
@@ -112,7 +112,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     check("in elke volgorde: een latere cel gebruiken", st[4] === "42", st.join("\n"));
     st = await act(`const s = document.getElementById("sel-order"); s.value = "top"; s.dispatchEvent(new Event("change")); document.getElementById("btn-run").click();`);
     const saved = await ev(`JSON.parse(localStorage.getItem("${STORE_KEY}")).text.split("\\n")[0]`);
-    check("van boven naar beneden: fout bij de cel, en in het bestand", /later cell \[2\]/.test(st[2]) && /niet uitgevoerd|not run/.test(st[4]) &&
+    check("van boven naar beneden: fout bij de cel, en in het bestand", /later cell \[2\]/.test(st[2]) && /not run/.test(st[4]) &&
       saved === "//%% [instellingen] volgorde=boven-naar-beneden", st.join("\n") + "\n" + saved);
     // Formulieren (fase C van docs/2026-10-15_notebook_integraal_plan.md):
     // een wijziging komt in de definitie terecht, en wat ervan afhangt draait.
@@ -163,7 +163,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     // terug in plaats van haar opnieuw uit te rekenen.
     writeNb("fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))\ntabel =: [fib k | k <- [1 .. 22]]\nsom xs = case xs (Nil -> 0) (Cons x r -> x + som r)", "som tabel");
     st = await open("notebooks/_browser_test.spp");
-    check("waarden: eerste run rekent", st[3] === "46367" && !/teruggezet/.test(st[0]), st.join("\n"));
+    check("waarden: eerste run rekent", st[3] === "46367" && !/restored/.test(st[0]), st.join("\n"));
     if (WB) {
       const vdir = path.join(repo, "notebooks", ".waarden", "_browser_test");
       check("waarden: bewaard in notebooks/.waarden/", fs.existsSync(vdir) && fs.readdirSync(vdir).some((f) => /^tabel\..*\.val$/.test(f)), fs.existsSync(vdir) ? fs.readdirSync(vdir).join() : "geen map");
@@ -171,7 +171,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       await sleep(300);
       st = await act(`document.getElementById("btn-run").click();`);
     } else st = await open("notebooks/_browser_test.spp");
-    check("waarden: verse sessie zet tabel terug", st[3] === "46367" && /1 waarde teruggezet/.test(st[0]), st.join("\n"));
+    check("waarden: verse sessie zet tabel terug", st[3] === "46367" && /1 value restored/.test(st[0]), st.join("\n"));
     // Het model van een interactieve cel (fase F, §11 van het plan): drie
     // klikken, dan een verse sessie zoals hierboven: het model komt terug.
     writeNb('import "lib/text.spp" as T\n\ntel ev n = case ev (D.Click x y -> n + 1) (_ -> n)\n\ntoon n = D.text (strcat "aantal: " (T.showInt n))', "D.interactive 0 tel toon");
@@ -209,7 +209,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     check("zeef: drie klikken, drie priemgetallen groen", (await ev(groen)) === 3, await ev(`(${zeef}).c.output.blocks[1].content.slice(0, 200)`));
     await ev(`(() => { const r = (${zeef}).root; r.focus(); r.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true })); })()`);
     check("zeef: een toets (met de focus op de uitvoer) zet ook een stap", await waitFor(`${groen} === 4`), await ev(groen));
-    check("zeef: de rondgang staat onder de uitvoer", /ms per gebeurtenis/.test(await ev(`(${zeef}).foot.textContent`)), await ev(`(${zeef}).foot.textContent`));
+    check("zeef: de rondgang staat onder de uitvoer", /ms\/event/.test(await ev(`(${zeef}).foot.textContent`)), await ev(`(${zeef}).foot.textContent`));
     const f0 = await ev(`(${bal}).frames`);
     await sleep(2000);
     const fps = ((await ev(`(${bal}).frames`)) - f0) / 2;
@@ -284,7 +284,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     // alles draait, geen fout in een cel.
     st = await open(WB ? "notebooks/topdemo/presentatie.spp" : "topdemo/presentatie.spp");
     const errs = await ev(`[...document.querySelectorAll(".out .err")].map((e) => e.textContent).join(" | ")`);
-    check("topdemo/presentatie.spp: alles uitgevoerd, geen fout", st[0].startsWith("klaar (") && !st[1] && !errs, errs || st.join("\n"));
+    check("topdemo/presentatie.spp: alles uitgevoerd, geen fout", st[0].startsWith("ready (") && !st[1] && !errs, errs || st.join("\n"));
     // Haskell-cellen (6 november 2026): Haskell lite, in WebSapl in de worker
     // (hlite/hs2spp.jvb), in de Workbench op de server (/api/notebook/hs).
     st = await open("notebooks/haskell_lite.spp");
@@ -299,7 +299,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     // Incremental (30 November 2026, Haskell cells through :nb): run all
     // again, then change one expression cell and run only that one.
     if (!WB) {
-      const ms = (s) => { const m = /klaar \((\d+) ms/.exec(s); return m ? +m[1] : -1; };
+      const ms = (s) => { const m = /ready \((\d+) ms/.exec(s); return m ? +m[1] : -1; };
       const t1 = ms(st[0]);
       st = await act(`document.getElementById("btn-run").click();`);
       const t2 = ms(st[0]);
@@ -308,11 +308,11 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       const t3 = ms(st[0]);
       const tv = await ev("window.__hsTranslateMs");
       console.log(`      Haskell: eerste run ${t1} ms, alles opnieuw ${t2} ms, één cel gewijzigd ${t3} ms (waarvan vertalen ${tv} ms)`);
-      check("haskell_lite.spp: één gewijzigde Haskell-cel", /1 cel[,)]/.test(st[0]) && st.includes("[Green,Blue]") && t3 >= 0 && t3 < t1, st.join("\n"));
+      check("haskell_lite.spp: één gewijzigde Haskell-cel", /1 cell[,)]/.test(st[0]) && st.includes("[Green,Blue]") && t3 >= 0 && t3 < t1, st.join("\n"));
     }
     fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n");
     st = await open("notebooks/_browser_test.spp");
-    if (WB) check("Haskell: een typefout bij haar cel", /type error in f \(line 3\)/.test(st[2]) && /niet uitgevoerd/.test(st[3]), st.join("\n"));
+    if (WB) check("Haskell: een typefout bij haar cel", /type error in f \(line 3\)/.test(st[2]) && /not run/.test(st[3]), st.join("\n"));
     else {
       // Errors per cell (30 November 2026, step 5): the error at its cell
       // (the line within the cell), a cell that uses it fails on its own,
@@ -381,9 +381,9 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
       check("invoervak: de cel wacht op invoer", st.includes("Your name?") && (await ev(`!!${hsIn}`)), st.join("\n"));
       const typeLine = (t) => act(`const i = ${hsIn}; i.value = ${JSON.stringify(t)}; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));`);
       st = await typeLine("Ann");
-      check("invoervak: Ann, de cel opnieuw tot de volgende vraag", st.includes("Your name? Ann Hello Ann A number? ↺ opnieuw beginnen") && (await ev(`!!${hsIn}`)) && (await ev(`document.querySelector(".cell .out pre").textContent`)) === "Your name? Ann\nHello Ann\nA number?", st.join("\n"));
+      check("invoervak: Ann, de cel opnieuw tot de volgende vraag", st.includes("Your name? Ann Hello Ann A number? ↺ start again") && (await ev(`!!${hsIn}`)) && (await ev(`document.querySelector(".cell .out pre").textContent`)) === "Your name? Ann\nHello Ann\nA number?", st.join("\n"));
       st = await typeLine("21");
-      check("invoervak: 21, klaar (42), geen vak meer, wel opnieuw beginnen", st.includes("Your name? Ann Hello Ann A number? 21 42 ↺ opnieuw beginnen") && !(await ev(`!!${hsIn}`)) && (await ev(`!!document.querySelector(".hs-input button")`)), st.join("\n"));
+      check("invoervak: 21, klaar (42), geen vak meer, wel opnieuw beginnen", st.includes("Your name? Ann Hello Ann A number? 21 42 ↺ start again") && !(await ev(`!!${hsIn}`)) && (await ev(`!!document.querySelector(".hs-input button")`)), st.join("\n"));
       st = await act(`document.querySelector(".hs-input button").click();`);
       check("invoervak: opnieuw beginnen", st.includes("Your name?") && !st.includes("Ann") && (await ev(`!!${hsIn}`)), st.join("\n"));
       // Both example lists offer it (the English page has its own list).

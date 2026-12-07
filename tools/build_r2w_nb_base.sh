@@ -31,7 +31,7 @@ grep '^::' "$T/nb_base.retag.txt" | grep -v '^::__Char\b' > "$U/nb_base.typedefs
 # 4. Stamp for sync_from_repo.js --check
 {
   echo "# made by websapl/tools/build_r2w_nb_base.sh; do not edit"
-  node websapl/tools/sync_from_repo.js --r2w-nb-base-stempel
+  node websapl/tools/sync_from_repo.js --r2w-nb-base-stamp
 } > "$U/nb_base.BRON.txt"
 
 echo "nb_base built in $U (mk: $(wc -c < "$U/nb_base.mk.wasm" | tr -d ' ') B, mt: $(wc -c < "$U/nb_base.mt.wasm" | tr -d ' ') B)"

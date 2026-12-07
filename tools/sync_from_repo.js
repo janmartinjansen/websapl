@@ -1,38 +1,35 @@
 #!/usr/bin/env node
 /**
- * Houdt de kopieën in websapl/ gelijk aan hun bron elders in de repo.
+ * Keeps the copies in websapl/ equal to their source elsewhere in the repo.
  *
- * WebSapl is een statische site: alles wat de browser nodig heeft
- * (compiler-bytecode in engine/, #import-modules, voorbeelden) moet ONDER
- * websapl/ staan. Die bestanden zijn dus kopieën, en zonder dit script
- * liepen ze ongemerkt achter: tot 24 sep 2026 stonden er een maand oude
- * sapl_compiler/stage_dump.cfp en ast_helpers.cfp.
+ * WebSapl is a static site: everything the browser needs (compiler bytecode
+ * in engine/, #import modules, examples) must be UNDER websapl/. Those files
+ * are therefore copies, and without this script they fell behind unnoticed.
  *
- *   node websapl/tools/sync_from_repo.js          # kopieer wat afwijkt
- *   node websapl/tools/sync_from_repo.js --check  # alleen melden; exit 1 bij afwijking
+ *   node websapl/tools/sync_from_repo.js          # copy what differs
+ *   node websapl/tools/sync_from_repo.js --check  # only report; exit 1 when something differs
  *   node websapl/tools/sync_from_repo.js --available
  *       # in the public export (build_site.sh): copy what has a source in
  *       # this tree, skip the rest, and leave the r2w stamps to the build
  *
- * De bron is altijd leidend: pas het bestand daar aan, niet hier. Een paar
- * kopieën krijgen een padvertaling (`rewrite`), omdat websapl sommige
- * mappen anders noemt (benchmarks/ -> benchmarks_sapl/, benchmarks_spp/ ->
- * benchmarks_saplplus/; sinds 12 oktober 2026 ook tests/x/ -> x/,
- * experiments/x/ -> x/: websapl hield de oude indeling). Voeg je een nieuwe kopie toe : zet hem in ENTRIES
- * en draai daarna ook build_manifest.js.
+ * The source always leads: change the file there, not here. A few copies get
+ * a path translation (`rewrite`), because websapl names some directories
+ * differently (benchmarks/ -> benchmarks_sapl/, benchmarks_spp/ ->
+ * benchmarks_saplplus/; also tests/x/ -> x/, experiments/x/ -> x/: websapl
+ * kept the old layout). When you add a new copy: put it in ENTRIES and then
+ * also run build_manifest.js.
  *
- * Bewust NIET gesynchroniseerd (websapl-eigen inhoud met dezelfde naam):
- *   - io/lazy_io_test_input.txt: eigen, Nederlandse invoertekst die de
- *     webversie van lazy_io_test.cfp uitlegt.
- *   - README.md's: elke websapl-map heeft een eigen README voor de
- *     bestandsboom in de browser.
- *   - css/workbench.css, server.js: websapl-eigen, geen kopie van workbench/.
+ * Deliberately NOT synchronized (websapl's own content with the same name):
+ *   - io/lazy_io_test_input.txt: its own input text that explains the web
+ *     version of lazy_io_test.cfp.
+ *   - the README.md files: every websapl directory has its own README for
+ *     the file tree in the browser.
+ *   - css/workbench.css, server.js: websapl's own, not a copy of workbench/.
  *
- * clean-sandbox/ is een kopie van een andere repo (de fork
- * ~/dev/clean-sandbox, branch jmvm-in-browser), gemaakt met
- * tools/naar_websapl.sh daar. Dit script kopieert hem niet, maar controleert
- * de stempel clean-sandbox/BRON.txt: is de map hier rechtstreeks gewijzigd,
- * dan meldt het dat (zie checkCleanSandbox).
+ * clean-sandbox/ is a copy of another repository, made with
+ * tools/naar_websapl.sh there. This script does not copy it, but checks the
+ * stamp clean-sandbox/BRON.txt: if the directory was changed here directly,
+ * it reports that (see checkCleanSandbox).
  */
 
 const fs = require("fs");
@@ -42,12 +39,12 @@ const crypto = require("crypto");
 const REPO = path.resolve(__dirname, "..", "..");
 const WEBSAPL = path.join(REPO, "websapl");
 
-// src: pad vanaf de repo-root; dst: pad vanaf websapl/.
+// src: path from the repo root; dst: path from websapl/.
 const ENTRIES = [
   { src: "benchmarks/eval.cfp", dst: "benchmarks_sapl/eval.cfp" },
-  // eval2: de vervanger van eval in de kernbenchmarks (11 oktober 2026); hij
-  // importeert de interpreter uit Sapl_interpreter/, die de worker met
-  // fetch("../Sapl_interpreter/...") ophaalt.
+  // eval2: the replacement of eval in the core benchmarks; it imports the
+  // interpreter from Sapl_interpreter/, which the worker fetches with
+  // fetch("../Sapl_interpreter/...").
   { src: "benchmarks/eval2.cfp", dst: "benchmarks_sapl/eval2.cfp" },
   { src: "Sapl_interpreter/ast.cfp", dst: "Sapl_interpreter/ast.cfp" },
   { src: "Sapl_interpreter/interp.cfp", dst: "Sapl_interpreter/interp.cfp" },
@@ -86,20 +83,20 @@ const ENTRIES = [
   { src: "tests/dict/dict_basic.jmvm", dst: "dict/dict_basic.jmvm" },
   { src: "docs/main.pdf", dst: "docs/main.pdf" },
   { src: "lamlift/lamlift.jmvm", dst: "engine/lamlift.jmvm" },
-  { src: "lamlift/lamlift.jvb", dst: "engine/lamlift.jvb" },   // het binaire laadformaat (laadformaat/)
+  { src: "lamlift/lamlift.jvb", dst: "engine/lamlift.jvb" },   // the binary load format (laadformaat/)
   // Toolchain v2: since 6 December 2026 the only compilers in the worker
   // (the legacy tools are no longer copied). toolchain/build/ is not in git: it is built from toolchain/seed/ and is
   // deterministic, see ensureToolchainBuild.
   { src: "toolchain/build/core.jvb", dst: "engine/core.jvb" },
   { src: "toolchain/build/spp_frontend.jvb", dst: "engine/spp_frontend.jvb" },
   { src: "toolchain/build/codegen.jvb", dst: "engine/codegen.jvb" },   // the v2 Wasm generator for sapl2wasm.html
-  // retag2wasm in de browser (sapl2wasm.html, 24 november 2026): de lader (the generator
-  // is codegen.jvb above). De runtime (engine/r2w/rt.js, rt.wasm) is geen kopie maar met
-  // emcc gebouwd: zie checkR2wRuntime.
+  // retag2wasm in the browser (sapl2wasm.html, 24 November 2026): the loader (the generator
+  // is codegen.jvb above). The runtime (engine/r2w/rt.js, rt.wasm) is not a copy but built
+  // with emcc: see checkR2wRuntime.
   { src: "experiments/sapl2c/wasm/r2w/r2w_laad.js", dst: "engine/r2w/r2w_laad.js" },
-  // De REPL in Sapl (stap 6, 7 oktober 2026): bytecode en prelude-interface.
+  // The REPL in Sapl: bytecode and prelude interface.
   { src: "repl_sapl/build/mini_repl.jmvm", dst: "repl_sapl/build/mini_repl.jmvm" },
-  { src: "repl_sapl/build/mini_repl.jvb", dst: "repl_sapl/build/mini_repl.jvb" },   // het binaire laadformaat (laadformaat/)
+  { src: "repl_sapl/build/mini_repl.jvb", dst: "repl_sapl/build/mini_repl.jvb" },   // the binary load format (laadformaat/)
   { src: "repl_sapl/build/prelude/prelude.cfp", dst: "repl_sapl/build/prelude/prelude.cfp" },
   { src: "repl_sapl/build/prelude/prelude.pp.cfp", dst: "repl_sapl/build/prelude/prelude.pp.cfp" },
   { src: "repl_sapl/build/prelude/prelude.defs.txt", dst: "repl_sapl/build/prelude/prelude.defs.txt" },
@@ -142,9 +139,9 @@ const ENTRIES = [
   { src: "lamlift/shadowing.lfp", dst: "lamlift/shadowing.lfp" },
   { src: "lamlift/tromp.lfp", dst: "lamlift/tromp.lfp" },
   { src: "lc_repl/lc_repl.jmvm", dst: "lc_repl/lc_repl.jmvm" },
-  // Haskell lite (haskell_lite/): de front-end als .jvb en de Prelude,
-  // voor de Haskell-cellen van de notebook in de browser (HS_RUN in worker.js)
-  { src: "haskell_lite/hs2spp.jvb", dst: "haskell_lite/hs2spp.jvb" },   // het binaire laadformaat (laadformaat/)
+  // Haskell lite (haskell_lite/): the front end as .jvb and the Prelude,
+  // for the notebook's Haskell cells in the browser (hsCells in worker.js)
+  { src: "haskell_lite/hs2spp.jvb", dst: "haskell_lite/hs2spp.jvb" },   // the binary load format (laadformaat/)
   { src: "haskell_lite/hprelude_types.hs", dst: "haskell_lite/hprelude_types.hs" },
   // the parsed typed Prelude, packed (hs2spp's cache, prelude_pack.sh)
   { src: "haskell_lite/hprelude_types.pack", dst: "haskell_lite/hprelude_types.pack" },
@@ -283,15 +280,15 @@ const ENTRIES = [
   { src: "typing/09_foutmeldingen.cfp", dst: "typing/09_foutmeldingen.cfp" },
   { src: "typing/10_beperkingen.cfp", dst: "typing/10_beperkingen.cfp" },
   { src: "typing/11_vm_primitieven.cfp", dst: "typing/11_vm_primitieven.cfp" },
-  // WASM-compiler testbank; wasm_test/build/ zelf is gegenereerd door
-  // wasm_compiler/build_websapl_test.sh en staat hier dus niet.
+  // The WASM compiler test bench; wasm_test/build/ itself is generated by
+  // wasm_compiler/build_websapl_test.sh and so is not here.
   { src: "experiments/wasm_compiler/host.js", dst: "wasm_test/host.js" },
-  // Het taallab (taallab.html, 19 oktober 2026): het raamwerk van taalproto/,
-  // de hybride route waar het op draait, de vier voorbeeldtalen en hun programma's.
+  // The language lab (taallab.html, 19 October 2026): the framework of taalproto/,
+  // the hybrid route it runs on, the four example languages and their programs.
   { src: "docs/2026-10-19_language_prototyping_guide.md", dst: "docs/language_prototyping_guide.md" },
-  // De factsheets (Engels, 8 november 2026): de bron staat in docs/, het
-  // overzicht factsheets/index.html is websapl-eigen. factsheet.html linkt naar
-  // performance_factsheet.html, dus die namen blijven gelijk.
+  // The factsheets (8 November 2026): the source is in docs/, the overview
+  // factsheets/index.html is websapl's own. factsheet.html links to
+  // performance_factsheet.html, so those names stay the same.
   { src: "docs/sapl_jmvm_clean_haskell_factsheet.html", dst: "factsheets/sapl_jmvm_clean_haskell_factsheet.html" },
   { src: "docs/factsheet.html", dst: "factsheets/factsheet.html" },
   { src: "docs/notebooks_factsheet.html", dst: "factsheets/notebooks_factsheet.html" },
@@ -314,10 +311,10 @@ const ENTRIES = [
   { src: "docs/2026-11-17_notebook_protocol_factsheet.html", dst: "factsheets/notebook_protocol_factsheet.html" },
   { src: "docs/2026-11-17_repl_compile_link_run_factsheet.html", dst: "factsheets/repl_compile_link_run_factsheet.html" },
   { src: "docs/2026-11-21_building_with_a_model_meta_analysis_factsheet.html", dst: "factsheets/building_with_a_model_meta_analysis_factsheet.html" },
-  // De gids van Haskell lite als webpagina; tot 8 november 2026 stond hij als
-  // websapl/haskell_lite.html (nu een doorverwijzing, voor oude links).
+  // The guide of Haskell lite as a web page; until 8 November 2026 it was
+  // websapl/haskell_lite.html (now a redirect, for old links).
   { src: "docs/haskell_lite_guide.html", dst: "factsheets/haskell_lite.html" },
-  // De gids van Haskell lite (Engels, 7 november 2026).
+  // The guide of Haskell lite (7 November 2026).
   { src: "docs/2026-11-07_haskell_lite_guide.md", dst: "docs/haskell_lite_guide.md" },
   { src: "sapl_naar_lc/hybride.cfp", dst: "sapl_naar_lc/hybride.cfp" },
   { src: "sapl_naar_lc/compiler.cfp", dst: "sapl_naar_lc/compiler.cfp" },
@@ -354,19 +351,18 @@ const ENTRIES = [
   }
 })("");
 
-// De vooraf gebouwde stukken van de REPL in Sapl (repl_sapl/build/modules/,
-// build_mini_repl.sh): de hele map, zodat een nieuw stuk vanzelf meegaat.
+// The prebuilt pieces of the REPL in Sapl (repl_sapl/build/modules/,
+// build_mini_repl.sh): the whole directory, so a new piece goes along by itself.
 for (const f of (fs.existsSync(path.join(REPO, "repl_sapl/build/modules")) ? fs.readdirSync(path.join(REPO, "repl_sapl/build/modules")) : []).sort()) {
   ENTRIES.push({ src: "repl_sapl/build/modules/" + f, dst: "repl_sapl/build/modules/" + f });
 }
 
 
-// Een .jvb (het binaire laadformaat, laadformaat/ANALYSE.md) hoort bij de
-// .jmvm ernaast: zijn SRC-sectie bewaart hash en lengte van die tekst. In
-// WebSapl staat die .jmvm er niet naast (de worker laadt alleen de .jvb), dus
-// de VM kan het daar niet controleren: dit script doet het, en weigert een
-// .jvb die niet (meer) bij zijn .jmvm hoort. Dezelfde hash als jvbHash in
-// parser.cpp.
+// A .jvb (the binary load format, laadformaat/ANALYSE.md) belongs to the
+// .jmvm next to it: its SRC section keeps the hash and length of that text. In
+// WebSapl that .jmvm is not next to it (the worker loads only the .jvb), so
+// the VM cannot check it there: this script does, and refuses a .jvb that
+// no longer belongs to its .jmvm. The same hash as jvbHash in parser.cpp.
 function jvbHash(buf) {
   const M = (1n << 64n) - 1n, P = 1099511628211n;
   let h = 1469598103934665603n;
@@ -379,41 +375,41 @@ function jvbHash(buf) {
   return h ^ BigInt(buf.length);
 }
 
-// Een stuk van de REPL (repl_sapl/build/modules/, sinds 10 oktober 2026 als
-// .jvb geschreven door de REPL zelf) heeft geen .jmvm ernaast en dus geen
-// SRC-sectie: daar valt niets te controleren.
+// A piece of the REPL (repl_sapl/build/modules/, written as .jvb by the REPL
+// itself) has no .jmvm next to it and so no SRC section: there is nothing to
+// check there.
 function checkJvbSource(src) {
   if (src.startsWith("toolchain/build/")) return;   // no .jmvm: see ensureToolchainBuild
   const jvb = fs.readFileSync(path.join(REPO, src));
   const jmvmPath = path.join(REPO, src.replace(/\.jvb$/, ".jmvm"));
   if (src.startsWith("repl_sapl/build/modules/") && !fs.existsSync(jmvmPath)) return;
   const fix = "(bash laadformaat/jvb_bijwerken.sh)";
-  if (jvb.length < 16 || jvb.toString("latin1", 0, 4) !== "JVB0") throw new Error(`${src} is geen .jvb`);
+  if (jvb.length < 16 || jvb.toString("latin1", 0, 4) !== "JVB0") throw new Error(`${src} is not a .jvb`);
   const ns = jvb.readUInt32LE(12);
   for (let k = 0; k < ns; k++) {
     if (jvb.readUInt32LE(16 + 12 * k) !== 7) continue;   // SRC
     const off = jvb.readUInt32LE(20 + 12 * k);
     const text = fs.readFileSync(jmvmPath);
     if (jvb.readBigUInt64LE(off + 8) !== BigInt(text.length) || jvb.readBigUInt64LE(off) !== jvbHash(text))
-      throw new Error(`${src} hoort niet (meer) bij ${path.relative(REPO, jmvmPath)} ${fix}`);
+      throw new Error(`${src} no longer belongs to ${path.relative(REPO, jmvmPath)} ${fix}`);
     return;
   }
-  throw new Error(`${src} heeft geen SRC-sectie ${fix}`);
+  throw new Error(`${src} has no SRC section ${fix}`);
 }
 
-// Een .jvb die niet in git staat (afgeleid, `*.jvb` in .gitignore) maar uit zijn
-// .jmvm te maken is, ontbreekt in een verse checkout of worktree: maak hem dan,
-// zoals ./compile dat doet (./jmvm2jvb x.jmvm x.jvb, met de SRC-sectie).
+// A .jvb that is not in git (derived, `*.jvb` in .gitignore) but can be made
+// from its .jmvm is missing in a fresh checkout or worktree: then make it, as
+// ./compile does (./jmvm2jvb x.jmvm x.jvb, with the SRC section).
 function ensureJvb(src) {
   const jvbPath = path.join(REPO, src);
   if (fs.existsSync(jvbPath)) return;
   const jmvmPath = jvbPath.replace(/\.jvb$/, ".jmvm");
-  if (!fs.existsSync(jmvmPath)) return;   // dan komt de gewone fout bij het lezen
+  if (!fs.existsSync(jmvmPath)) return;   // then the ordinary error comes when reading it
   const tool = path.join(REPO, "jmvm2jvb");
-  if (!fs.existsSync(tool)) throw new Error(`${src} ontbreekt en ./jmvm2jvb ook (make jmvm2jvb)`);
+  if (!fs.existsSync(tool)) throw new Error(`${src} is missing and so is ./jmvm2jvb (make jmvm2jvb)`);
   const r = require("child_process").spawnSync(tool, [jmvmPath, jvbPath], { cwd: REPO });
-  if (r.status !== 0 || !fs.existsSync(jvbPath)) throw new Error(`${src} maken uit ${path.relative(REPO, jmvmPath)} mislukt`);
-  console.log(`gemaakt   ${src}  (uit ${path.relative(REPO, jmvmPath)}, afgeleid)`);
+  if (r.status !== 0 || !fs.existsSync(jvbPath)) throw new Error(`making ${src} from ${path.relative(REPO, jmvmPath)} failed`);
+  console.log(`made      ${src}  (from ${path.relative(REPO, jmvmPath)}, derived)`);
 }
 
 // toolchain/build/ (Toolchain v2) is not in git; like ./compile, build it
@@ -451,25 +447,25 @@ function expected(entry) {
   let text = buf.toString("utf8");
   for (const [from, to] of entry.rewrite) {
     if (!text.includes(from)) {
-      throw new Error(`${entry.src}: rewrite-patroon ${JSON.stringify(from)} komt niet (meer) voor`);
+      throw new Error(`${entry.src}: rewrite pattern ${JSON.stringify(from)} no longer occurs`);
     }
     text = text.split(from).join(to);
   }
   return Buffer.from(text, "utf8");
 }
 
-// clean-sandbox/: de inhoud moet bij de stempel BRON.txt horen. Dezelfde
-// checksum als `inhoud` in tools/naar_websapl.sh van de fork: sha256 over de
-// regels "<sha256 van het bestand>  <pad>\n", gesorteerd op pad, zonder
-// README.md, sapl-jmvm-logo.svg en BRON.txt (bovenin) en .DS_Store.
-// Geeft null als alles klopt, anders een melding.
+// clean-sandbox/: the content must match the stamp BRON.txt. The same checksum
+// as `inhoud` in tools/naar_websapl.sh of the fork: sha256 over the lines
+// "<sha256 of the file>  <path>\n", sorted by path, without README.md,
+// sapl-jmvm-logo.svg and BRON.txt (at the top) and .DS_Store.
+// Returns null when everything matches, otherwise a message.
 function checkCleanSandbox() {
   const dir = path.join(WEBSAPL, "clean-sandbox");
   if (!fs.existsSync(dir)) return null;
-  const stempel = path.join(dir, "BRON.txt");
-  if (!fs.existsSync(stempel)) return "clean-sandbox/BRON.txt ontbreekt";
-  const m = fs.readFileSync(stempel, "utf8").match(/^inhoud: ([0-9a-f]{64})$/m);
-  if (!m) return "clean-sandbox/BRON.txt heeft geen regel 'inhoud:'";
+  const stamp = path.join(dir, "BRON.txt");
+  if (!fs.existsSync(stamp)) return "clean-sandbox/BRON.txt is missing";
+  const m = fs.readFileSync(stamp, "utf8").match(/^inhoud: ([0-9a-f]{64})$/m);
+  if (!m) return "clean-sandbox/BRON.txt has no line 'inhoud:'";
   const files = [];
   (function walk(rel) {
     for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
@@ -483,33 +479,33 @@ function checkCleanSandbox() {
     crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, p))).digest("hex") + "  " + p + "\n").join("");
   const som = crypto.createHash("sha256").update(lines).digest("hex");
   if (som === m[1]) return null;
-  return "websapl/clean-sandbox/ is hier rechtstreeks gewijzigd (hoort niet bij BRON.txt). " +
-    "De bron is de fork ~/dev/clean-sandbox: zet de wijziging daar terug met " +
-    "`bash tools/naar_websapl.sh --terug`, commit daar, en draai dan `bash tools/naar_websapl.sh`.";
+  return "websapl/clean-sandbox/ was changed here directly (it does not match BRON.txt). " +
+    "Its source is another repository: put the change back there with " +
+    "`bash tools/naar_websapl.sh --terug`, commit there, and then run `bash tools/naar_websapl.sh`.";
 }
 
-// engine/r2w/rt.js + rt.wasm (de runtime van retag2wasm) bouwt
-// websapl/tools/build_r2w_runtime.sh met emcc uit rt.h. De stempel
-// engine/r2w/BRON.txt bewaart de sha256 van de bronnen en van de gebouwde
-// bestanden; wijkt er een af, dan hoort de runtime niet meer bij zijn bron.
+// engine/r2w/rt.js + rt.wasm (the runtime of retag2wasm) are built by
+// websapl/tools/build_r2w_runtime.sh with emcc from rt.h. The stamp
+// engine/r2w/BRON.txt keeps the sha256 of the sources and of the built files;
+// if one differs, the runtime no longer matches its source.
 const R2W_BRONNEN = ["experiments/sapl2c/rt.h", "experiments/sapl2c/wasm/r2w/rt_wasm.c", "experiments/sapl2c/wasm/r2w/bouw.sh"];
 const R2W_GEBOUWD = ["websapl/engine/r2w/rt.js", "websapl/engine/r2w/rt.wasm"];
-function r2wStempelRegels() {
+function r2wStampLines() {
   return R2W_BRONNEN.concat(R2W_GEBOUWD).map((f) =>
     `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
 }
 function checkR2wRuntime() {
-  const stempel = path.join(WEBSAPL, "engine", "r2w", "BRON.txt");
-  if (!fs.existsSync(stempel)) return "websapl/engine/r2w/BRON.txt ontbreekt (bash websapl/tools/build_r2w_runtime.sh)";
-  const staat = new Set(fs.readFileSync(stempel, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
-  let regels;
-  try { regels = r2wStempelRegels(); } catch (e) { return `runtime van retag2wasm: ${e.message}`; }
-  const anders = regels.filter((r) => !staat.has(r)).map((r) => r.split(" ").pop());
-  return anders.length ? `de runtime van retag2wasm hoort niet (meer) bij zijn bron (${anders.join(", ")}); bash websapl/tools/build_r2w_runtime.sh` : null;
+  const stamp = path.join(WEBSAPL, "engine", "r2w", "BRON.txt");
+  if (!fs.existsSync(stamp)) return "websapl/engine/r2w/BRON.txt is missing (bash websapl/tools/build_r2w_runtime.sh)";
+  const stamped = new Set(fs.readFileSync(stamp, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
+  let lines;
+  try { lines = r2wStampLines(); } catch (e) { return `runtime of retag2wasm: ${e.message}`; }
+  const differ = lines.filter((r) => !stamped.has(r)).map((r) => r.split(" ").pop());
+  return differ.length ? `the runtime of retag2wasm no longer matches its source (${differ.join(", ")}); bash websapl/tools/build_r2w_runtime.sh` : null;
 }
 
-// engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.*,mt.*} (de voorgecompileerde
-// notebook-basismodule) bouwt websapl/tools/build_r2w_nb_base.sh.
+// engine/r2w/nb_base.{defs.txt,typedefs.txt,mk.*,mt.*} (the precompiled
+// notebook base module) are built by websapl/tools/build_r2w_nb_base.sh.
 // Its sources: nb_base.spp and everything it imports (sppImportClosure), plus
 // the sources of the v2 programs that build it (frontend, core, codegen): a
 // change to them can change nb_base (other helper names, other code).
@@ -523,20 +519,20 @@ const R2W_NB_BASE_GEBOUWD = [
   "websapl/engine/r2w/nb_base.mt.wasm",
   "websapl/engine/r2w/nb_base.mt.json"
 ];
-function r2wNbBaseStempelRegels() {
+function r2wNbBaseStampLines() {
   const bronnen = new Set();
   for (const f of [R2W_NB_BASE_SRC, ...R2W_NB_BASE_BUILDERS]) sppImportClosure(f, bronnen);
   return [...bronnen].sort().concat(R2W_NB_BASE_GEBOUWD).map((f) =>
     `sha256: ${crypto.createHash("sha256").update(fs.readFileSync(path.join(REPO, f))).digest("hex")} ${f}`);
 }
 function checkR2wNbBase() {
-  const stempel = path.join(WEBSAPL, "engine", "r2w", "nb_base.BRON.txt");
-  if (!fs.existsSync(stempel)) return "websapl/engine/r2w/nb_base.BRON.txt ontbreekt (bash websapl/tools/build_r2w_nb_base.sh)";
-  const staat = new Set(fs.readFileSync(stempel, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
-  let regels;
-  try { regels = r2wNbBaseStempelRegels(); } catch (e) { return `nb_base van retag2wasm: ${e.message}`; }
-  const anders = regels.filter((r) => !staat.has(r)).map((r) => r.split(" ").pop());
-  return anders.length ? `nb_base hoort niet (meer) bij zijn bron (${anders.join(", ")}); bash websapl/tools/build_r2w_nb_base.sh` : null;
+  const stamp = path.join(WEBSAPL, "engine", "r2w", "nb_base.BRON.txt");
+  if (!fs.existsSync(stamp)) return "websapl/engine/r2w/nb_base.BRON.txt is missing (bash websapl/tools/build_r2w_nb_base.sh)";
+  const stamped = new Set(fs.readFileSync(stamp, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
+  let lines;
+  try { lines = r2wNbBaseStampLines(); } catch (e) { return `nb_base of retag2wasm: ${e.message}`; }
+  const differ = lines.filter((r) => !stamped.has(r)).map((r) => r.split(" ").pop());
+  return differ.length ? `nb_base no longer matches its source (${differ.join(", ")}); bash websapl/tools/build_r2w_nb_base.sh` : null;
 }
 
 const R2W_TOOLS_NAMES = ["driver", "typecheck", "saplcomp_module", "sapl2c"];
@@ -549,7 +545,7 @@ function sppImportClosure(rel, seen = new Set()) {
   for (const m of text.matchAll(/^#?import\s+"([^"]+)"/gm)) sppImportClosure(m[1], seen);
   return seen;
 }
-function r2wToolsStempelRegels() {
+function r2wToolsStampLines() {
   const bronnen = new Set();
   for (const t of R2W_TOOLS_NAMES) sppImportClosure(`experiments/sapl2c/wasm/r2w/tools/tool_${t}.spp`, bronnen);
   // and the v2 programs that build them (saplc: frontend and core; codegen)
@@ -567,31 +563,31 @@ function r2wToolsStempelRegels() {
   return srcRegels.concat(binRegels);
 }
 function checkR2wTools() {
-  const stempel = path.join(WEBSAPL, "engine", "r2w", "tools.BRON.txt");
-  if (!fs.existsSync(stempel)) return "websapl/engine/r2w/tools.BRON.txt ontbreekt (bash websapl/tools/build_r2w_tools.sh)";
-  const staat = new Set(fs.readFileSync(stempel, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
-  let regels;
-  try { regels = r2wToolsStempelRegels(); } catch (e) { return `tools van retag2wasm: ${e.message}`; }
-  const anders = regels.filter((r) => !staat.has(r)).map((r) => r.split(" ").pop());
-  return anders.length ? `compiler-tools van retag2wasm horen niet (meer) bij hun bron (${anders.join(", ")}); bash websapl/tools/build_r2w_tools.sh` : null;
+  const stamp = path.join(WEBSAPL, "engine", "r2w", "tools.BRON.txt");
+  if (!fs.existsSync(stamp)) return "websapl/engine/r2w/tools.BRON.txt is missing (bash websapl/tools/build_r2w_tools.sh)";
+  const stamped = new Set(fs.readFileSync(stamp, "utf8").split("\n").filter((l) => l.startsWith("sha256: ")));
+  let lines;
+  try { lines = r2wToolsStampLines(); } catch (e) { return `tools of retag2wasm: ${e.message}`; }
+  const differ = lines.filter((r) => !stamped.has(r)).map((r) => r.split(" ").pop());
+  return differ.length ? `the compiler tools of retag2wasm no longer match their source (${differ.join(", ")}); bash websapl/tools/build_r2w_tools.sh` : null;
 }
 
 function main() {
-  if (process.argv.includes("--r2w-stempel")) { console.log(r2wStempelRegels().join("\n")); return; }
-  if (process.argv.includes("--r2w-nb-base-stempel")) { console.log(r2wNbBaseStempelRegels().join("\n")); return; }
-  if (process.argv.includes("--r2w-tools-stempel")) { console.log(r2wToolsStempelRegels().join("\n")); return; }
+  if (process.argv.includes("--r2w-stamp")) { console.log(r2wStampLines().join("\n")); return; }
+  if (process.argv.includes("--r2w-nb-base-stamp")) { console.log(r2wNbBaseStampLines().join("\n")); return; }
+  if (process.argv.includes("--r2w-tools-stamp")) { console.log(r2wToolsStampLines().join("\n")); return; }
   const check = process.argv.includes("--check");
   // --available (the public export, websapl/tools/build_site.sh): only the
   // copies whose source is in this tree; the r2w modules are built after this.
   const available = process.argv.includes("--available");
   const sandbox = checkCleanSandbox();
-  if (sandbox) console.log(`LET OP   ${sandbox}`);
+  if (sandbox) console.log(`NOTE     ${sandbox}`);
   // each check on its own: one stale piece must not hide the others
   const r2w = available ? [] : [checkR2wRuntime(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
-  for (const m of r2w) console.log(`LET OP   ${m}`);
+  for (const m of r2w) console.log(`NOTE     ${m}`);
   let drift = (sandbox ? 1 : 0) + r2w.length;
   let written = 0;
-  let errors = 0;   // een bron die niet gekopieerd mag worden (bv. een verouderde .jvb)
+  let errors = 0;   // a source that must not be copied (e.g. an outdated .jvb)
   let skipped = 0;
   for (const entry of ENTRIES) {
     const dst = path.join(WEBSAPL, entry.dst);
@@ -600,7 +596,7 @@ function main() {
     try {
       want = expected(entry);
     } catch (err) {
-      console.error(`FOUT  ${err.message}`);
+      console.error(`ERROR ${err.message}`);
       drift++;
       errors++;
       continue;
@@ -608,21 +604,21 @@ function main() {
     const have = fs.existsSync(dst) ? fs.readFileSync(dst) : null;
     if (have && have.equals(want)) continue;
     drift++;
-    const what = have ? "wijkt af" : "ontbreekt";
+    const what = have ? "differs" : "missing";
     if (check) {
-      console.log(`${what.padEnd(9)} websapl/${entry.dst}  (bron: ${entry.src})`);
+      console.log(`${what.padEnd(9)} websapl/${entry.dst}  (source: ${entry.src})`);
     } else {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.writeFileSync(dst, want);
       written++;
-      console.log(`bijgewerkt websapl/${entry.dst}  (bron: ${entry.src}, ${what})`);
+      console.log(`updated   websapl/${entry.dst}  (source: ${entry.src}, ${what})`);
     }
   }
   if (check) {
-    console.log(drift ? `${drift} van ${ENTRIES.length} kopieën lopen niet gelijk met hun bron.` : `Alle ${ENTRIES.length} kopieën in websapl/ zijn gelijk aan hun bron.`);
+    console.log(drift ? `${drift} of ${ENTRIES.length} copies differ from their source.` : `All ${ENTRIES.length} copies in websapl/ are equal to their source.`);
     process.exit(drift ? 1 : 0);
   }
-  console.log(written ? `${written} bestand(en) bijgewerkt. Nieuw bestand erbij? Draai dan ook: node websapl/tools/build_manifest.js` : `Niets te doen: alle ${ENTRIES.length} kopieën zijn al gelijk.`);
+  console.log(written ? `${written} file(s) updated. A new file among them? Then also run: node websapl/tools/build_manifest.js` : `Nothing to do: all ${ENTRIES.length} copies are equal already.`);
   if (available) console.log(`${skipped} copies skipped: their source is not in this tree.`);
   if (errors || sandbox || r2w.length) process.exit(1);
 }

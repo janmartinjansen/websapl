@@ -73,7 +73,7 @@ const STATE = `({ status: document.getElementById("status-text").textContent,
     await setRoute("jit");
     st = await run();
     const sapl = await ev(`document.getElementById("sapl").textContent`);
-    check("JIT-route: 669, met de uitgeschreven Sapl+", st.out === "669" && /JIT: .*compileren \(gen1\)/.test(st.metrics) && /f_main/.test(sapl) &&
+    check("JIT-route: 669, met de uitgeschreven Sapl+", st.out === "669" && /JIT: .*compileren \((gen1|core)\)/.test(st.metrics) && /f_main/.test(sapl) &&
       !(await ev(`document.getElementById("tab-sapl").disabled`)), JSON.stringify(st));
     st = await run();
     check("JIT-route opnieuw: al gecompileerd", st.out === "669" && /JIT: .*al gecompileerd/.test(st.metrics), JSON.stringify(st));

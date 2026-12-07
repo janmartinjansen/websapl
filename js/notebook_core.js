@@ -1,10 +1,10 @@
 /**
- * notebook_core.js -- de logica van de Sapl-notebook, los van de pagina
- * (26 september 2026). Ontwerp: docs/2026-09-25_notebook_en_bibliotheken_plan.md,
- * deel 3. Gebruikt door notebook.html; ook in Node te laden voor tests.
+ * notebook_core.js -- the logic of the Sapl notebook, apart from the page
+ * (26 September 2026). Used by notebook.html; it also loads in Node for
+ * tests.
  *
- * Bestandsformaat: een gewoon .spp-bestand met celmarkeringen in
- * commentaar (jupytext "percent"):
+ * File format: an ordinary .spp file with cell markers in comments
+ * (jupytext "percent"):
  *
  *   //%% [markdown]
  *   // # Titel
@@ -13,47 +13,43 @@
  *   //%%
  *   L.sum (L.range 1 10)
  *
- * Een codecel is OF een blok definities OF precies één expressie:
- *   - definitie: een regel op kolom 0 die begint met `::`, `#`, `import `
- *     of `module `, of een `=` op het hoogste haakjesniveau (niet `==`,
- *     `<=`, `>=`, `!=`), behalve als de cel met `let` begint;
- *   - anders een expressie; die mag over meerdere regels lopen, zolang de
- *     vervolgregels ingesprongen zijn.
+ * A code cell is EITHER a block of definitions OR exactly one expression:
+ *   - definition: a line in column 0 that starts with `::`, `#`, `import `
+ *     or `module `, or an `=` at the top bracket level (not `==`, `<=`,
+ *     `>=`, `!=`), unless the cell starts with `let`;
+ *   - otherwise an expression; it may span several lines, as long as the
+ *     continuation lines are indented.
  *
- * Uitvoeren: de notebookmodus van de REPL in Sapl (`:nb`, generateNbInput
- * en parseNbOutput hieronder), met lib/notebook_glue.cfp als uitvoerlaag.
- * Tot 8 oktober 2026 werden de cellen één Sapl+-programma op een blijvend
- * beeld (generateProgram, ReplImage); zie
- * docs/2026-10-08_notebook_in_sapl_plan.md.
+ * Running: the notebook mode of the REPL in Sapl (`:nb`, generateNbInput
+ * and parseNbOutput below), with lib/notebook_glue.cfp as the output layer.
  *
- * Herberekenen per cel (plan 3.5 stap 4): `dependents` bepaalt, op naam,
- * welke cellen van een gewijzigde cel afhangen. Een run neemt altijd alle
- * definitiecellen mee, maar alleen de gekozen expressiecellen; de uitvoer
- * van de andere cellen blijft staan.
+ * Recomputing per cell: `dependents` finds, by name, which cells depend on
+ * a changed cell. A run always takes all definition cells, but only the
+ * chosen expression cells; the output of the other cells stays.
  *
- * Speciale celtypen, in het bestand als commentaar (zodat het een geldig
- * Sapl+-bestand blijft, net als [markdown]):
- *   //%% [type]  -- elke regel een expressie; toont haar type (in de
- *                   notebookmodus, getypeerd tegen de sessie);
- *   //%% [lc]    -- pure lambda-calculus via lc_repl/lc_repl.jmvm; alle
- *                   lc-cellen samen vormen één sessie (lcInput/parseLcOutput).
+ * Special cell kinds, as comments in the file (so it stays a valid Sapl+
+ * file, like [markdown]):
+ *   //%% [type]  -- every line an expression; shows its type (in notebook
+ *                   mode, typed against the session);
+ *   //%% [lc]    -- pure lambda calculus via lc_repl/lc_repl.jmvm; all lc
+ *                   cells together form one session (lcInput/parseLcOutput).
  */
 (function (root) {
   const MARK_RE = /^\/\/%%(.*)$/;
 
-  // Instellingen van het notebook (8 oktober 2026): een regel
-  // `//%% [instellingen] volgorde=boven-naar-beneden`. Alleen wat afwijkt van
-  // de standaard komt in het bestand ("in elke volgorde" is de standaard),
-  // zodat bestaande notebooks niet veranderen.
+  // The notebook's settings (8 October 2026): a line
+  // `//%% [instellingen] volgorde=boven-naar-beneden` (the file format keeps
+  // its Dutch words). Only what differs from the default goes into the file
+  // ("in any order" is the default), so existing notebooks do not change.
   const SETTINGS_RE = /^\/\/%% \[instellingen\](.*)$/;
-  // De banner onderaan in de presentatiemodus: `//%% [banner] links | midden | rechts`,
-  // met {dia} en {n} voor het dianummer en het aantal dia's.
+  // The banner at the bottom in presentation mode: `//%% [banner] left | middle | right`,
+  // with {dia} and {n} for the slide number and the number of slides.
   const BANNER_RE = /^\/\/%% \[banner\](.*)$/;
 
-  /** { order: "any" | "top", values: true | false, hideCode?: true, engine?: "r2w" | "auto" } (`waarden=uit`: geen
-   * waarden bewaren over sessies heen, fase F; `code=verborgen`: alleen
-   * tekst en uitvoer tonen; `stijl=pad.css`: een eigen stylesheet, het pad vanaf
-   * websapl/; een regel `//%% [banner] ...`: de banner in de presentatiemodus) */
+  /** { order: "any" | "top", values: true | false, hideCode?: true, engine?: "r2w" | "auto" } (`waarden=uit`: keep
+   * no values across sessions; `code=verborgen`: show only text and output;
+   * `stijl=path.css`: a stylesheet of its own, the path from websapl/; a line
+   * `//%% [banner] ...`: the banner in presentation mode) */
   function parseSettings(text) {
     const settings = { order: "any", values: true };
     for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
@@ -65,7 +61,7 @@
       if (m && /\bvolgorde=boven-naar-beneden\b/.test(m[1])) settings.order = "top";
       if (m && /\bwaarden=uit\b/.test(m[1])) settings.values = false;
       if (m && /\bcode=verborgen\b/.test(m[1])) settings.hideCode = true;
-      // engine=wasm|auto: de engine waarmee het notebook opent (wasm: r2w, zonder JMVM)
+      // engine=wasm|auto: the engine the notebook opens with (wasm: r2w, without the JMVM)
       const en = m && m[1].match(/\bengine=(wasm|auto)\b/);
       if (en) settings.engine = en[1] === "wasm" ? "r2w" : "auto";
     }
@@ -98,7 +94,7 @@
     });
   }
 
-  // Celsoorten die in het bestand als commentaar staan.
+  // Cell kinds that are comments in the file.
   const COMMENTED = ["markdown", "lc", "type", "hs", "stdin"];
 
   function markerKind(rest) {
@@ -145,7 +141,7 @@
     return out.join("\n") + "\n";
   }
 
-  /** Korte samenvatting van één regel voor een ingeklapte cel. */
+  /** A one-line summary for a folded cell. */
   function cellSummary(c) {
     const lines = codeLines(c.source || "");
     const total = (c.source || "").split("\n").length;
@@ -156,14 +152,14 @@
         if (tm && !names.includes(tm[1])) names.unshift(tm[1]);
       }
       const shown = names.slice(0, 6).join(", ") + (names.length > 6 ? ", …" : "");
-      return shown ? `${shown} (${total} ${total === 1 ? "regel" : "regels"})` : `definities (${total} regels)`;
+      return shown ? `${shown} (${total} ${total === 1 ? "line" : "lines"})` : `definitions (${total} lines)`;
     }
     const first = (lines[0] || (c.source || "").split("\n")[0] || "").trim();
-    return first.length > 72 ? first.slice(0, 69) + "…" : (first || "lege cel");
+    return first.length > 72 ? first.slice(0, 69) + "…" : (first || "empty cell");
   }
 
-  // Code zonder commentaarregels; `//` binnen een regel laten we staan (de
-  // preprocessor haalt dat zelf weg, en het kan in een string staan).
+  // Code without comment lines; `//` inside a line stays (the preprocessor
+  // removes it itself, and it may be inside a string).
   function codeLines(source) {
     return source.split("\n").filter((l) => l.trim() !== "" && !l.trim().startsWith("//"));
   }
@@ -198,30 +194,30 @@
     if (col0.some((l) => /^(::|#|import |module )/.test(l))) return checkDef(col0);
     const text = lines.join("\n");
     if (!/^let\b/.test(lines[0].trim()) && hasTopLevelEquals(text)) return checkDef(col0);
-    if (/^\s/.test(lines[0])) return { kind: "expr", error: "Een expressie moet op kolom 0 beginnen." };
+    if (/^\s/.test(lines[0])) return { kind: "expr", error: "An expression must start in column 0." };
     if (col0.length > 1) {
-      return { kind: "expr", error: "Eén expressie per cel (vervolgregels inspringen), of alleen definities." };
+      return { kind: "expr", error: "One expression per cell (indent continuation lines), or only definitions." };
     }
     return { kind: "expr" };
   }
 
   function checkDef(col0) {
     if (col0.some((l) => /^start\b/.test(l))) {
-      return { kind: "def", error: "`start` is gereserveerd: de notebook maakt die zelf." };
+      return { kind: "def", error: "`start` is reserved: the notebook makes it itself." };
     }
     return { kind: "def" };
   }
 
-  const NO_MESSAGE = "De cel stopte zonder melding.";
+  const NO_MESSAGE = "The cell stopped without a message.";
 
   const VM_TRAILER_RE = /^(res: |Elapsed time|nr gc|instr executed|calls: |creates: )/;
 
   /**
-   * Leest de uitvoer van een run: per celnummer n
+   * Reads the output of a run: per cell number n
    *   { blocks: [{ kind, content }], ended: bool, error?: string }
-   * kind is value/text/markdown/table/graphics, of "print" voor uitvoer die
-   * de cel zelf met print/printString schreef. Een cel zonder @@end is
-   * gestopt; wat er nog aan tekst stond (de melding van `error`) komt in
+   * kind is value/text/markdown/table/graphics, or "print" for output the
+   * cell wrote itself with print/printString. A cell without @@end has
+   * stopped; the text left over (the message of `error`) goes into
    * `error`.
    */
   function parseOutput(raw) {
@@ -262,8 +258,8 @@
         delete b.lines;
       }
       if (!r.ended) {
-        // De laatste regels bevatten de foutmelding, met de VM-afsluiting
-        // (`stop`, statistieken) erachter geplakt.
+        // The last lines hold the error message, with the VM's closing
+        // lines (`stop`, statistics) after it.
         const text = r.blocks.map((b) => b.content).join("\n")
           .split("\n").filter((l) => !VM_TRAILER_RE.test(l)).join("\n")
           .replace(/stop\s*$/, "").trim();
@@ -274,7 +270,7 @@
     return { cells: result, loose: loose.join("\n") };
   }
 
-  /** Namen die een definitiecel op kolom 0 definieert (functies, operators). */
+  /** Names a definition cell defines in column 0 (functions, operators). */
   function definedNames(source) {
     const names = [];
     for (const l of codeLines(source)) {
@@ -286,11 +282,11 @@
   }
 
   /**
-   * Namen van definities zonder argumenten met `=` (niet `=:`) waarvan de
-   * body meer is dan een kaal getal, string of teken: die rekent elk gebruik
-   * opnieuw uit. Het notebook toont daarvoor een korte hint naar `=:` (CAF,
-   * gedeeld; docs/sapl_programmeer_regels.md §15). Alleen de eerste regel
-   * van een definitie telt; een vervolgregel begint met een spatie.
+   * Names of definitions without arguments with `=` (not `=:`) whose body
+   * is more than a bare number, string or character: every use computes it
+   * again. The notebook shows a short hint to `=:` for them (a CAF, shared).
+   * Only the first line of a definition counts; a continuation line starts
+   * with a space.
    */
   function cafHintNames(source) {
     const names = [];
@@ -299,8 +295,8 @@
       const m = l.match(/^([a-z_][A-Za-z0-9_']*)\s*=(?![=:])(.*)$/);
       if (!m || m[1] === "start") continue;
       if (/^\s*(-?\d+(\.\d+)?|"[^"]*"|'.'|True|False)?\s*$/.test(m[2])) continue;
-      // Een constructor met alleen letterlijke waarden (`golf = Golf 1.0 3
-      // True`, zoals een formulier ze schrijft): ook niets uit te rekenen.
+      // A constructor with only literal values (`golf = Golf 1.0 3 True`,
+      // as a form writes them): nothing to compute either.
       if (isLiteralCon(m[2].replace(/\s*\/\/.*$/, ""))) continue;
       if (!names.includes(m[1])) names.push(m[1]);
     }
@@ -314,7 +310,7 @@
     return parts.length > 1 && /^[A-Z]/.test(parts[0]) && parts.slice(1).every((p) => LITERAL_RE.test(p));
   }
 
-  // == Afhankelijkheden ======================================================
+  // == Dependencies ===========================================================
 
   const KEYWORDS = new Set(["let", "in", "case", "if", "then", "else", "import", "as", "module", "nomatch", "try", "throw", "otherwise"]);
 
@@ -322,7 +318,7 @@
     return text.replace(/"(?:\\.|[^"\\])*"/g, " ").replace(/'(?:\\.|[^'\\])'/g, " ").replace(/\/\/.*$/gm, " ");
   }
 
-  /** Namen die een cel gebruikt; `L.map` telt als gebruik van `L`. */
+  /** Names a cell uses; `L.map` counts as a use of `L`. */
   function referencedNames(source) {
     const refs = new Set();
     for (const m of stripLiterals(source).matchAll(/[A-Za-z_][A-Za-z0-9_']*/g)) {
@@ -332,10 +328,10 @@
   }
 
   /**
-   * Wat een definitiecel aanbiedt: functies en operators, constructors uit
-   * `::`-regels, en import-aliassen. Een haak `render_X`/`show_X` telt als
-   * aanbod van `X`: wie een X toont, hangt van die haak af. `global`: de cel
-   * heeft een `#import` (tekstueel, onbekend wat erin zit): alles hangt ervan af.
+   * What a definition cell provides: functions and operators, constructors
+   * from `::` lines, and import aliases. A hook `render_X`/`show_X` counts as
+   * providing `X`: whoever shows an X depends on that hook. `global`: the cell
+   * has an `#import` (textual, contents unknown): everything depends on it.
    */
   function providedNames(source) {
     const names = new Set(definedNames(source));
@@ -346,8 +342,8 @@
       if (imp) names.add(imp[1]);
       const rec = l.match(/^::\s*([A-Z][A-Za-z0-9_]*)\s*=\s*\{([^}]*)\}?/);
       if (rec) {
-        // Een record: de constructor (de typenaam) en per veld een getter en
-        // een setter (preprocess/records.cfp).
+        // A record: the constructor (the type name) and per field a getter
+        // and a setter (preprocess/records.cfp).
         names.add(rec[1]);
         for (const f of rec[2].split(",")) {
           const m = f.trim().match(/^!?\s*([a-z_][A-Za-z0-9_']*)/);
@@ -369,9 +365,9 @@
   }
 
   /**
-   * Alle cellen die (via definities, transitief) van cel `start` afhangen,
-   * inclusief `start` zelf. Alleen code- en type-cellen; lc-cellen vormen
-   * hun eigen sessie (zie lcInput).
+   * All cells that depend (through definitions, transitively) on cell
+   * `start`, including `start` itself. Only code and type cells; lc cells
+   * form their own session (see lcInput).
    */
   function dependents(cells, start) {
     const result = new Set([start]);
@@ -390,9 +386,9 @@
     return result;
   }
 
-  // == lc-cellen ============================================================
+  // == lc cells ==============================================================
 
-  /** Alle regels van alle lc-cellen, in volgorde: één lc_repl-sessie. */
+  /** All lines of all lc cells, in order: one lc_repl session. */
   function lcInput(cells) {
     const lines = [];
     cells.forEach((c, i) => {
@@ -405,9 +401,9 @@
   }
 
   /**
-   * lc_repl schrijft vóór elke invoerregel "lc> ". De k-de prompt hoort bij
-   * regel k; stopt lc_repl op een fout (Sapl's `error` stopt de VM), dan
-   * hebben de regels daarna geen prompt meer.
+   * lc_repl writes "lc> " before every input line. The k-th prompt belongs
+   * to line k; if lc_repl stops on an error (Sapl's `error` stops the VM),
+   * the lines after it have no prompt.
    * { cellIndex: [{ line, output } | { line, error } | { line, notRun }] }
    */
   function parseLcOutput(raw, lines) {
@@ -423,7 +419,7 @@
       else {
         const isLast = k + 1 === chunks.length - 1;
         let text = chunk.replace(/\n?(res: .*|Elapsed time.*|nr gc.*|instr executed.*|calls: .*|creates: .*)$/gm, "").replace(/stop\s*$/, "").trimEnd();
-        if (isLast) { stopped = true; entry = { line: l.text, error: text || "lc_repl stopte op deze regel" }; }
+        if (isLast) { stopped = true; entry = { line: l.text, error: text || "lc_repl stopped on this line" }; }
         else entry = { line: l.text, output: text };
       }
       (out[l.cell] = out[l.cell] || []).push(entry);
@@ -431,14 +427,14 @@
     return out;
   }
 
-  // == Haskell-cellen (4 november 2026) ======================================
-  // Alle hs-cellen samen zijn één Haskell-module (MicroHs-front-end, vertaald
-  // naar de JMVM; /api/notebook/hs in de Workbench). Een cel is definities
-  // (data, class, instance, import, signaturen, f x = ...) of één expressie.
-  // Een expressie wordt een definitie nbCel<i> = ...; main drukt per
-  // expressiecel een markering af en dan de waarde (print), of voert de actie
-  // uit (een IO-expressie: begint met do, putStrLn, print, mapM_, ...).
-  const HS_ACTIE = /^(do\b|putStr|putStrLn|print|mapM_|forM_|sequence_|when|unless|interact|getLine|getChar|getContents|readLn|isEOF)\b/;
+  // == Haskell cells (4 November 2026) =======================================
+  // All hs cells together are one Haskell module (translated to the JMVM;
+  // /api/notebook/hs in the Workbench). A cell is definitions (data, class,
+  // instance, import, signatures, f x = ...) or one expression. An
+  // expression becomes a definition nbCel<i> = ...; main prints a marker per
+  // expression cell and then the value (print), or runs the action (an IO
+  // expression: starts with do, putStrLn, print, mapM_, ...).
+  const HS_ACTION = /^(do\b|putStr|putStrLn|print|mapM_|forM_|sequence_|when|unless|interact|getLine|getChar|getContents|readLn|isEOF)\b/;
   // An `=` right after an operator character belongs to an operator (`>>=`,
   // `<=`, `/=`), not to a definition (30 November 2026: `getLine >>= putStrLn`
   // was taken for a definition).
@@ -446,40 +442,40 @@
 
   function hsCellKind(source) {
     const lines = source.split("\n").filter((l) => l.trim() !== "" && !l.trim().startsWith("--"));
-    if (!lines.length) return "leeg";
-    if (lines.some((l) => !/^\s/.test(l) && HS_DEF.test(hsZonderHaken(l)) && !/^(let|if|case)\b/.test(l))) return "def";
-    return HS_ACTIE.test(lines[0].trim()) ? "actie" : "expr";
+    if (!lines.length) return "empty";
+    if (lines.some((l) => !/^\s/.test(l) && HS_DEF.test(hsWithoutBrackets(l)) && !/^(let|if|case)\b/.test(l))) return "def";
+    return HS_ACTION.test(lines[0].trim()) ? "action" : "expr";
   }
 
-  // Een regel zonder strings, tekens en wat tussen [ ] of { } staat: de | van
-  // een lijstcomprehensie (`table [..] [[..] | x <- xs]`) is geen guard, en
-  // een = in een string of een record (`p { px = 3 }`) geen definitie.
-  function hsZonderHaken(l) {
+  // A line without strings, characters and what is between [ ] or { }: the |
+  // of a list comprehension (`table [..] [[..] | x <- xs]`) is no guard, and
+  // an = in a string or a record (`p { px = 3 }`) no definition.
+  function hsWithoutBrackets(l) {
     let t = l.replace(/"(\\.|[^"\\])*"/g, '""').replace(/'(\\.|[^'\\])'/g, "' '");
-    for (let vorige = null; vorige !== t;) { vorige = t; t = t.replace(/\[[^\[\]]*\]/g, "").replace(/\{[^{}]*\}/g, ""); }
+    for (let prev = null; prev !== t;) { prev = t; t = t.replace(/\[[^\[\]]*\]/g, "").replace(/\{[^{}]*\}/g, ""); }
     return t;
   }
 
-  /** { source, lineCell: [celindex per regel (1-based)], cells: [{cell, kind}] } */
+  /** { source, lineCell: [cell index per line (1-based)], cells: [{cell, kind}] } */
   function hsProgram(cells) {
     const out = [], lineCell = [null];
     const push = (text, cell) => { out.push(text); lineCell.push(cell); };
     push("module Nb where", null);
     const hs = [];
     cells.forEach((c, i) => { if (c.kind === "hs") hs.push({ cell: i, kind: hsCellKind(c.source), source: c.source }); });
-    // imports eerst (Haskell eist ze bovenaan)
+    // imports first (Haskell wants them at the top)
     for (const h of hs) for (const l of h.source.split("\n")) if (/^import\s/.test(l)) push(l, h.cell);
     for (const h of hs) {
       if (h.kind === "def") {
         for (const l of h.source.split("\n")) if (!/^import\s/.test(l)) push(l, h.cell);
-      } else if (h.kind === "expr" || h.kind === "actie") {
+      } else if (h.kind === "expr" || h.kind === "action") {
         push(`nbCel${h.cell} =`, h.cell);
         for (const l of h.source.split("\n")) push("  " + l, h.cell);
       }
     }
-    // Een cel die met do begint kan IO zijn, of Maybe, een lijst, Either
-    // (Haskell lite H4): nbRun voert een IO-actie uit en drukt de rest af.
-    const isDo = (h) => h.kind === "actie" && /^do\b/.test(h.source.trim());
+    // A cell that starts with do can be IO, or Maybe, a list, Either
+    // (Haskell lite H4): nbRun runs an IO action and prints the rest.
+    const isDo = (h) => h.kind === "action" && /^do\b/.test(h.source.trim());
     if (hs.some(isDo)) {
       for (const l of ["class NbRun a where", "  nbRun :: a -> IO ()", "instance NbRun (IO a) where", "  nbRun m = m >> return ()",
         "instance Show a => NbRun (Maybe a) where", "  nbRun x = print x", "instance Show a => NbRun [a] where", "  nbRun x = print x",
@@ -487,11 +483,11 @@
     }
     push("main :: IO ()", null);
     push("main = do", null);
-    const runs = hs.filter((h) => h.kind === "expr" || h.kind === "actie");
+    const runs = hs.filter((h) => h.kind === "expr" || h.kind === "action");
     if (!runs.length) push("  return ()", null);
     for (const h of runs) {
       push(`  putStrLn ("\\x01" ++ "${h.cell}")`, null);
-      push(isDo(h) ? `  nbRun nbCel${h.cell}` : h.kind === "actie" ? `  nbCel${h.cell}` : `  print nbCel${h.cell}`, null);
+      push(isDo(h) ? `  nbRun nbCel${h.cell}` : h.kind === "action" ? `  nbCel${h.cell}` : `  print nbCel${h.cell}`, null);
     }
     return { source: out.join("\n") + "\n", lineCell, cells: hs };
   }
@@ -520,7 +516,7 @@
     for (const h of hs) for (const l of h.source.split("\n")) if (/^import\s/.test(l)) push(l, h.cell);
     // A `do` cell can be IO, or Maybe, a list, Either: nbRun runs an IO
     // action and prints the rest (as in hsProgram); outside the cells.
-    const isDo = (h) => h.kind === "actie" && /^do\b/.test(h.source.trim());
+    const isDo = (h) => h.kind === "action" && /^do\b/.test(h.source.trim());
     if (hs.some(isDo)) {
       for (const l of ["class NbRun a where", "  nbRun :: a -> IO ()", "instance NbRun (IO a) where", "  nbRun m = m >> return ()",
         "instance Show a => NbRun (Maybe a) where", "  nbRun x = print x", "instance Show a => NbRun [a] where", "  nbRun x = print x",
@@ -536,7 +532,7 @@
         push(`-- @@cel ${h.cell} expr`, h.cell);
         push(`nbCel${h.cell} =`, h.cell);
         for (const l of h.source.split("\n")) push("  " + l, h.cell, true);
-      } else if (h.kind === "actie") {
+      } else if (h.kind === "action") {
         push(`-- @@cel ${h.cell} io`, h.cell);
         if (isDo(h)) {
           push(`nbCel${h.cell} = nbRun nbBody${h.cell}`, h.cell);
@@ -653,7 +649,7 @@
     return hb ? { hs: text, hsBlocks: hb } : { hs: text };
   }
 
-  /** De uitvoer per cel: { celindex: tekst }; de laatste cel met een markering krijgt een runtimefout. */
+  /** The output per cell: { cellIndex: text }; the last cell with a marker gets a runtime error. */
   function parseHsOutput(output, stderr, prog) {
     const by = {};
     let cur = null;
@@ -674,27 +670,27 @@
       else res[h.cell] = { notRun: true };
     }
     if (stderr && stderr.trim()) {
-      const laatste = prog.cells.filter((h) => by[h.cell]).pop();
-      const tekst = stderr.trim().replace(/^mhs: /, "");
-      if (laatste) res[laatste.cell] = Object.assign({}, res[laatste.cell], { error: tekst });
-      else return { all: tekst, cells: res };
+      const last = prog.cells.filter((h) => by[h.cell]).pop();
+      const text = stderr.trim().replace(/^mhs: /, "");
+      if (last) res[last.cell] = Object.assign({}, res[last.cell], { error: text });
+      else return { all: text, cells: res };
     }
     return { cells: res };
   }
 
   /**
-   * Een waarde van type Display (Haskell lite, 7 november 2026) drukt het
-   * @@-protocol af: `@@table`, `@@graphics`, ... op een eigen regel, en
-   * `@@/` aan het eind van het blok (daarna weer gewone tekst). Zulke
-   * uitvoer als blokken (zoals parseOutput), anders null (gewone tekst).
+   * A value of type Display (Haskell lite, 7 November 2026) prints the @@
+   * protocol: `@@table`, `@@graphics`, ... on a line of its own, and `@@/`
+   * at the end of the block (plain text again after it). Such output as
+   * blocks (like parseOutput), otherwise null (plain text).
    */
   function hsBlocks(text) {
     const lines = text.split("\n");
-    if (!lines.some((l) => HS_BLOK_RE.test(l))) return null;
+    if (!lines.some((l) => HS_BLOCK_RE.test(l))) return null;
     const blocks = [];
     let b = null;
     for (const l of lines) {
-      const m = l.match(HS_BLOK_RE);
+      const m = l.match(HS_BLOCK_RE);
       if (m) { b = { kind: m[1], lines: [] }; blocks.push(b); }
       else if (l === "@@/") b = null;
       else {
@@ -707,42 +703,40 @@
       return { kind: x.kind, content: x.lines.join("\n") };
     });
   }
-  const HS_BLOK_RE = /^@@(text|markdown|table|graphics)$/;
+  const HS_BLOCK_RE = /^@@(text|markdown|table|graphics)$/;
 
-  /** Een compileerfout (Nb.hs:regel:kolom: ...) bij de cel van die regel. */
+  /** A compile error (Nb.hs:line:column: ...) at the cell of that line. */
   function hsCompileError(msg, prog) {
     const m = (msg || "").match(/Nb\.hs:(\d+):(\d+)/);
     const n = m ? Number(m[1]) : 0;
     let cell = m ? prog.lineCell[n] : null;
-    // Een onafgemaakte regel aan het eind van een cel meldt MicroHs pas op
-    // de eerste regel van de volgende (de layout sluit daar met `;`).
+    // An unfinished line at the end of a cell is reported only on the first
+    // line of the next one (the layout closes it there with `;`).
     if (cell !== null && cell !== undefined && /found:\s*[;}]/.test(msg) && prog.lineCell[n - 1] !== cell) {
       const k = prog.cells.findIndex((h) => h.cell === cell);
       if (k > 0) cell = prog.cells[k - 1].cell;
     }
-    const tekst = (msg || "").replace(/^[^\n]*Nb\.hs:\d+:\d+:\s*(error:\s*)?/, "");
-    return { cell: cell === undefined ? null : cell, text: tekst.trim() || msg };
+    const text = (msg || "").replace(/^[^\n]*Nb\.hs:\d+:\d+:\s*(error:\s*)?/, "");
+    return { cell: cell === undefined ? null : cell, text: text.trim() || msg };
   }
 
-  // == De notebookmodus van de REPL in Sapl (8 oktober 2026) ===============
-  // docs/2026-10-08_notebook_in_sapl_plan.md: de cellen gaan als één
-  // bestand naar `:nb pad` (repl_sapl/mini_repl.spp), dat zelf bepaalt wat
-  // er opnieuw gecompileerd moet worden. Alle definitiecellen gaan mee, de
-  // expressie- en type-cellen alleen als ze in `only` staan (of alles zonder
-  // `only`).
-  // mode: "any" (in elke volgorde, één letrec) of "top" (van boven naar
-  // beneden). Resultaat: { input, exprCells: [{ cell, n }], errors }; errors:
-  // cellen die classifyCell afwijst.
-  // `valuesDir`: waarden bewaren in die map (fase F,
-  // docs/2026-10-23_waarden_bewaren_plan.md): de REPL schrijft er elke
-  // uitgerekende `=:`-CAF in, de motor zet er `@@restore`-regels bij.
+  // == The notebook mode of the REPL in Sapl (8 October 2026) ================
+  // The cells go as one file to `:nb path` (repl_sapl/mini_repl.spp), which
+  // decides itself what must be compiled again. All definition cells go
+  // along, the expression and type cells only when they are in `only` (or
+  // all of them without `only`).
+  // mode: "any" (in any order, one letrec) or "top" (from top to bottom).
+  // Result: { input, exprCells: [{ cell, n }], errors }; errors: cells that
+  // classifyCell rejects.
+  // `valuesDir`: keep values in that directory: the REPL writes every
+  // computed `=:` CAF into it, the engine adds `@@restore` lines.
   function generateNbInput(cells, only, mode, valuesDir, hsTr) {
     // Haskell cells need mode any: the generated block and the cells refer to each other.
     const out = [`@@mode ${mode === "top" && !hsTr ? "top" : "any"}`];
     if (valuesDir) out.push(`@@values ${valuesDir}`);
-    // Het definitiepaneel: de REPL stuurt alleen de regels van opnieuw
-    // gecompileerde cellen (`@@defsame <cel>` voor de rest). Heeft een
-    // definitiecel nog geen paneel (eerste run op deze pagina), dan alles.
+    // The definitions panel: the REPL sends only the lines of cells compiled
+    // again (`@@defsame <cell>` for the rest). If a definition cell has no
+    // panel yet (the first run on this page), all of them.
     if (cells.some((c) => c.kind === "code" && classifyCell(c.source).kind === "def" && !(c.output && c.output.defs))) out.push("@@defsall");
     const exprCells = [];
     const errors = {};
@@ -759,7 +753,7 @@
         else { n += 1; exprCells.push({ cell: i, n, hs: h.kind }); out.push(`@@expr ${i} ${n}`, h.kind === "io" ? hsWithInput(h.text, hsStdinFor(cells, i), hsTyped(c)) : h.text); }
         return;
       }
-      // Een type-cel: elke regel een expressie, getypeerd tegen de sessie.
+      // A type cell: every line an expression, typed against the session.
       if (c.kind === "type" && (!only || only.has(i))) out.push(`@@type ${i}`, c.source);
       if (c.kind !== "code") return;
       const cls = classifyCell(c.source);
@@ -775,18 +769,18 @@
   }
 
   /**
-   * De uitvoer van `:nb`: de cellen zoals parseOutput, plus
-   * defErrors { cellIndex: melding } (een definitiecel met een fout, of die
-   * afhangt van zo'n cel; cel -1 is de uitvoerlaag zelf), error (een fout
-   * buiten de cellen), types { cellIndex: [{ expr, type } | { expr, error }] }
-   * (de type-cellen), typeWarnings { cellIndex: [melding] } (typefouten in
-   * definitiecellen; de code draait wel), defs { cellIndex: [{ name, type }] }
-   * (wat een definitiecel definieert, met het type als dat er is; sinds 10
-   * oktober 2026), defsSame [cellIndex] (cellen die niet opnieuw
-   * gecompileerd zijn: houd hun vorige defs), done (de regel @@nbdone kwam),
-   * en de bewaarde waarden (fase F): saved [{ name, hash, path }], restored
-   * [naam] en valueErrors [{ name, error }] (terugzetten of bewaren mislukt;
-   * de cel rekent dan gewoon).
+   * The output of `:nb`: the cells as in parseOutput, plus
+   * defErrors { cellIndex: message } (a definition cell with an error, or one
+   * that depends on such a cell; cell -1 is the output layer itself), error
+   * (an error outside the cells), types { cellIndex: [{ expr, type } |
+   * { expr, error }] } (the type cells), typeWarnings { cellIndex: [message] }
+   * (type errors in definition cells; the code runs anyway), defs
+   * { cellIndex: [{ name, type }] } (what a definition cell defines, with the
+   * type when there is one), defsSame [cellIndex] (cells not compiled again:
+   * keep their previous defs), done (the line @@nbdone came), and the kept
+   * values: saved [{ name, hash, path }], restored [name] and valueErrors
+   * [{ name, error }] (restoring or keeping failed; the cell then simply
+   * computes).
    */
   function parseNbOutput(raw) {
     const defErrors = {};
@@ -798,7 +792,7 @@
     const general = [];
     const rest = [];
     const saved = [], restored = [], valueErrors = [];
-    const sends = [];   // @@send <tok> <bericht>: van een verbonden cel (D.connected) naar de server
+    const sends = [];   // @@send <tok> <message>: from a connected cell (D.connected) to the server
     let done = false;
     for (const line of raw.split("\n")) {
       const d = line.match(/^@@deferror (-?\d+) (.*)$/);
@@ -830,21 +824,21 @@
       else rest.push(line);
     }
     const parsed = parseOutput(rest.join("\n"));
-    if (defErrors[-1]) general.unshift("uitvoerlaag: " + defErrors[-1]);
+    if (defErrors[-1]) general.unshift("output layer: " + defErrors[-1]);
     return { cells: parsed.cells, loose: parsed.loose, defErrors, types, typeWarnings, defs, defsSame, stale, saved, restored, valueErrors, sends, error: general.join("\n"), done };
   }
 
-  // == Formulieren (fase C van docs/2026-10-15_notebook_integraal_plan.md) ==
-  // Een expressiecel `D.form x` / `D.slider lo hi x` / `D.choice opties x`
-  // toont een formulier (@@form, lib/display.spp). Een wijziging schrijft de
-  // pagina terug in de definitie `x = ...` (brontekst), en draait die cel
-  // opnieuw met wat ervan afhangt.
+  // == Forms =================================================================
+  // An expression cell `D.form x` / `D.slider lo hi x` / `D.choice options x`
+  // shows a form (@@form, lib/display.spp). The page writes a change back
+  // into the definition `x = ...` (source text), and runs that cell again
+  // with what depends on it.
 
   function unescapeField(s) {
     return s.replace(/\\(\\|t|n)/g, (_, c) => (c === "t" ? "\t" : c === "n" ? "\n" : "\\"));
   }
 
-  /** Het @@form-blok als object; null als het niet te lezen is. */
+  /** The @@form block as an object; null when it cannot be read. */
   function parseForm(content) {
     const rows = content.split("\n").filter((l) => l !== "").map((l) => l.split("\t").map(unescapeField));
     if (!rows.length) return null;
@@ -852,8 +846,8 @@
     const fields = rest.filter((r) => r[0] === "field").map((r) => ({ name: r[1], type: r[2], value: r[3], opts: optList(r[4]) }));
     if (head[0] === "record") return { kind: "record", con: head[1], fields };
     if (head[0] === "sum") {
-      // Een somtype: per constructor (`alt`) de velden met naam, soort,
-      // opties en een standaardwaarde (Sapl-tekst, "" als er geen is).
+      // A sum type: per constructor (`alt`) the fields with name, kind,
+      // options and a default value (Sapl text, "" when there is none).
       const alts = rest.filter((r) => r[0] === "alt").map((r) => {
         const fs = [];
         for (let i = 2; i + 2 < r.length; i += 4) fs.push({ name: r[i], type: r[i + 1], opts: optList(r[i + 2]), dflt: r[i + 3] || "" });
@@ -869,11 +863,11 @@
 
   function optList(s) { return s ? s.split(" ").filter((x) => x) : []; }
 
-  // == Somtypen (23 oktober 2026) ==========================================
-  // Een andere constructor kiezen: de nieuwe waarde als Sapl-tekst. Een veld
-  // met dezelfde naam en soort als in de huidige constructor houdt zijn
-  // waarde (de tekst uit de definitie); de rest krijgt de standaardwaarde.
-  // null als een veld geen van beide heeft (een typevariabele, een lijst).
+  // == Sum types (23 October 2026) ===========================================
+  // Choosing another constructor: the new value as Sapl text. A field with
+  // the same name and kind as in the current constructor keeps its value
+  // (the text from the definition); the rest get the default value. null
+  // when a field has neither (a type variable, a list).
   function switchLiteral(form, altCon, oldArgs) {
     const alt = form.alts.find((a) => a.con === altCon);
     if (!alt) return null;
@@ -890,14 +884,14 @@
     return [alt.con, ...args].join(" ");
   }
 
-  /** Kan een interactieve cel naar constructor `altCon` (Sh.input in de sessie
-   * houdt velden met dezelfde naam en soort, de rest krijgt een standaardwaarde)? */
+  /** Can an interactive cell switch to constructor `altCon` (Sh.input in the
+   * session keeps fields with the same name and kind, the rest get a default)? */
   function canSwitch(form, altCon) {
     const alt = form.alts.find((a) => a.con === altCon);
     return !!alt && alt.fields.every((f) => form.fields.some((g) => g.name === f.name && g.type === f.type) || f.dflt || (f.type === "con" && f.opts.length));
   }
 
-  /** De argumenten van `name = Con a b c` in de brontekst (zonder Con), of null. */
+  /** The arguments of `name = Con a b c` in the source text (without Con), or null. */
   function definitionArgs(source, name) {
     const lines = source.split("\n");
     const re = defLineRe(name);
@@ -912,13 +906,13 @@
     return parts.length && /^[A-Z]/.test(parts[0]) ? parts.slice(1) : null;
   }
 
-  // == Interactieve cellen (fase E, 23 oktober 2026) ======================
-  // `D.interactive model update view` (lib/display.spp): de cel begint met een
-  // blok @@interactive met "<sleutel> <ms>", daarna de weergave van view. Een
-  // gebeurtenis gaat als `:nbmsg <sleutel> <gebeurtenis>` naar de sessie;
-  // het antwoord is weer zo'n cel (of `@@stale <sleutel>`).
+  // == Interactive cells (23 October 2026) ==================================
+  // `D.interactive model update view` (lib/display.spp): the cell starts with
+  // a block @@interactive with "<key> <ms>", then the rendering of view. An
+  // event goes to the session as `:nbmsg <key> <event>`; the answer is such
+  // a cell again (or `@@stale <key>`).
 
-  /** Het @@interactive-blok: { tok, ms, url } (url bij D.connected, anders null); null als het niet te lezen is. */
+  /** The @@interactive block: { tok, ms, url } (url with D.connected, else null); null when it cannot be read. */
   function parseInteractive(content) {
     const m = String(content).trim().match(/^(\d+_\d+) (\d+)(?: (\S+))?$/);
     return m ? { tok: m[1], ms: +m[2], url: m[3] || null } : null;
@@ -928,25 +922,25 @@
     return String(s).replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n");
   }
 
-  /** Een gebeurtenis als regel: soort en velden gescheiden door een tab
-   * (lib/notebook_glue.cfp, nbEvent): click x y, key naam, tick ms, input veld waarde. */
+  /** An event as a line: kind and fields separated by a tab
+   * (lib/notebook_glue.cfp, nbEvent): click x y, key name, tick ms, input field value. */
   function eventLine(kind, ...fields) {
     return [kind, ...fields].map(escapeField).join("\t");
   }
 
-  /** De naam die een formuliercel bewerkt: het laatste argument, als dat een kale naam is. */
+  /** The name a form cell edits: the last argument, when it is a bare name. */
   function formBinding(source) {
     const text = codeLines(source).join(" ").trim();
     const m = text.match(/^D\.(form|slider|choice)\b.*?\s([a-z_][A-Za-z0-9_']*)$/);
     return m ? m[2] : null;
   }
 
-  // De regel `naam = ...` (of `naam =: ...`) op kolom 0, met de vervolgregels.
+  // The line `name = ...` (or `name =: ...`) in column 0, with its continuation lines.
   function defLineRe(name) {
     return new RegExp("^" + name.replace(/'/g, "\\'") + "\\s*(=:|=)(?![=>])\\s*(.*)$");
   }
 
-  /** De definitiecel van `name` (een definitie zonder argumenten): { cell } of null. */
+  /** The definition cell of `name` (a definition without arguments): { cell } or null. */
   function findDefinition(cells, name) {
     const re = defLineRe(name);
     for (let i = 0; i < cells.length; i++) {
@@ -957,7 +951,7 @@
     return null;
   }
 
-  /** Een waarde uit een invoerveld als Sapl-tekst; null als ze niet past. */
+  /** A value from an input field as Sapl text; null when it does not fit. */
   function saplLiteral(type, raw) {
     const t = String(raw).trim();
     if (type === "int") {
@@ -980,7 +974,7 @@
     return null;
   }
 
-  // De argumenten op het hoogste niveau van `Con a (b c) "d e" [1, 2]`.
+  // The top-level arguments of `Con a (b c) "d e" [1, 2]`.
   function splitArgs(text) {
     const out = [];
     let i = 0;
@@ -1004,15 +998,15 @@
   }
 
   /**
-   * Zet in `source` de definitie van `name` op `literal` (field null) of
-   * vervangt alleen argument `field` van de constructor (`x = Con a b c`).
-   * Geeft { source } of { error }.
+   * Sets the definition of `name` in `source` to `literal` (field null) or
+   * replaces only argument `field` of the constructor (`x = Con a b c`).
+   * Returns { source } or { error }.
    */
   function rewriteDefinition(source, name, field, literal) {
     const lines = source.split("\n");
     const re = defLineRe(name);
     const k = lines.findIndex((l) => re.test(l));
-    if (k < 0) return { error: `geen definitie ${name} = ... gevonden` };
+    if (k < 0) return { error: `no definition ${name} = ... found` };
     let end = k + 1;
     while (end < lines.length && /^\s+\S/.test(lines[end]) && !/^\s*\/\//.test(lines[end])) end++;
     const m = lines[k].match(re);
@@ -1024,7 +1018,7 @@
       while (/^\(.*\)$/.test(inner) && splitArgs(inner).length === 1 && balancedOuter(inner)) inner = inner.slice(1, -1).trim();
       const parts = splitArgs(inner);
       if (parts.length < 2 || !/^[A-Z]/.test(parts[0]) || field + 1 >= parts.length) {
-        return { error: `${name} is geen constructor met argumenten (${rhs}); schrijf ${name} = Constructor veld1 veld2 ...` };
+        return { error: `${name} is not a constructor with arguments (${rhs}); write ${name} = Constructor field1 field2 ...` };
       }
       parts[field + 1] = literal;
       rhs = parts.join(" ");
@@ -1033,7 +1027,7 @@
     return { source: lines.join("\n") };
   }
 
-  // `(a) (b)` begint en eindigt met haakjes, maar die horen niet bij elkaar.
+  // `(a) (b)` starts and ends with brackets, but they do not belong together.
   function balancedOuter(text) {
     let depth = 0;
     for (let i = 0; i < text.length; i++) {
@@ -1045,10 +1039,10 @@
     return true;
   }
 
-  // Presentatiemodus (30 oktober 2026): een dia begint bij elke tekstcel
-  // waarvan de eerste niet-lege regel een kop `#` of `##` is; `###` blijft
-  // binnen de dia. Cellen vóór de eerste kop vormen samen de eerste dia. Zo
-  // staat er niets extra's in het bestand. Geeft de begin-indexen.
+  // Presentation mode (30 October 2026): a slide starts at every text cell
+  // whose first non-empty line is a heading `#` or `##`; `###` stays inside
+  // the slide. Cells before the first heading together form the first slide.
+  // So nothing extra goes into the file. Returns the start indexes.
   function slideStarts(cells) {
     const starts = [0];
     cells.forEach((c, i) => {

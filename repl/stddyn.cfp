@@ -1,20 +1,20 @@
 #import "lib/stdlib.cfp"
 
 // ============================================================
-// stddyn.cfp  - Standaard bibliotheek voor dynamische reflectie in Sapl
-// Importeer dit bestand in je eigen programma met:  #import "repl/stddyn.cfp"
+// stddyn.cfp  - standard library for dynamic reflection in Sapl
+// Import this file into your own program with:  #import "repl/stddyn.cfp"
 // ============================================================
 
-// Type ID constanten
+// Type ID constants
 TYPE_INT    = 1
 TYPE_FLOAT  = 2
 TYPE_STRING = 3
 TYPE_FUNC   = 4
-// Char (tag 11 in de VM, sinds 5 oktober 2026): -1, want ADT-ids beginnen
-// bij 5 en `typeId x > TYPE_FUNC` betekent overal "een ADT".
+// Char (tag 11 in the VM): -1, because ADT ids start at 5 and
+// `typeId x > TYPE_FUNC` means "an ADT" everywhere.
 TYPE_CHAR   = 0 - 1
 
-// Type predicaten
+// Type predicates
 isInt    !x = typeId x == TYPE_INT
 isFloat  !x = typeId x == TYPE_FLOAT
 isString !x = typeId x == TYPE_STRING
@@ -22,11 +22,11 @@ isFunc   !x = typeId x == TYPE_FUNC
 isChar   !x = typeId x == TYPE_CHAR
 isADT    !x = typeId x > TYPE_FUNC
 
-// Dynamische string-gebaseerde aanroep
+// Dynamic string-based call
 applyDynamicByName !name !args = applyDynamic (lookup name) args
 
-// Generieke pretty printer: showVal x -> print een waarde
-// als leesbare string-representatie
+// Generic pretty printer: showVal x -> prints a value
+// as a readable string representation
 showVal !x =
   let tid = typeId x in if (tid > TYPE_FUNC) (showConstr x) (showValAux tid x)
 
@@ -38,7 +38,7 @@ showValAux !tid !x =
   (if (tid == TYPE_CHAR) (showChar x)
   (showConstr x)))))
 
-// 'a', met de escapes die de lexers kennen (\n \t \\ \').
+// 'a', with the escapes the lexers know (\n \t \\ \').
 showChar !c = list2str (Cons 39 (append (showCharBody c) (Cons 39 Nil)))
 
 showCharBody !c =
@@ -50,23 +50,21 @@ showCharBody !c =
 
 showFunc !x = strcat "<fn:" (strcat (funcName x) (strcat "/" (strcat (list2str (itoa (funcArity x))) ">")))
 
-// ::list (Cons/Nil) krijgt een STATISCHE aanroep naar show_Cons/show_Nil,
-// bewust niet via de lookup+applyDynamic-haak hieronder: een module-gelinkte
-// REPL (sapl_compiler/retaglink.cfp, gebruikt door zowel de websapl-REPL als
-// sapl_compiler/tools/repl_retag.py) snoeit elke functie die vanaf `start`
-// niet STATISCH bereikbaar is (sapl_compiler/reachability.cfp's calledNamesE
-// ziet alleen App/Ct-aanroepen, geen strcat-opgebouwde naam die pas via
-// `lookup` ten uitvoer komt) -- show_Cons/show_Nil zouden anders in precies
-// die context stilzwijgend gesnoeid worden en de lijst-default zou daar
-// onopgemerkt terugvallen op de generieke weergave. Zie
-// docs/2026-09-15_show_specialisatie_hook.md voor de volledige analyse.
+// ::list (Cons/Nil) gets a STATIC call to show_Cons/show_Nil, deliberately
+// not through the lookup+applyDynamic hook below: a module-linked REPL
+// (sapl_compiler/retaglink.cfp) prunes every function that is not STATICALLY
+// reachable from `start` (sapl_compiler/reachability.cfp's calledNamesE sees
+// only App/Ct calls, no name built with strcat that is only run through
+// `lookup`) -- otherwise show_Cons/show_Nil would be pruned silently in
+// exactly that context, and the list default would fall back unnoticed on
+// the generic rendering there.
 //
-// Specialisatiehaak voor ELKE ANDERE constructor: een zelfgedefinieerde
-// `show_<ConstrName> !x = ...` (exact 1 parameter, retourneert een gepakte
-// string) overschrijft de generieke "Naam(veld1, ...)"-weergave -- maar
-// ALLEEN via een plat `./compile`/`./compile-sapl`; in een module-gelinkte
-// REPL geldt dezelfde pruning-beperking als hierboven, dus daar wordt zo'n
-// haak stilzwijgend genegeerd (bekende, niet (nog) opgeloste beperking).
+// A specialization hook for EVERY OTHER constructor: a self-defined
+// `show_<ConstrName> !x = ...` (exactly 1 parameter, returns a packed string)
+// overrides the generic "Name(field1, ...)" rendering -- but ONLY through a
+// plain `./compile`/`./compile-sapl`; in a module-linked REPL the same
+// pruning limitation as above holds, so such a hook is silently ignored
+// there (a known limitation, not solved (yet)).
 showConstr !x =
   let name = constrName x in
   if (strEqual name "Cons") (show_Cons x)
@@ -82,15 +80,15 @@ showConstrGeneric !x !name =
   if (isTupleName name) (strcat "(" (strcat (showFields x 0 arity) ")"))
   (if (arity == 0) shown (strcat shown (strcat "(" (strcat (showFields x 0 arity) ")"))))
 
-// Sapl+-tupels (`(a, b)`) heten onder water `__Tuple2`, `__Tuple3`, ...;
-// getoond zoals ze geschreven worden: `(1, 2.5)`.
+// Sapl+ tuples (`(a, b)`) are called `__Tuple2`, `__Tuple3`, ... under the
+// hood; shown as they are written: `(1, 2.5)`.
 isTupleName !name = if (strlen name > 7) (strEqualAt 0 "__Tuple" name) False
 
-// Een constructor uit een Sapl+-module heet onder water `Module__Naam`
-// (preprocess/modules.cfp, bv. `Lijst__Wel`); voor weergave alleen `Naam`,
-// zoals Haskell's show. Alleen de weergave: de show_-haak en de ariteit
-// hierboven zoeken met de volle naam. Een naam zonder `Hoofdletter...__
-// Hoofdletter`-vorm (Cons, __Tuple2, Pair) blijft ongewijzigd.
+// A constructor from a Sapl+ module is called `Module__Name` under the hood
+// (preprocess/modules.cfp, e.g. `List__Some`); shown as just `Name`, like
+// Haskell's show. Only the rendering: the show_ hook and the arity above look
+// for the full name. A name without the `Capital...__Capital` form (Cons,
+// __Tuple2, Pair) stays unchanged.
 displayConName !name =
   let n = strlen name in
   if (n > 0) (displayConNameFrom name n (isUpperCode (strat 0 name))) name
@@ -105,10 +103,10 @@ isModuleSep !name !i = (strat i name == '_') /\ (strat (i + 1) name == '_') /\ i
 
 isUpperCode !c = (c >= 'A') /\ (c <= 'Z')
 
-// Lijst-default: een ::list-waarde (Cons/Nil, lib/stdlib.cfp) toont
-// showVal/printVal als "[1, 2, 3]" i.p.v. de generieke
-// "Cons(1, Cons(2, ...))" -- statisch aangeroepen vanuit showConstr
-// hierboven, dus dit werkt overal, ook in een module-gelinkte REPL.
+// List default: showVal/printVal show a ::list value (Cons/Nil,
+// lib/stdlib.cfp) as "[1, 2, 3]" instead of the generic
+// "Cons(1, Cons(2, ...))" -- called statically from showConstr above, so
+// this works everywhere, also in a module-linked REPL.
 show_Nil !xs = "[]"
 
 show_Cons !xs = strcat "[" (strcat (showListItems xs) "]")
@@ -130,12 +128,12 @@ getConstrArity !x =
 
 printVal !x = printString (showVal x)
 
-// == Weergave op type (5 oktober 2026, notebookplan fase 3) ==================
-// Bools hebben geen eigen runtime-tag (beslissing 3 van het notebookplan):
-// een bool is in de VM gewoon 1/0. De REPL en het notebook typeren daarom de
-// expressie eerst (preprocess/typecheck.jmvm); bevat het type `Bool`, dan
-// tonen ze het resultaat met `printValT "<type>" x`: `Bool` -> True/False,
-// `[T]` -> een lijst met elk element op type T, al het andere via showVal.
+// == Rendering by type (5 October 2026) ======================================
+// Bools have no runtime tag of their own: a bool is simply 1/0 in the VM.
+// The REPL and the notebook therefore type the expression first; when the
+// type contains `Bool`, they show the result with `printValT "<type>" x`:
+// `Bool` -> True/False, `[T]` -> a list with every element at type T,
+// everything else through showVal.
 showTyped !ty x =
   if (strEqual ty "Bool") (showBoolVal x)
   (if (isListTy ty) (strcat "[" (strcat (showTypedItems (listElemTy ty) x) "]")) (showVal x))

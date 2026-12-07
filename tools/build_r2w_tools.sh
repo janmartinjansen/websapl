@@ -35,7 +35,7 @@ done
 
 {
   echo "# made by websapl/tools/build_r2w_tools.sh; do not edit"
-  node websapl/tools/sync_from_repo.js --r2w-tools-stempel
+  node websapl/tools/sync_from_repo.js --r2w-tools-stamp
 } > "$U/tools.BRON.txt"
 echo "stamp: $U/tools.BRON.txt"
 echo "test: node experiments/sapl2c/wasm/r2w/tools/gelijk_toets.js (equal to the v2 programs + fixpoint)"
