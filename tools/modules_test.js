@@ -24,13 +24,13 @@ const cases = [
   },
   {
     // Een naam zonder argumenten uit een andere module (hier een CAF):
-    // de defs van hoofd.cfp moeten tegen die van tabel.cfp gemaakt worden,
+    // de defs van client.cfp moeten tegen die van table.cfp gemaakt worden,
     // los gaf dat "findArgStrict: unknown variable" (5 oktober 2026).
     name: "tests/caf/modules (CAF over de modulegrens)",
     manifest: read("tests/caf/modules/manifest.txt"),
-    entry: "hoofd.cfp",
-    sources: { "tabel.cfp": read("tests/caf/modules/tabel.cfp"), "hoofd.cfp": read("tests/caf/modules/hoofd.cfp") },
-    res: read("tests/caf/modules/hoofd.cfp").match(/expected: *(\d+)/)[1],
+    entry: "client.cfp",
+    sources: { "table.cfp": read("tests/caf/modules/table.cfp"), "client.cfp": read("tests/caf/modules/client.cfp") },
+    res: read("tests/caf/modules/client.cfp").match(/expected: *(\d+)/)[1],
     contains: "pushcaf",
   },
   {
