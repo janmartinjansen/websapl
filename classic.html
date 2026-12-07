@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const saved = localStorage.getItem("websapl_theme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (_) {}
+  </script>
+  <title>WebSapl — previous homepage (TOP Software 2026)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#f8fafc, #12151c);
+      --bg-card: light-dark(#ffffff, #1a1e27);
+      --bg-hover: light-dark(#f1f5f9, #232834);
+      --border: light-dark(#e2e8f0, #2e3546);
+      --text: light-dark(#0f172a, #e6edf3);
+      --text-2: light-dark(#475569, #9aa4b2);
+      --muted: light-dark(#64748b, #7b889c);
+      --accent: light-dark(#0284c7, #38bdf8);
+      --purple: light-dark(#7e22ce, #c084fc);
+      --emerald: light-dark(#059669, #34d399);
+      --amber: light-dark(#b45309, #fbbf24);
+      --focus: light-dark(#0369a1, #7dd3fc);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "Fira Code", "SF Mono", Consolas, Monaco, monospace;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15.5px;
+      line-height: 1.58;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 40px 20px 64px; }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 10px;
+      flex: none;
+      background: linear-gradient(135deg, var(--accent), var(--purple));
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 26px;
+      font-weight: 700;
+    }
+    h1 { margin: 0; font-size: 28px; letter-spacing: -0.01em; line-height: 1.15; }
+    .tagline { margin: 3px 0 0; color: var(--text-2); font-size: 14.5px; }
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 36px;
+      background: var(--bg-card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .theme-btn:hover { background: var(--bg-hover); }
+    /* Show only the option matching the opposite of the currently rendered theme */
+    .theme-opt-light, .theme-opt-dark { display: none; }
+    @media (prefers-color-scheme: dark) {
+      :root:has(> head > meta[name="color-scheme"][content="light dark"]) .theme-opt-light { display: inline-flex; align-items: center; gap: 6px; }
+    }
+    @media (prefers-color-scheme: light) {
+      :root:has(> head > meta[name="color-scheme"][content="light dark"]) .theme-opt-dark { display: inline-flex; align-items: center; gap: 6px; }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-opt-light { display: inline-flex; align-items: center; gap: 6px; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) .theme-opt-dark { display: inline-flex; align-items: center; gap: 6px; }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+    :where(a:any-link, button):focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 3px;
+    }
+
+    .intro { margin: 24px 0 8px; color: var(--text-2); max-width: 74ch; }
+    .intro code, .card code { font-family: var(--font-mono); font-size: 0.9em; color: var(--text); }
+    h2 {
+      margin: 34px 0 12px;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+    .card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--card-color, var(--accent));
+      border-radius: 10px;
+      padding: 18px 20px;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .card:hover { background: var(--bg-hover); }
+    .card.featured { grid-column: 1 / -1; }
+    .card h3 {
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 17px;
+      line-height: 1.3;
+    }
+    .card h3 a { color: inherit; text-decoration: none; }
+    .card h3 a:hover { text-decoration: underline; }
+    .card-icon { font-size: 19px; width: 24px; text-align: center; flex: none; }
+    .card p { margin: 0; color: var(--text-2); font-size: 14.5px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .chips a {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 28px;
+      font-size: 13px;
+      text-decoration: none;
+      color: var(--text);
+      background: var(--bg-hover);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 12px;
+    }
+    .chips a:hover { border-color: var(--card-color, var(--accent)); }
+    .chips a code { color: var(--text-2); margin-left: 4px; }
+    .card-actions {
+      margin-top: auto;
+      padding-top: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+    .go {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 26px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--card-color, var(--accent));
+      text-decoration: none;
+    }
+    .go:hover { text-decoration: underline; }
+    .go-sec {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 26px;
+      font-size: 13.5px;
+      color: var(--text-2);
+      text-decoration: none;
+    }
+    .go-sec:hover { color: var(--text); text-decoration: underline; }
+    footer {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 13px;
+    }
+    footer a { color: var(--text-2); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">λ</div>
+        <div>
+          <h1>WebSapl</h1>
+          <p class="tagline">Lazy functional programming on the JMVM, compiled &amp; executed in WebAssembly</p>
+        </div>
+      </div>
+      <button class="theme-btn" id="theme-btn" type="button">
+        <span class="theme-opt-light"><span aria-hidden="true">☀️</span><span>Light</span><span class="visually-hidden"> (switch to light theme)</span></span>
+        <span class="theme-opt-dark"><span aria-hidden="true">🌙</span><span>Dark</span><span class="visually-hidden"> (switch to dark theme)</span></span>
+      </button>
+    </header>
+
+    <main>
+      <p class="intro">
+        <strong>This is the previous WebSapl homepage</strong>, as it was around the TOP Software 2026 talk.
+        It is kept so that the talk and the material around it stay reachable.
+        The <a href="index.html">current homepage</a> shows where the project stands now.
+      </p>
+      <p class="intro">
+        Everything here runs entirely client-side inside your browser tab in WebAssembly: the Sapl
+        compiler (Toolchain v2, itself written in Sapl) with its Sapl+ frontend and Hindley-Milner typechecker, the
+        Clean ABC decompiler, and the JMVM virtual machine. No server or installation is required.
+      </p>
+
+      <h2>Explore &amp; Run</h2>
+      <div class="grid">
+        <article class="card featured" style="--card-color: var(--accent);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">💻</span>
+            <a href="workbench.html">Sapl Workbench</a>
+          </h3>
+          <p>
+            A streamlined browser IDE for Core Sapl (<code>.cfp</code>) and Sapl+ (<code>.spp</code>). Browse the
+            standard benchmarks or create and save your own programs in browser storage, toggle strictness analysis,
+            and inspect inferred types and compiler intermediate representations one stage at a time
+            (<code>types</code>, <code>cfp</code>: what Sapl+ desugars to, <code>retag</code>: what is strict and
+            what stays lazy, and <code>jmvm</code>: the bytecode).
+          </p>
+          <div class="chips" aria-label="Example benchmarks">
+            <a href="workbench.html?file=sapl_plus_demo_en/sapl_plus_showcase.spp">sapl+ demo <code>.spp</code></a>
+            <a href="workbench.html?file=benchmarks_sapl/fib.cfp">fib <code>.cfp</code></a>
+            <a href="workbench.html?file=benchmarks_sapl/primes.cfp">primes <code>.cfp</code></a>
+            <a href="workbench.html?file=benchmarks_saplplus/queens.spp">queens <code>.spp</code></a>
+            <a href="workbench.html?file=benchmarks_saplplus/eval.spp">eval <code>.spp</code></a>
+          </div>
+          <div class="card-actions">
+            <a class="go" href="workbench.html">Open Sapl Workbench &rarr;</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--emerald);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">✅</span>
+            <a href="notebook.html?nb=notebooks/task/index.spp&amp;lang=en">Task-Oriented Programming</a>
+          </h3>
+          <p>
+            A new TOP kernel in Sapl: tasks as data, screens derived from types, shared data on a server with
+            live tabs, ideas from TopHat, and tasks that run on (or move to) the server. Includes six examples
+            from iTasks: a calculator, a coffee machine, a chat and planning a meeting.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="notebook.html?nb=notebooks/task/index.spp&amp;lang=en">Overview of the demos &rarr;</a>
+            <a class="go-sec" href="notebook.html?nb=notebooks/task/itasks_basics.spp&amp;run=1&amp;lang=en">iTasks: one user</a>
+            <a class="go-sec" href="notebook.html?nb=notebooks/task/itasks_multiuser.spp&amp;run=1&amp;lang=en">iTasks: several users</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--purple);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">🧩</span>
+            <a href="notebook.html?nb=notebooks/itasks_ui/index.spp&amp;run=1">iTasks UI Generation (experiment)</a>
+          </h3>
+          <p>
+            A Sapl+ implementation of iTasks' 4 UI layers: <code>Editor</code> with separate
+            <code>EditState</code> and <code>EditorReport</code>, deep type overrides
+            (<code>gEditor{|Date|}</code>), custom widgets, <code>LayoutRule</code> DSL and
+            incremental <code>UIChange</code> diffs.
+          </p>
+          <div class="chips">
+            <a href="notebook.html?nb=notebooks/itasks_ui/01_editors_en_validatie.spp&amp;run=1">1. Editors &amp; validation</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp&amp;run=1">2. Sum types, lists &amp; tree</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/03_overrides_en_custom_widgets.spp&amp;run=1">3. Overrides &amp; widgets</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/04_layout_en_diff_inspector.spp&amp;run=1">4. Layout &amp; tabs</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/05_openstreetmap_en_formulier.spp&amp;run=1">5. OpenStreetMap &amp; form</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&amp;run=1&amp;app=1">6. Mini-Incidone (app)</a>
+            <a href="notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&amp;run=1">6. Mini-Incidone (notebook)</a>
+          </div>
+          <div class="card-actions">
+            <a class="go" href="notebook.html?nb=notebooks/itasks_ui/index.spp&amp;run=1">Open demos &rarr;</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--amber);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">🎤</span>
+            <a href="notebook.html?nb=top2026/presentatie.spp&amp;presenteer=1&amp;lang=en">TOP Software 2026 Presentation</a>
+          </h3>
+          <p>
+            Interactive 38-slide live notebook talk: <em>Building a Complete FP Toolchain in 4 Months</em>.
+            Every live code cell, chart, and animation runs on the JMVM in this browser tab.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="notebook.html?nb=top2026/presentatie.spp&amp;presenteer=1&amp;lang=en">Start slides &rarr;</a>
+            <a class="go-sec" href="notebook.html?nb=top2026/presentatie.spp&amp;lang=en">Open as notebook</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--purple);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">📓</span>
+            <a href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Reactive Lazy Notebooks</a>
+          </h3>
+          <p>
+            Pure, lazy browser notebooks with incremental compilation, typed CSV &amp; plots, interactive forms,
+            visible lazy evaluation, pure &lambda;-calculus cells, animations, and graph serialization &mdash;
+            plus the <em>Notebooks: the Killer App</em> interactive talk.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Open Examples Notebook &rarr;</a>
+            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_speed_en.spp&amp;engine=r2w&amp;run=1&amp;lang=en">Wasm Speed &amp; Mandelbrot</a>
+            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_simulation_en.spp&amp;run=1&amp;lang=en">Wasm Game of Life</a>
+            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_auto_animation_en.spp&amp;run=1&amp;lang=en">Auto JMVM&rarr;Wasm Fractal</a>
+            <a class="go-sec" href="notebook.html?nb=notebookdemo/presentatie.spp&amp;run=1&amp;presenteer=1&amp;lang=en">Killer App slides</a>
+            <a class="go-sec" href="notebook.html?nb=notebookdemo/presentatie.spp&amp;run=1&amp;lang=en">Killer App notebook</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--emerald);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">⚖️</span>
+            <a href="clean-sandbox/index.html">Clean &amp; Sapl Sandbox</a>
+          </h3>
+          <p>
+            TOP&rsquo;s Clean Sandbox extended with Sapl as a second language and the JMVM as a second WebAssembly
+            backend via <code>abc2retag</code> and <code>retag2abc</code>. Compare Clean&rsquo;s ABC interpreter and
+            the JMVM side by side across all 13 benchmarks.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="clean-sandbox/index.html">Open Clean &amp; Sapl Sandbox &rarr;</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--emerald);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">⚡</span>
+            <a href="sapl2wasm.html">Sapl &rarr; WebAssembly</a>
+          </h3>
+          <p>
+            Compile a Sapl program to a real WebAssembly module in your browser with <code>retag2wasm</code>, a code
+            generator written in Sapl (no C compiler), and run it next to the JMVM interpreter: once on the browser's
+            call stack and once with its own stack, to see the difference.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="sapl2wasm.html?example=fib&amp;run=1">Run fib on both &rarr;</a>
+            <a class="go-sec" href="sapl2wasm.html?example=sprimes">sprimes</a>
+            <a class="go-sec" href="sapl2wasm.html?example=eval2">eval2</a>
+          </div>
+        </article>
+
+        <article class="card" style="--card-color: var(--accent);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">📄</span>
+            <a href="factsheets/index.html">Technical Factsheets</a>
+          </h3>
+          <p>
+            Architecture notes and measured benchmarks covering the JMVM interpreter, Stage-4 Retag,
+            <code>sapl2c</code> native C, compiled WebAssembly (Emscripten &amp; direct <code>retag2wasm</code>),
+            Clean interoperability, and how the project was built with LLMs.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="factsheets/index.html">Browse all factsheets &rarr;</a>
+            <a class="go-sec" href="factsheets/top_talk_overview_factsheet.html">Talk overview</a>
+            <a class="go-sec" href="factsheets/wasm_backends_factsheet.html">WebAssembly backends</a>
+          </div>
+        </article>
+      </div>
+    </main>
+
+    <footer>
+      Sapl &amp; JMVM &mdash; 100% client-side WebAssembly toolchain. Source and technical notes in the
+      <a href="factsheets/index.html">factsheets archive</a>.
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      const btn = document.getElementById("theme-btn");
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+
+      function osTheme() {
+        return mql.matches ? "dark" : "light";
+      }
+
+      function renderedTheme() {
+        const c = meta.content;
+        return (c === "light" || c === "dark") ? c : osTheme();
+      }
+
+      function applyStored(val) {
+        meta.content = (val === "light" || val === "dark") ? val : "light dark";
+      }
+
+      btn.addEventListener("click", () => {
+        const target = renderedTheme() === "dark" ? "light" : "dark";
+        if (target === osTheme()) {
+          try { localStorage.removeItem("websapl_theme"); } catch (_) {}
+          applyStored(null);
+        } else {
+          try { localStorage.setItem("websapl_theme", target); } catch (_) {}
+          applyStored(target);
+        }
+      });
+
+      window.addEventListener("storage", (e) => {
+        if (e.key === "websapl_theme") applyStored(e.newValue);
+      });
+    })();
+  </script>
+</body>
+</html>

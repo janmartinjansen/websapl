@@ -12,7 +12,7 @@
       }
     } catch (_) {}
   </script>
-  <title>WebSapl — Lazy Functional Programming &amp; JMVM in WebAssembly</title>
+  <title>WebSapl — a lazy functional language, compiler and VM in the browser</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -201,6 +201,22 @@
       font-size: 13px;
     }
     footer a { color: var(--text-2); }
+  
+    .status { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-width: 80ch; }
+    .status li { color: var(--text-2); font-size: 14.5px; display: flex; gap: 10px; align-items: baseline; }
+    .tag {
+      flex: none;
+      min-width: 86px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 999px;
+      padding: 1px 10px;
+      border: 1px solid var(--border);
+    }
+    .tag.done { color: var(--emerald); }
+    .tag.busy { color: var(--amber); }
+    .tag.plan { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -210,7 +226,7 @@
         <div class="brand-icon" aria-hidden="true">λ</div>
         <div>
           <h1>WebSapl</h1>
-          <p class="tagline">Lazy functional programming on the JMVM, compiled &amp; executed in WebAssembly</p>
+          <p class="tagline">A lazy functional language, its compiler and its virtual machine, all in your browser</p>
         </div>
       </div>
       <button class="theme-btn" id="theme-btn" type="button">
@@ -221,126 +237,63 @@
 
     <main>
       <p class="intro">
-        Everything here runs entirely client-side inside your browser tab in WebAssembly: the Sapl
-        compiler (Toolchain v2, itself written in Sapl) with its Sapl+ frontend and Hindley-Milner typechecker, the
-        Clean ABC decompiler, and the JMVM virtual machine. No server or installation is required.
+        <strong>Sapl</strong> is a small lazy functional language. <strong>Sapl+</strong> adds the comforts
+        of a modern functional language on top of it (pattern matching, list comprehensions, records,
+        modules and type inference), and <strong>Haskell lite</strong> translates a large part of Haskell to
+        Sapl+. Programs run on the <strong>JMVM</strong>, a compact virtual machine for lazy languages.
+      </p>
+      <p class="intro">
+        The compiler, <strong>Toolchain v2</strong>, is written in Sapl+ and compiles itself. It turns a program
+        into JMVM bytecode, into C for a native program, or into WebAssembly. Everything on this site runs in
+        your browser tab: the compiler, the typechecker and the JMVM, compiled to WebAssembly. No server or
+        installation is needed.
       </p>
 
-      <h2>Explore &amp; Run</h2>
+      <h2>Tools</h2>
       <div class="grid">
-        <article class="card featured" style="--card-color: var(--accent);">
-          <h3>
-            <span class="card-icon" aria-hidden="true">💻</span>
-            <a href="workbench.html">Sapl Workbench</a>
-          </h3>
-          <p>
-            A streamlined browser IDE for Core Sapl (<code>.cfp</code>) and Sapl+ (<code>.spp</code>). Browse the
-            standard benchmarks or create and save your own programs in browser storage, toggle strictness analysis,
-            and inspect inferred types and compiler intermediate representations one stage at a time
-            (<code>types</code>, <code>cfp</code>: what Sapl+ desugars to, <code>retag</code>: what is strict and
-            what stays lazy, and <code>jmvm</code>: the bytecode).
-          </p>
-          <div class="chips" aria-label="Example benchmarks">
-            <a href="workbench.html?file=sapl_plus_demo_en/sapl_plus_showcase.spp">sapl+ demo <code>.spp</code></a>
-            <a href="workbench.html?file=benchmarks_sapl/fib.cfp">fib <code>.cfp</code></a>
-            <a href="workbench.html?file=benchmarks_sapl/primes.cfp">primes <code>.cfp</code></a>
-            <a href="workbench.html?file=benchmarks_saplplus/queens.spp">queens <code>.spp</code></a>
-            <a href="workbench.html?file=benchmarks_saplplus/eval.spp">eval <code>.spp</code></a>
-          </div>
-          <div class="card-actions">
-            <a class="go" href="workbench.html">Open Sapl Workbench &rarr;</a>
-          </div>
-        </article>
-
-        <article class="card" style="--card-color: var(--emerald);">
-          <h3>
-            <span class="card-icon" aria-hidden="true">✅</span>
-            <a href="notebook.html?nb=notebooks/task/index.spp&amp;lang=en">Task-Oriented Programming</a>
-          </h3>
-          <p>
-            A new TOP kernel in Sapl: tasks as data, screens derived from types, shared data on a server with
-            live tabs, ideas from TopHat, and tasks that run on (or move to) the server. Includes six examples
-            from iTasks: a calculator, a coffee machine, a chat and planning a meeting.
-          </p>
-          <div class="card-actions">
-            <a class="go" href="notebook.html?nb=notebooks/task/index.spp&amp;lang=en">Overview of the demos &rarr;</a>
-            <a class="go-sec" href="notebook.html?nb=notebooks/task/itasks_basics.spp&amp;run=1&amp;lang=en">iTasks: one user</a>
-            <a class="go-sec" href="notebook.html?nb=notebooks/task/itasks_multiuser.spp&amp;run=1&amp;lang=en">iTasks: several users</a>
-          </div>
-        </article>
-
-        <article class="card" style="--card-color: var(--purple);">
-          <h3>
-            <span class="card-icon" aria-hidden="true">🧩</span>
-            <a href="notebook.html?nb=notebooks/itasks_ui/index.spp&amp;run=1">iTasks UI Generation (experiment)</a>
-          </h3>
-          <p>
-            A Sapl+ implementation of iTasks' 4 UI layers: <code>Editor</code> with separate
-            <code>EditState</code> and <code>EditorReport</code>, deep type overrides
-            (<code>gEditor{|Date|}</code>), custom widgets, <code>LayoutRule</code> DSL and
-            incremental <code>UIChange</code> diffs.
-          </p>
-          <div class="chips">
-            <a href="notebook.html?nb=notebooks/itasks_ui/01_editors_en_validatie.spp&amp;run=1">1. Editors &amp; validation</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/02_somtypen_lijsten_en_boom.spp&amp;run=1">2. Sum types, lists &amp; tree</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/03_overrides_en_custom_widgets.spp&amp;run=1">3. Overrides &amp; widgets</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/04_layout_en_diff_inspector.spp&amp;run=1">4. Layout &amp; tabs</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/05_openstreetmap_en_formulier.spp&amp;run=1">5. OpenStreetMap &amp; form</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&amp;run=1&amp;app=1">6. Mini-Incidone (app)</a>
-            <a href="notebook.html?nb=notebooks/itasks_ui/06_mini_incidone.spp&amp;run=1">6. Mini-Incidone (notebook)</a>
-          </div>
-          <div class="card-actions">
-            <a class="go" href="notebook.html?nb=notebooks/itasks_ui/index.spp&amp;run=1">Open demos &rarr;</a>
-          </div>
-        </article>
-
-        <article class="card" style="--card-color: var(--amber);">
-          <h3>
-            <span class="card-icon" aria-hidden="true">🎤</span>
-            <a href="notebook.html?nb=top2026/presentatie.spp&amp;presenteer=1&amp;lang=en">TOP Software 2026 Presentation</a>
-          </h3>
-          <p>
-            Interactive 38-slide live notebook talk: <em>Building a Complete FP Toolchain in 4 Months</em>.
-            Every live code cell, chart, and animation runs on the JMVM in this browser tab.
-          </p>
-          <div class="card-actions">
-            <a class="go" href="notebook.html?nb=top2026/presentatie.spp&amp;presenteer=1&amp;lang=en">Start slides &rarr;</a>
-            <a class="go-sec" href="notebook.html?nb=top2026/presentatie.spp&amp;lang=en">Open as notebook</a>
-          </div>
-        </article>
-
-        <article class="card" style="--card-color: var(--purple);">
+        <article class="card featured" style="--card-color: var(--purple);">
           <h3>
             <span class="card-icon" aria-hidden="true">📓</span>
-            <a href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Reactive Lazy Notebooks</a>
+            <a href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Notebook</a>
           </h3>
           <p>
-            Pure, lazy browser notebooks with incremental compilation, typed CSV &amp; plots, interactive forms,
-            visible lazy evaluation, pure &lambda;-calculus cells, animations, and graph serialization &mdash;
-            plus the <em>Notebooks: the Killer App</em> interactive talk.
+            Write Sapl+ or Haskell lite in cells and see the results right away: values, tables, plots,
+            interactive forms and animations. A cell compiles on its own, so a change reruns only what depends
+            on it. Cells can also run as WebAssembly instead of on the JMVM.
           </p>
+          <div class="chips" aria-label="Example notebooks">
+            <a href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Examples</a>
+            <a href="notebook.html?nb=notebooks/haskell_lite.spp&amp;lang=en">Haskell lite</a>
+            <a href="notebook.html?nb=notebooks/haskell_course.spp&amp;lang=en">A small Haskell course</a>
+            <a href="notebook.html?nb=notebooks/haskell_interactive.spp&amp;lang=en">Interactive Haskell</a>
+            <a href="notebook.html?nb=notebooks/haskell_libraries.spp&amp;lang=en">Haskell libraries</a>
+            <a href="notebook.html?nb=notebooks/wasm_speed_en.spp&amp;engine=r2w&amp;run=1&amp;lang=en">Wasm speed</a>
+            <a href="notebook.html?nb=notebooks/wasm_simulation_en.spp&amp;run=1&amp;lang=en">Game of Life</a>
+            <a href="notebook.html?nb=notebooks/wasm_auto_animation_en.spp&amp;run=1&amp;lang=en">Fractal</a>
+          </div>
           <div class="card-actions">
-            <a class="go" href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Open Examples Notebook &rarr;</a>
-            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_speed_en.spp&amp;engine=r2w&amp;run=1&amp;lang=en">Wasm Speed &amp; Mandelbrot</a>
-            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_simulation_en.spp&amp;run=1&amp;lang=en">Wasm Game of Life</a>
-            <a class="go-sec" href="notebook.html?nb=notebooks/wasm_auto_animation_en.spp&amp;run=1&amp;lang=en">Auto JMVM&rarr;Wasm Fractal</a>
-            <a class="go-sec" href="notebook.html?nb=notebookdemo/presentatie.spp&amp;run=1&amp;presenteer=1&amp;lang=en">Killer App slides</a>
-            <a class="go-sec" href="notebook.html?nb=notebookdemo/presentatie.spp&amp;run=1&amp;lang=en">Killer App notebook</a>
+            <a class="go" href="notebook.html?nb=notebooks/examples_en.spp&amp;run=1&amp;lang=en">Open the examples notebook &rarr;</a>
           </div>
         </article>
 
-        <article class="card" style="--card-color: var(--emerald);">
+        <article class="card" style="--card-color: var(--accent);">
           <h3>
-            <span class="card-icon" aria-hidden="true">⚖️</span>
-            <a href="clean-sandbox/index.html">Clean &amp; Sapl Sandbox</a>
+            <span class="card-icon" aria-hidden="true">💻</span>
+            <a href="workbench.html">Workbench</a>
           </h3>
           <p>
-            TOP&rsquo;s Clean Sandbox extended with Sapl as a second language and the JMVM as a second WebAssembly
-            backend via <code>abc2retag</code> and <code>retag2abc</code>. Compare Clean&rsquo;s ABC interpreter and
-            the JMVM side by side across all 13 benchmarks.
+            An editor for whole programs in Sapl (<code>.cfp</code>) and Sapl+ (<code>.spp</code>). Run the
+            benchmarks or your own programs, and look at each stage of the compiler: the inferred
+            <code>types</code>, the desugared <code>cfp</code>, the <code>retag</code> form (what is strict and
+            what stays lazy) and the <code>jmvm</code> bytecode.
           </p>
+          <div class="chips" aria-label="Example programs">
+            <a href="workbench.html?file=sapl_plus_demo_en/sapl_plus_showcase.spp">Sapl+ showcase</a>
+            <a href="workbench.html?file=benchmarks_sapl/fib.cfp">fib <code>.cfp</code></a>
+            <a href="workbench.html?file=benchmarks_saplplus/queens.spp">queens <code>.spp</code></a>
+          </div>
           <div class="card-actions">
-            <a class="go" href="clean-sandbox/index.html">Open Clean &amp; Sapl Sandbox &rarr;</a>
+            <a class="go" href="workbench.html">Open the Workbench &rarr;</a>
           </div>
         </article>
 
@@ -350,9 +303,8 @@
             <a href="sapl2wasm.html">Sapl &rarr; WebAssembly</a>
           </h3>
           <p>
-            Compile a Sapl program to a real WebAssembly module in your browser with <code>retag2wasm</code>, a code
-            generator written in Sapl (no C compiler), and run it next to the JMVM interpreter: once on the browser's
-            call stack and once with its own stack, to see the difference.
+            Compile a program to a WebAssembly module in the browser, with a code generator written in Sapl, and
+            run it next to the JMVM: once on the browser's call stack and once with a stack of its own.
           </p>
           <div class="card-actions">
             <a class="go" href="sapl2wasm.html?example=fib&amp;run=1">Run fib on both &rarr;</a>
@@ -360,29 +312,74 @@
             <a class="go-sec" href="sapl2wasm.html?example=eval2">eval2</a>
           </div>
         </article>
+      </div>
+
+      <h2>Read more</h2>
+      <div class="grid">
+        <article class="card" style="--card-color: var(--purple);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">📘</span>
+            <a href="factsheets/haskell_lite.html">Haskell lite guide</a>
+          </h3>
+          <p>
+            What Haskell lite accepts, what it leaves out, and how to use it in the notebook. More guides for
+            the tools are on the way.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="factsheets/haskell_lite.html">Read the guide &rarr;</a>
+          </div>
+        </article>
 
         <article class="card" style="--card-color: var(--accent);">
           <h3>
             <span class="card-icon" aria-hidden="true">📄</span>
-            <a href="factsheets/index.html">Technical Factsheets</a>
+            <a href="factsheets/index.html">Factsheets</a>
           </h3>
           <p>
-            Architecture notes and measured benchmarks covering the JMVM interpreter, Stage-4 Retag,
-            <code>sapl2c</code> native C, compiled WebAssembly (Emscripten &amp; direct <code>retag2wasm</code>),
-            Clean interoperability, and how the project was built with LLMs.
+            Short technical notes with measurements: the JMVM, the toolchain, the Retag format, native code
+            and the WebAssembly backends.
           </p>
           <div class="card-actions">
-            <a class="go" href="factsheets/index.html">Browse all factsheets &rarr;</a>
-            <a class="go-sec" href="factsheets/top_talk_overview_factsheet.html">Talk overview</a>
+            <a class="go" href="factsheets/index.html">Browse the factsheets &rarr;</a>
+            <a class="go-sec" href="factsheets/toolchain_factsheet.html">The toolchain</a>
             <a class="go-sec" href="factsheets/wasm_backends_factsheet.html">WebAssembly backends</a>
+          </div>
+        </article>
+      </div>
+
+      <h2>Where the project stands (December 2026)</h2>
+      <ul class="status">
+        <li><span class="tag done">done</span> Toolchain v2 is the compiler everywhere: on the command line, in the REPL and on this site. It builds itself from a seed of two bytecode files.</li>
+        <li><span class="tag done">done</span> Native programs through C, and WebAssembly modules per notebook cell.</li>
+        <li><span class="tag busy">in progress</span> An English, public source repository, with guides for the tools.</li>
+        <li><span class="tag busy">in progress</span> Haskell lite towards Haskell 98.</li>
+        <li><span class="tag busy">in progress</span> Loading WebAssembly incrementally in the browser.</li>
+        <li><span class="tag plan">planned</span> Documentation of the ideas behind the toolchain.</li>
+      </ul>
+
+      <h2>Earlier work</h2>
+      <div class="grid">
+        <article class="card featured" style="--card-color: var(--amber);">
+          <h3>
+            <span class="card-icon" aria-hidden="true">🎤</span>
+            <a href="classic.html">The previous homepage and the TOP Software 2026 talk</a>
+          </h3>
+          <p>
+            The homepage as it was around the TOP Software 2026 talk <em>Building a Complete FP Toolchain in 4
+            Months</em>, with the slides, the <em>Notebooks: the Killer App</em> talk, the task-oriented
+            programming and iTasks UI experiments, and the Clean &amp; Sapl sandbox.
+          </p>
+          <div class="card-actions">
+            <a class="go" href="classic.html">Open the previous homepage &rarr;</a>
+            <a class="go-sec" href="notebook.html?nb=top2026/presentatie.spp&amp;presenteer=1&amp;lang=en">TOP 2026 slides</a>
+            <a class="go-sec" href="factsheets/top_talk_overview_factsheet.html">Talk overview</a>
           </div>
         </article>
       </div>
     </main>
 
     <footer>
-      Sapl &amp; JMVM &mdash; 100% client-side WebAssembly toolchain. Source and technical notes in the
-      <a href="factsheets/index.html">factsheets archive</a>.
+      Sapl &amp; JMVM &mdash; everything on this site runs client-side in WebAssembly.
     </footer>
   </div>
 
