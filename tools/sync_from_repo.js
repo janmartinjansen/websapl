@@ -10,6 +10,9 @@
  *
  *   node websapl/tools/sync_from_repo.js          # kopieer wat afwijkt
  *   node websapl/tools/sync_from_repo.js --check  # alleen melden; exit 1 bij afwijking
+ *   node websapl/tools/sync_from_repo.js --available
+ *       # in the public export (build_site.sh): copy what has a source in
+ *       # this tree, skip the rest, and leave the r2w stamps to the build
  *
  * De bron is altijd leidend: pas het bestand daar aan, niet hier. Een paar
  * kopieën krijgen een padvertaling (`rewrite`), omdat websapl sommige
@@ -353,7 +356,7 @@ const ENTRIES = [
 
 // De vooraf gebouwde stukken van de REPL in Sapl (repl_sapl/build/modules/,
 // build_mini_repl.sh): de hele map, zodat een nieuw stuk vanzelf meegaat.
-for (const f of fs.readdirSync(path.join(REPO, "repl_sapl/build/modules")).sort()) {
+for (const f of (fs.existsSync(path.join(REPO, "repl_sapl/build/modules")) ? fs.readdirSync(path.join(REPO, "repl_sapl/build/modules")) : []).sort()) {
   ENTRIES.push({ src: "repl_sapl/build/modules/" + f, dst: "repl_sapl/build/modules/" + f });
 }
 
@@ -578,16 +581,21 @@ function main() {
   if (process.argv.includes("--r2w-nb-base-stempel")) { console.log(r2wNbBaseStempelRegels().join("\n")); return; }
   if (process.argv.includes("--r2w-tools-stempel")) { console.log(r2wToolsStempelRegels().join("\n")); return; }
   const check = process.argv.includes("--check");
+  // --available (the public export, websapl/tools/build_site.sh): only the
+  // copies whose source is in this tree; the r2w modules are built after this.
+  const available = process.argv.includes("--available");
   const sandbox = checkCleanSandbox();
   if (sandbox) console.log(`LET OP   ${sandbox}`);
   // each check on its own: one stale piece must not hide the others
-  const r2w = [checkR2wRuntime(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
+  const r2w = available ? [] : [checkR2wRuntime(), checkR2wNbBase(), checkR2wTools()].filter(Boolean);
   for (const m of r2w) console.log(`LET OP   ${m}`);
   let drift = (sandbox ? 1 : 0) + r2w.length;
   let written = 0;
   let errors = 0;   // een bron die niet gekopieerd mag worden (bv. een verouderde .jvb)
+  let skipped = 0;
   for (const entry of ENTRIES) {
     const dst = path.join(WEBSAPL, entry.dst);
+    if (available && !fs.existsSync(path.join(REPO, entry.src))) { skipped++; continue; }
     let want;
     try {
       want = expected(entry);
@@ -615,7 +623,8 @@ function main() {
     process.exit(drift ? 1 : 0);
   }
   console.log(written ? `${written} bestand(en) bijgewerkt. Nieuw bestand erbij? Draai dan ook: node websapl/tools/build_manifest.js` : `Niets te doen: alle ${ENTRIES.length} kopieën zijn al gelijk.`);
-  if (errors || sandbox || r2w) process.exit(1);
+  if (available) console.log(`${skipped} copies skipped: their source is not in this tree.`);
+  if (errors || sandbox || r2w.length) process.exit(1);
 }
 
 main();

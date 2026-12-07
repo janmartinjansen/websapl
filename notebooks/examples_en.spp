@@ -52,28 +52,13 @@ T.join " | " (L.map (T.padLeft 4) (L.map T.showInt (L.take 6 primes)))
 //%%
 D.picture [G.GraphDisc 12 (G.Pt (0.0 - 0.5) (0.0 - 0.5)) (G.Pt 0.5 0.5), G.GraphText 15 (G.Pt (0.0 - 0.2) 0.0) "Sapl"]
 //%% [markdown]
-// ## 2. Type Inference & Pure Lambda Calculus
+// ## 2. Type Inference
 //
-// A **Type** cell (`//%% [type]`) infers types line by line, while a **λ**
-// cell (`//%% [lc]`) runs pure untyped lambda calculus via `lc_repl`.
+// A **Type** cell (`//%% [type]`) infers the type of each line.
 //%% [type]
 // sieve
 // L.take 15 primes
 // T.padLeft 4
-//%% [lc]
-// Y = λf.(λx. f (x x)) (λx. f (x x))
-// fact = Y (λself n. eq n 0 1 (mult n (self (sub n 1))))
-// :seval fact 10
-// :db λf x. f (f x)
-// :blc λx y. x
-//%% [markdown]
-// John Tromp's one-line **lambda-calculus prime sieve** using self-application
-// `(λp.p p)` with no numbers or `Y`, cross-checked against our Sapl sieve:
-//%% [lc]
-// primes = (λp.p p) (λp d c. c (λf t.t) ((λn. p p n ((λr.r r)(λr. n (r r)))) (λa. (λg k s c. c k (s g)) (d a)))) (λg k s c. c (λf t.f) (s g))
-// :bits 60 primes
-//%%
-T.fromChars [ if (L.elem n (L.takeWhile (\p -> p <= 61) primes)) '1' '0' | n <- L.range 2 61 ]
 //%% [markdown]
 // ## 3. Data Exploration: Typed CSV, Statistics & Plots
 //
