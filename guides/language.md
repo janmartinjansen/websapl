@@ -177,7 +177,7 @@ L.foldr (+) 0 [1, 2, 3]
 
 `\x y -> ...` is a function without a name; its parameters may be patterns
 (`\(a, b) -> a + b`). An operator in parentheses is a function: `(+)`,
-`(* 2)`, `(10 -)`. `(- 2)` is not a section (it would read as minus two);
+`(* 2)`, `(10 -)`. `(- 2)` is not supported as a section;
 write `\x -> x - 2`.
 
 ### Operators
@@ -305,7 +305,7 @@ error, throw it with a number and catch it with `try`:
 ```
 safeDiv a b = if (b == 0) (throw 1 "division by zero") (a / b)
 
-onError code msg = printString msg <#> writeChar 1 10 <#> code
+onError fallback msg = printString msg <#> writeChar 1 10 <#> fallback
 
 start = try (safeDiv 10 0) (onError (0 - 1))
 ```
@@ -319,8 +319,9 @@ does not give an error, just a wrong result:
   handler with all its other arguments filled in and exactly one left
   open, as in `onError (0 - 1)` above.
 - The number decides what is caught: `try` with handler `h 1` catches
-  `throw 1 ...`. The number must be written as a number in the `try`
-  itself (a handler `h code` with a name `code` catches everything).
+  `throw 1 ...`. The number must be written as a literal number in the `try`
+  itself; a name or expression (such as `(0 - 1)` above, or `h code`)
+  catches every `throw`.
 
 A handler without a number in front of the open argument (`try body
 showMsg`) catches every `throw`, and also `error` and machine errors such as

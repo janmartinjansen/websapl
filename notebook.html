@@ -433,7 +433,7 @@
         if (r.timedOut) throw new Error(`lc_repl: no answer within ${TIMEOUT_MS / 1000} s (a divergent term?).`);
         return r;
       }
-      throw new Error("onbekend verzoek: " + msg.type);
+      throw new Error("unknown request: " + msg.type);
     }
 
     function call(msg, timeoutMs) {
@@ -453,7 +453,7 @@
       });
     }
 
-    // ---- uitvoeren ------------------------------------------------------
+    // ---- running --------------------------------------------------------
     // Recomputing per cell: runCells(targets) runs only the chosen cells
     // (definition cells always go into the program); the output of the
     // other cells stays. A definition cell takes the cells that depend on
@@ -1055,7 +1055,7 @@
       }
     }
 
-    // ---- interactieve cellen (D.interactive, D.animated; fase E) ---------
+    // ---- interactive cells (D.interactive, D.animated; phase E) ----------
     // One widget per key, which survives renderAll (it is hung into the new
     // output). A click in the output or a key (when the output has the focus)
     // goes to the session as `:nbmsg`; the answer is the new view. At most
@@ -1079,7 +1079,7 @@
 
     function renderInteractive(out, c, blocks) {
       const info = NB.parseInteractive(blocks[0].content);
-      if (!info) { out.innerHTML = '<pre class="err">onleesbare interactieve cel</pre>'; return; }
+      if (!info) { out.innerHTML = '<pre class="err">unreadable interactive cell</pre>'; return; }
       if (c.output && c.output.engineGen === undefined) Object.defineProperty(c.output, "engineGen", { value: engineGen, writable: true });
       const key = `${c.output ? c.output.engineGen : engineGen}:${info.tok}`;
       if (deadToks.has(key)) {
@@ -1547,7 +1547,7 @@
       return wrap;
     }
 
-    // ---- bewerken -------------------------------------------------------
+    // ---- editing --------------------------------------------------------
     function autoGrow(ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + 2 + "px"; }
 
     function onKey(e, ta, c) {
@@ -1735,8 +1735,8 @@
 
     // Keys. Whoever types (a code cell, a form field) or works an
     // interactive cell with the focus keeps their keys: then nothing turns
-    // the slide, except PageDown/PageUp (a clicker) in a
-    // interactieve cel.
+    // the slide, except PageDown/PageUp (a clicker) in an
+    // interactive cell.
     document.addEventListener("keydown", (e) => {
       const t = e.target;
       const typing = t && t.closest && t.closest("textarea, input, select, [contenteditable]");
@@ -1810,7 +1810,7 @@
       try {
         const r = await (await fetch("/api/notebook/list")).json();
         const sel = el("sel-example");
-        sel.innerHTML = '<option value="">Notebook openen…</option>';
+        sel.innerHTML = '<option value="">Open notebook…</option>';
         for (const p of r.notebooks) {
           const o = document.createElement("option");
           o.value = p; o.textContent = p.replace(/^notebooks\//, "");
