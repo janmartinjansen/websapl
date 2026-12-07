@@ -1,0 +1,85 @@
+//%% [markdown]
+// # 3. Deep overrides (`gEditor{|Date|}`) and custom widgets
+//
+// In iTasks you define an editor for a domain type (such as `Date`) once, and every record at **any depth** uses that editor.
+// Our `gEditor` supports two layers in fixed precedence:
+//
+// `local registry (Override)  >  global hook (editor_<Type>)  >  generic derivation`
+//
+// Cell 1 automatically uses `SampleTypes.editor_Date` with no registry; cell 2 overrides `Date` locally with a `UICustom "pikaday"` widget.
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/json.spp" as J
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/sample_types.spp" as ST
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::list = Nil | Cons !x xs
+
+::ChoiceRow = ChoiceRow !code !name !price
+
+showModEvent ev = T.concat [ST.mevTitle ev, " @ ", ST.formatDate (ST.mevWhen ev)]
+
+pikadayDateEditor purpose =
+  case purpose
+    (GE.ViewValue -> E.textView ST.formatDate)
+    (GE.EditValue ->
+      E.customWidget "pikaday" (U.singleAttr "format" (J.JStr "YYYY-MM-DD"))
+        (\d -> J.JStr (ST.formatDate d))
+        (\j -> case j (J.JStr s -> ST.parseDate s) (_ -> E.Err "expected YYYY-MM-DD")))
+
+localReg = [GE.Override "Date" pikadayDateEditor]
+//%%
+W.cell (GE.gEditorCon Nil ST.ModEvent GE.EditValue) showModEvent
+//%% [markdown]
+// ## Cell 2: local registry with `UICustom "pikaday"`
+//
+// The same `ST.ModEvent`, now with `localReg`: at depth 2 the `pikaday` date picker appears (with calendar, quick buttons, and free text input to test invalid dates).
+//%%
+W.cell (GE.gEditorCon localReg ST.ModEvent GE.EditValue) showModEvent
+//%% [markdown]
+// ## Cell 3: `slider`, `checkGroup` and `optionalEditor`
+//%%
+prefsEditor =
+  E.pairEditor
+    (E.withLabel "Priority" (E.slider 1 10))
+    (E.pairEditor
+      (E.withLabel "Options" (E.checkGroup ["Fast", "Insured", "Gift"]))
+      (E.withLabel "Note" (GE.optOf Nil Sh.TStr GE.EditValue)))
+
+showPrefs p =
+  let !(prio, rest) = p,
+      !(opts, noteOpt) = rest,
+      noteTxt = case noteOpt (E.None -> "(none)") (E.Some s -> s) in
+  T.concat ["prio=", T.showInt prio, ", options=[", T.join "," (L.map T.showInt opts), "], note=", noteTxt]
+//%%
+W.cell prefsEditor showPrefs
+//%% [markdown]
+// ## Cell 4: `gridEditor` and `UICustom "map-pin"`
+//
+// Select a row in the table or click a square on the 10×10 grid.
+//%%
+gridRows = [ChoiceRow "A1" "Coffee" 3, ChoiceRow "B2" "Tea" 2, ChoiceRow "C3" "Cake" 5]
+
+rowCode r = case r (ChoiceRow c _ _ -> c)
+rowCols r = case r (ChoiceRow c nm pr -> [c, nm, T.showInt pr])
+
+prodGridEd = E.withLabel "Product" (E.gridEditor ["Code", "Name", "EUR"] rowCols (\a b -> T.equal (rowCode a) (rowCode b)) gridRows)
+
+pinEd =
+  E.withLabel "Location"
+    (E.customWidget "map-pin" U.noAttrs
+      (\p -> let !(x, y) = p in J.JArr [J.JInt x, J.JInt y])
+      (\j -> case j (J.JArr (Cons (J.JInt x) (Cons (J.JInt y) Nil)) -> E.Ok (x, y)) (_ -> E.Err "click a square")))
+
+showGridPin p =
+  let !(r, pt) = p,
+      !(x, y) = pt in
+  T.concat [rowCode r, " @ [", T.showInt x, ",", T.showInt y, "]"]
+//%%
+W.cellWith (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.arrangeHorizontal]) "Confirm" (E.pairEditor prodGridEd pinEd) showGridPin E.None

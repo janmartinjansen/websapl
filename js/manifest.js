@@ -3682,6 +3682,14 @@ window.WEBSAPL_TREE = [
         "type": "directory",
         "children": [
           {
+            "name": "01_editors_and_validation.spp",
+            "path": "notebooks/itasks_ui/01_editors_and_validation.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 1803,
+            "isBinary": false
+          },
+          {
             "name": "01_editors_en_validatie.spp",
             "path": "notebooks/itasks_ui/01_editors_en_validatie.spp",
             "type": "file",
@@ -3698,6 +3706,22 @@ window.WEBSAPL_TREE = [
             "isBinary": false
           },
           {
+            "name": "02_sum_types_lists_and_tree.spp",
+            "path": "notebooks/itasks_ui/02_sum_types_lists_and_tree.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2270,
+            "isBinary": false
+          },
+          {
+            "name": "03_overrides_and_custom_widgets.spp",
+            "path": "notebooks/itasks_ui/03_overrides_and_custom_widgets.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 3426,
+            "isBinary": false
+          },
+          {
             "name": "03_overrides_en_custom_widgets.spp",
             "path": "notebooks/itasks_ui/03_overrides_en_custom_widgets.spp",
             "type": "file",
@@ -3706,11 +3730,27 @@ window.WEBSAPL_TREE = [
             "isBinary": false
           },
           {
+            "name": "04_layout_and_diff_inspector.spp",
+            "path": "notebooks/itasks_ui/04_layout_and_diff_inspector.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 2262,
+            "isBinary": false
+          },
+          {
             "name": "04_layout_en_diff_inspector.spp",
             "path": "notebooks/itasks_ui/04_layout_en_diff_inspector.spp",
             "type": "file",
             "ext": ".spp",
             "size": 2329,
+            "isBinary": false
+          },
+          {
+            "name": "05_openstreetmap_and_form.spp",
+            "path": "notebooks/itasks_ui/05_openstreetmap_and_form.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 5954,
             "isBinary": false
           },
           {
@@ -3726,7 +3766,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/itasks_ui/06_mini_incidone.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 17601,
+            "size": 17422,
             "isBinary": false
           },
           {
@@ -3734,7 +3774,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/itasks_ui/index.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 2918,
+            "size": 2902,
             "isBinary": false
           }
         ],

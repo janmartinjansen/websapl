@@ -1,0 +1,35 @@
+//%% [markdown]
+// # 1. Editors, separate `EditState` and validation
+//
+// In iTasks, **editor state** (`EditState`) and **value** (`EditorReport`) are separate:
+//
+// - An empty or partially filled form has no value yet (`EmptyEditor`): the **Save** button remains disabled.
+// - Invalid input (such as `abc` in a number field) stays in the input field with an error message (`InvalidEditor`), and does **not** fall back to an old value.
+// - With `validateReport` you add custom domain validation that immediately updates the UI via a `UIChange`.
+//
+// Try entering `abc`, then `15`, and then `21` in the age field below (press Enter or leave the field).
+//%%
+import "lib/text.spp" as T
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::Address = { !street : String, !city : String }
+::Customer = { !custName : String, !addr : Address }
+::Order = { !orderId : Int, !customer : Customer }
+
+checkAdult n = if (n >= 18) (E.Ok n) (E.Err "at least 18 years")
+
+adultAgeEditor = E.withLabel "Age" (E.withHint "whole number, at least 18" (E.validateReport checkAdult E.integerField))
+//%%
+W.cell adultAgeEditor T.showInt
+//%% [markdown]
+// ## Nested records (`Order` → `Customer` → `Address`)
+//
+// `GE.gEditorCon` automatically derives sub-editors with readable labels (`Order id`, `Cust name`, ...) for each nested record. As long as one field is empty or invalid, the whole record returns `EmptyEditor` or `InvalidEditor` and **Save** stays disabled.
+//%%
+showOrder o = T.concat ["#", T.showInt (orderId o), " for ", custName (customer o), " (", street (addr (customer o)), ", ", city (addr (customer o)), ")"]
+
+orderEditor = GE.gEditorCon Nil Order GE.EditValue
+//%%
+W.cell orderEditor showOrder

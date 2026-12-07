@@ -1,0 +1,137 @@
+//%% [markdown]
+// # 5. OpenStreetMap (Leaflet) & linked form
+//
+// This demo combines `ILeaflet` (`UICustom "leaflet"` via `customStatefulWidget`) with `ITask` (`Share`, `editShareLens`, `viewShare`, and `TParallel`) and `Lay.arrangeSplitHorizontal`:
+//
+// - **Cell 1:** click the map to copy latitude and longitude straight into the left form; enter a title and click **Place on map** to add a marker.
+// - **Cell 2:** choose a rescue unit and adjust the search radius with the slider; OpenStreetMap shows the search circle (`MapCircle`) and approach route (`MapLine`) live.
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "experiments/itasks_ui/ui.spp" as U
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/leaflet.spp" as Lf
+import "experiments/itasks_ui/itask.spp" as TK
+
+// == Cell 1: Form + OpenStreetMap linked via a single Share ==================
+
+::LocDraft = { !ldTitle : String, !ldPrio : Int, !ldLat : Float, !ldLng : Float }
+
+::OsmFormState = { !ofsDraft : LocDraft, !ofsMap : Lf.LeafletMap, !ofsNextId : Int }
+
+prioName !i = if (i == 0) "Low" (if (i == 2) "Urgent" "Normal")
+
+prioKind !i = if (i == 2) "urgent" "incident"
+
+initCenter = Lf.LatLng 52.95 4.72
+
+initMarkers1 =
+  [
+    Lf.MapMarker "REF-1" (Lf.LatLng 52.961 4.761) "Den Helder" "vessel" "Coast Guard Center",
+    Lf.MapMarker "REF-2" (Lf.LatLng 53.035 4.795) "Texel" "incident" "Practice buoy Marsdiep"
+  ]
+
+osmForm0 =
+  OsmFormState
+    (LocDraft "" 1 52.95 4.72)
+    (Lf.LeafletMap initCenter 10 initMarkers1 Nil Nil "REF-1" E.None 0)
+    1
+
+osmShare1 = TK.mkShare "osm_form_1" osmForm0
+
+locDraftEditor =
+  E.mapEditorRead (\d -> ((ldTitle d, ldPrio d), (ldLat d, ldLng d)))
+    (E.mapEditorValid (\p -> let !((t, pr), (la, lo)) = p in LocDraft t pr la lo)
+      (E.pairEditor
+        (E.pairEditor
+          (E.withLabel "Title" E.textField)
+          (E.withLabel "Priority" (E.dropdown ["Low", "Normal", "Urgent"])))
+        (E.pairEditor
+          (E.withLabel "Latitude" E.decimalField)
+          (E.withLabel "Longitude" E.decimalField))))
+
+getDraft1 s = E.Some (ofsDraft s)
+
+setDraft1 d s = OsmFormState d (ofsMap s) (ofsNextId s)
+
+getMap1 s = E.Some (ofsMap s)
+
+setMap1 newMap s =
+  let oldMap = ofsMap s,
+      d0 = ofsDraft s,
+      d1 = if (Lf.mapClickCount newMap == Lf.mapClickCount oldMap)
+             d0
+             (case (Lf.mapLastClick newMap)
+               (E.None -> d0)
+               (E.Some p -> LocDraft (ldTitle d0) (ldPrio d0) (Lf.llLat p) (Lf.llLng p))) in
+  OsmFormState d1 newMap (ofsNextId s)
+
+addMarkerFromDraft dOpt store =
+  case dOpt
+    (E.None -> (TK.KeepTask, store))
+    (E.Some d ->
+      let !(_, _, store1) = TK.shareModify store osmShare1 (\s ->
+            let idStr = T.append "PT-" (T.showInt (ofsNextId s)),
+                pos = Lf.LatLng (ldLat d) (ldLng d),
+                info = T.concat [prioName (ldPrio d), " @ ", Lf.formatLatLng pos],
+                mk = Lf.MapMarker idStr pos (ldTitle d) (prioKind (ldPrio d)) info,
+                mp = ofsMap s,
+                mp2 = Lf.LeafletMap (Lf.mapCenter mp) (Lf.mapZoom mp) (L.append (Lf.mapMarkers mp) [mk]) (Lf.mapLines mp) (Lf.mapCircles mp) idStr (Lf.mapLastClick mp) (Lf.mapClickCount mp) in
+            OsmFormState (LocDraft "" (ldPrio d) (ldLat d) (ldLng d)) mp2 (ofsNextId s + 1)) in
+      (TK.ResetTask, store1))
+
+leftForm1 =
+  TK.withLayout (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.frameCompact "New map location"])
+    (TK.withActions
+      (TK.editShareLens "" osmShare1 getDraft1 setDraft1 locDraftEditor)
+      [TK.onValid "Place on map" addMarkerFromDraft])
+
+rightMap1 =
+  TK.withLayout (Lay.frameCompact "OpenStreetMap (click to fill coordinates)")
+    (TK.editShareLens "" osmShare1 getMap1 setMap1 (Lf.leafletEditor U.noAttrs))
+//%%
+TK.notebookApp (TK.withLayout (Lay.arrangeSplitHorizontal [U.FlexWeight 2, U.FlexWeight 3]) (TK.par2 leftForm1 rightMap1))
+//%% [markdown]
+// ## Cell 2: Live search area (`MapCircle`) & approach route (`MapLine`)
+//
+// Move the search radius slider or select another rescue unit; the map on the right updates immediately via the same `Share`.
+//%%
+::SarSearchCfg = { !scUnit : Int, !scRadius : Int }
+
+searchShare = TK.mkShare "osm_search_cfg" (SarSearchCfg 0 2500)
+
+unitName !u = if (u == 0) "KNRM Den Helder" (if (u == 1) "Coast Guard IJmuiden" "Lifeboat Texel")
+
+unitPos !u =
+  if (u == 0) (Lf.LatLng 52.961 4.761)
+  (if (u == 1) (Lf.LatLng 52.463 4.558)
+  (Lf.LatLng 53.035 4.812))
+
+targetPos = Lf.LatLng 52.845 4.490
+
+cfgEditor =
+  E.mapEditorRead (\c -> (scUnit c, scRadius c))
+    (E.mapEditorValid (\p -> let !(u, r) = p in SarSearchCfg u r)
+      (E.pairEditor
+        (E.withLabel "Unit" (E.dropdown ["KNRM Den Helder", "Coast Guard IJmuiden", "Lifeboat Texel"]))
+        (E.withLabel "Search radius (m)" (E.slider 500 10000))))
+
+buildSearchMap cfg =
+  let uPos = unitPos (scUnit cfg),
+      mUnit = Lf.MapMarker "UNIT" uPos (unitName (scUnit cfg)) "assigned" "Departure point",
+      mTgt = Lf.MapMarker "TARGET" targetPos "Search target North Sea" "urgent" (T.concat ["Radius: ", T.showInt (scRadius cfg), " m"]),
+      route = Lf.MapLine "ROUTE" [uPos, targetPos] "#38bdf8" "Approach route",
+      circle = Lf.MapCircle "SEARCH" targetPos (scRadius cfg) "#f59e0b" "Search area" in
+  Lf.LeafletMap (Lf.LatLng 52.78 4.62) 9 [mUnit, mTgt] [route] [circle] "TARGET" E.None 0
+
+cfgPanel =
+  TK.withLayout (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.frameCompact "Search parameters"])
+    (TK.editShare "" searchShare cfgEditor)
+
+mapViewPanel =
+  TK.withLayout (Lay.frameCompact "Live search circle & route")
+    (TK.viewShareLens "" searchShare (\c -> E.Some (buildSearchMap c)) (Lf.editor_LeafletMap GE.ViewValue))
+//%%
+TK.notebookApp (TK.withLayout (Lay.arrangeSplitHorizontal [U.FlexWeight 2, U.FlexWeight 3]) (TK.par2 cfgPanel mapViewPanel))

@@ -1,0 +1,43 @@
+//%% [markdown]
+// # 4. Layout DSL, tabs and `UIChange` inspector
+//
+// `ILayout` rewrites the UI tree with pure `LayoutRule` combinators, while `LayoutSession` (`stepLayout`) translates every incremental `UIChange` so that `applyUIChange outCh laidOut == applyLayout rule newRaw` continues to hold.
+//
+// Cell 1 uses `hideDisabledActions` + `standardFormLayout`: only once the form is valid (fill in `Subject` and `Count`) does **Save** appear in the `UIButtonBar`; the always-disabled **Delete** button stays hidden (`HideUI`).
+//%%
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "experiments/itasks_ui/editor.spp" as E
+import "experiments/itasks_ui/generic_editor.spp" as GE
+import "experiments/itasks_ui/layout.spp" as Lay
+import "experiments/itasks_ui/web_cell.spp" as W
+
+::QuickNote = { !subject : String, !count : Int, !urgent : Bool }
+
+::ProfileTab = { !firstName : String, !lastName : String }
+::AddressTab = { !street : String, !city : String }
+::PrefsTab = { !theme : String, !notifications : Bool }
+
+showNote q = T.concat [subject q, " (", T.showInt (count q), if (urgent q) ", urgent" "", ")"]
+
+noteEditor = GE.gEditorCon Nil QuickNote GE.EditValue
+
+actsForm = [W.ActionSpec "Save" W.ActOnValid, W.ActionSpec "Delete" W.ActDisabled]
+//%%
+W.cellWithActions (Lay.SequenceLayouts [Lay.hideDisabledActions, Lay.standardFormLayout]) actsForm noteEditor showNote E.None
+//%% [markdown]
+// ## Cell 2: the same form, horizontal with a title panel
+//
+// The `Editor` does not change; only the `LayoutRule` is replaced by `arrangeHorizontal` + `frameWithTitle`.
+//%%
+W.cellWith (Lay.SequenceLayouts [Lay.standardFormLayout, Lay.arrangeHorizontal, Lay.frameWithTitle "Quick entry"]) "Send" noteEditor showNote E.None
+//%% [markdown]
+// ## Cell 3: `UITabSet` via `Lay.arrangeWithTabs`
+//
+// Switch between the three tabs (also with arrow keys) and fill in fields: the active tab is preserved during live updates and each tab reports its own `Empty`/`Valid`/`Invalid` status.
+//%%
+W.tabsCell [
+  W.TabSpec "Details" (GE.gEditorCon Nil ProfileTab GE.EditValue) E.None,
+  W.TabSpec "Address" (GE.gEditorCon Nil AddressTab GE.EditValue) E.None,
+  W.TabSpec "Preferences" (GE.gEditorCon Nil PrefsTab GE.EditValue) (E.Some (PrefsTab "Dark" True))
+  ]
