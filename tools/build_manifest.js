@@ -6,7 +6,7 @@ const WEBSAPL_DIR = path.resolve(__dirname, "..");
 // App-shell/tooling files at websapl's own root -- not Sapl content, so kept
 // out of the browsable tree (they're still served as real files, just not
 // listed as an entry). README.md stays visible on purpose.
-const ROOT_FILE_EXCLUDES = new Set(["index.html", "classic.html", "index_nl.html", "workbench.html", "WORKBENCH_README.md", "ide.html", "graphics.html", "studio.html", "manifest.json", "server.js", "haskell_lite.html"]);
+const ROOT_FILE_EXCLUDES = new Set(["index.html", "classic.html", "index_nl.html", "workbench.html", "WORKBENCH_README.md", "ide.html", "graphics.html", "studio.html", "manifest.json", "server.js", "haskell_lite.html", "guide.html"]);
 
 function scanDirectory(dirPath, relBase = "") {
   const items = [];
@@ -20,7 +20,7 @@ function scanDirectory(dirPath, relBase = "") {
   });
 
   for (const entry of entries) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "tools" || entry.name === "css" || entry.name === "js" || entry.name === "engine" || entry.name === "wasm_test") {
+    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "tools" || entry.name === "css" || entry.name === "js" || entry.name === "engine" || entry.name === "wasm_test" || (!relBase && entry.name === "guides")) {
       continue;
     }
     if (!relBase && entry.isFile() && ROOT_FILE_EXCLUDES.has(entry.name)) {

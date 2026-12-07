@@ -1,46 +1,105 @@
-## Sapl Workbench — Quick Guide
+## Sapl Workbench — Guide
 
-**Sapl Workbench** is a 100% client-side WebAssembly environment for **Core Sapl** (`.cfp`) and **Sapl+** (`.spp`), executing compiled bytecode on **JMVM** (Jansen's Minimal Virtual Machine) directly in your browser.
-
----
-
-### Files (Left Sidebar)
-
-- **My Files**: Click **+ New** (in the header or sidebar) to create your own `.spp` or `.cfp` programs. Files are saved locally in your browser (`localStorage`).
-- **Sapl+ Demo**: An interactive showcase (`sapl_plus_showcase.spp` and companion `README.md`) illustrating Sapl+ lambdas, comprehensions, pattern guards, f-strings, and `|>` pipelines.
-- **Sapl Benchmarks (`.cfp`)**: Standard Core Sapl benchmarks with explicit strictness annotations and simple functional core syntax.
-- **Sapl+ Benchmarks (`.spp`)**: Standard Sapl+ benchmarks featuring guards, lambdas, list comprehensions, pattern definitions, and module imports.
-- **Local Benchmark Edits**: Editing any benchmark creates a local browser override. Click **Restore original** in the file bar to revert back to the original benchmark.
+The **Sapl Workbench** is an editor for whole programs in **Sapl+** (`.spp`)
+and **Core Sapl** (`.cfp`). It compiles and runs them in your browser tab, on
+the **JMVM** (a virtual machine for lazy functional languages, compiled to
+WebAssembly), and shows what the compiler makes of them at each stage.
+Nothing is sent to a server.
 
 ---
 
-### Running & Strictness
+### Files (left sidebar)
 
-- **Compile & Run** (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd> or <kbd>F5</kbd>): Compiles your program to `.jmvm` bytecode (preprocessing `.spp` → `.cfp` automatically) and executes it on WebAssembly JMVM. Result, execution time, instruction count, heap creates, calls, and GC count appear in the bottom panel.
-- **Run**: Executes cached bytecode (compiling first if needed), optionally passing input from **Stdin >**.
-- **Strictness**: Toggles automatic strictness analysis on or off. Toggling immediately refreshes any open compiler stage view so you can compare strict (`!`) vs. lazy (`thunk` / `eval`) transformations directly.
-- **Save** (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>): Persists your changes to browser storage.
-
----
-
-### Inspecting Compiler Stages
-
-Use the **View** button bar above the editor to inspect inferred types or one compiler representation at a time inside the same pane:
-
-`Source` → `types` *(Hindley–Milner inferred types)* → `cfp` *(Sapl+ `.spp` files only: what the syntactic sugar turns into)* → `retag` *(what is strict, what stays lazy, what was lifted out)* → `jmvm` *(the bytecode)*
-
-Stage views are read-only snapshots of the current source. Click **Source** or **Edit Source** at any time to resume editing.
+- **My Files**: your own programs. **+ New** (in the header or the sidebar)
+  asks for a file name and a language (Sapl+ or Core Sapl), optionally with a
+  small starter program. Files are kept in your browser (`localStorage`).
+- **Sapl+ Demo**: a showcase of the Sapl+ extensions (lambdas,
+  comprehensions, guards, f-strings, `|>` pipelines), with its own README.
+- **Sapl Benchmarks (`.cfp`)** and **Sapl+ Benchmarks (`.spp`)**: the
+  programs the JMVM is tested and measured with, in Core Sapl and in Sapl+.
+- **Filter files...** narrows the tree to matching names.
+- **Editing a benchmark** keeps your version in the browser; **Restore
+  original** in the file bar brings the original back.
 
 ---
 
-### Quick Examples to Try
+### Compiling and running
 
-Click any example below to open it directly in the editor:
+- **Compile & Run** (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd> or
+  <kbd>F5</kbd>) compiles the program to JMVM bytecode and runs it. A Sapl+
+  file is first turned into Core Sapl.
+- **Run** runs the program again without compiling it (it compiles first if
+  needed).
+- **Stdin >** at the bottom: type input for the program and press
+  <kbd>Enter</kbd> or **Run with stdin**.
+- **Save** (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>S</kbd>) stores the file in
+  the browser.
 
-- [sapl_plus_demo_en/sapl_plus_showcase.spp](?file=sapl_plus_demo_en/sapl_plus_showcase.spp) — Six Sapl+ extensions in one showcase program (see [sapl_plus_demo_en/README.md](?file=sapl_plus_demo_en/README.md))
-- [benchmarks_sapl/fib.cfp](?file=benchmarks_sapl/fib.cfp) — Recursive `nfib` benchmark in Core Sapl
-- [benchmarks_sapl/primes.cfp](?file=benchmarks_sapl/primes.cfp) — Lazy sieve of Eratosthenes in Core Sapl
-- [benchmarks_saplplus/queens.spp](?file=benchmarks_saplplus/queens.spp) — N-Queens in Sapl+ (great for inspecting `cfp` and toggling **Strictness** on `retag`)
-- [benchmarks_saplplus/knights.spp](?file=benchmarks_saplplus/knights.spp) — Knight's tour in Sapl+
+A program computes the value of its `start` definition, for example
+`start = queens 11`. The output panel shows what the program prints, its
+result, and then what the run cost: the time, the number of instructions,
+the heap cells created (creates), the function calls and the garbage
+collections. Compare these between two versions of a program to see the
+effect of a change. Compile errors appear in the same panel.
 
-You can reopen this guide anytime by clicking **📖 Guide** in the top bar.
+A Sapl+ program brings in a library with `import "lib/list.spp" as L`; a
+Core Sapl program uses `#import "lib/stdlib.cfp"`. A program can also
+`#import` another file of the site, such as
+`benchmarks_saplplus/prologlib.spp`.
+
+---
+
+### Strictness
+
+Sapl is lazy: an argument is only computed when it is needed. The compiler
+looks for arguments that will always be needed and computes those at once,
+which saves building and later evaluating a suspended computation (a thunk).
+The **Strictness** switch turns this analysis on or off. Turn it off and run
+again to see what it saves; the `retag` view below shows which arguments it
+made strict (`!`).
+
+---
+
+### Compiler stages
+
+The **View** buttons above the editor show the program at one stage of the
+compiler:
+
+| View | Shows |
+|---|---|
+| **Source** | your program (editable) |
+| **types** | the inferred type of every function |
+| **cfp** | (Sapl+ only) the program in Core Sapl: what the syntactic sugar becomes |
+| **retag** | what is strict, what stays lazy, what was lifted out into functions of its own |
+| **jmvm** | the bytecode the JMVM runs |
+
+The stage views are read-only and follow the current source and the
+**Strictness** switch. **Source** or **Edit Source** goes back to editing.
+
+---
+
+### Layout
+
+- The panel buttons in the header show or hide the file sidebar and the
+  output panel.
+- The theme button switches between light and dark.
+- **← Home** goes back to the WebSapl start page.
+
+---
+
+### Examples to try
+
+- [sapl_plus_demo_en/sapl_plus_showcase.spp](?file=sapl_plus_demo_en/sapl_plus_showcase.spp): the Sapl+ extensions in one program (see [its README](?file=sapl_plus_demo_en/README.md))
+- [benchmarks_sapl/fib.cfp](?file=benchmarks_sapl/fib.cfp): recursive `nfib` in Core Sapl
+- [benchmarks_sapl/primes.cfp](?file=benchmarks_sapl/primes.cfp): the lazy sieve of Eratosthenes
+- [benchmarks_saplplus/queens.spp](?file=benchmarks_saplplus/queens.spp): n-queens in Sapl+ (look at `cfp`, and at `retag` with **Strictness** on and off)
+- [benchmarks_saplplus/knights.spp](?file=benchmarks_saplplus/knights.spp): a knight's tour in Sapl+
+
+A link `workbench.html?file=<path>` opens a file of the site in the
+Workbench.
+
+For trying out expressions and drawing results, use the
+[notebook](notebook.html) instead; it has its own
+[guide](guide.html?doc=notebook).
+
+You can reopen this guide at any time with **📖 Guide** in the header.

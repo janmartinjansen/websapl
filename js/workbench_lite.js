@@ -1189,6 +1189,11 @@
         if (target && state.fileMap.has(target)) {
           openFile(target);
         }
+      } else if (href && !href.startsWith("#")) {
+        // Other links (the notebook, the other guides) open in a new tab, so
+        // the Workbench and its open files stay where they are.
+        e.preventDefault();
+        window.open(link.href, "_blank", "noopener");
       }
     });
     el.btnToggleSidebar.addEventListener("click", () => toggleSidebar());

@@ -279,7 +279,7 @@
     </div>
     <p class="help">
       A code cell contains definitions or a single expression. Available without import:
-      stdlib, <code>showVal</code>, <code>D</code> (<code>lib/display.spp</code>: <code>D.table</code>,
+      a few basics (<code>strcat</code>, <code>itoa</code>, <code>showVal</code>, ...), <code>D</code> (<code>lib/display.spp</code>: <code>D.table</code>,
       <code>D.bar</code>, <code>D.lineChart</code>, <code>D.picture</code>, <code>D.text</code>,
       <code>D.markdown</code>) and <code>G</code> (<code>grafisch/graphics.cfp</code>).
       More through, for example, <code>import "lib/list.spp" as L</code> or
@@ -298,6 +298,7 @@
       depend on it are skipped. <b>Present</b> (or the key P) shows one slide per
       screen: a slide starts at a text cell with a heading <code>#</code> or
       <code>##</code>; C shows the code of the slide, Esc returns.
+      More in the <a href="guide.html?doc=notebook" target="_blank">notebook guide</a>.
     </p>
   </div>
 
@@ -314,7 +315,7 @@
     // own) and lc_repl then run natively through /api/notebook/*, with the
     // repository root as working folder, and open and save use real files.
     const SERVER = new URLSearchParams(location.search).get("engine") === "server";
-    // auto: per cel JMVM of Wasm (docs/2026-11-28_per_cel_jmvm_wasm_plan.md)
+    // auto: JMVM or Wasm per cell (docs/2026-11-28_per_cel_jmvm_wasm_plan.md)
     const ENGINES = ["jmvm", "r2w", "auto"];
     let currentEngine = SERVER ? "server" : (ENGINES.includes(new URLSearchParams(location.search).get("engine")) ? new URLSearchParams(location.search).get("engine") : "jmvm");
     const STORE_KEY = SERVER ? "workbench_notebook" : "websapl_notebook";
@@ -910,8 +911,8 @@
           save(); renderAll();
         });
       }
-      mk("↑", "Omhoog", () => move(i, -1));
-      mk("↓", "Omlaag", () => move(i, 1));
+      mk("↑", "Move up", () => move(i, -1));
+      mk("↓", "Move down", () => move(i, 1));
       const next = { code: "markdown", markdown: "lc", lc: "type", type: "hs", hs: "stdin", stdin: "code" };
       const label = { code: "code", markdown: "text", lc: "λ", type: "type", hs: "Haskell", stdin: "input" };
       mk("kind: " + label[cells[i].kind], "Change the kind: code → text → λ → type → Haskell → input", () => {
@@ -919,7 +920,7 @@
         if (cells[i].kind === "markdown") delete cells[i].folded;
         cells[i].output = null; cells[i].editing = cells[i].kind === "markdown"; save(); renderAll();
       });
-      mk("✕", "Verwijderen", () => { cells.splice(i, 1); save(); renderAll(); });
+      mk("✕", "Delete", () => { cells.splice(i, 1); save(); renderAll(); });
       return tools;
     }
 
@@ -992,7 +993,7 @@
       if (o.def) {
         // What the cell defines, with the type (the definition panel).
         const ds = o.defs || [];
-        pre("ok", ds.length ? ds.map((d) => "✓ " + d.name + (d.type ? " :: " + d.type : "")).join("\n") : "✓ definities");
+        pre("ok", ds.length ? ds.map((d) => "✓ " + d.name + (d.type ? " :: " + d.type : "")).join("\n") : "✓ definitions");
         // Type errors: the code still runs (Sapl does not check types when it
         // runs), but the result may be nonsense.
         for (const w of o.warnings || []) pre("warn", "type error: " + w);
@@ -1617,7 +1618,7 @@
       maybeAutoRun();
     }
 
-    // ---- presentatiemodus -----------------------------------------------
+    // ---- presentation mode -----------------------------------------------
     // The same cells and the same session, only another view: the cells
     // of one slide, larger, without the button bar. Code is hidden until you
     // show it per slide (C); editing and running then work as always.
@@ -1917,7 +1918,7 @@
 
     let stored = null;
     try { stored = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); } catch (_) {}
-    // ?nb=pad: dat notebook openen (bv. notebook.html?nb=notebooks/kennismaking.spp).
+    // ?nb=path: open that notebook (e.g. notebook.html?nb=notebooks/examples_en.spp).
     const nbParam = new URLSearchParams(location.search).get("nb");
     const appParam = new URLSearchParams(location.search).get("app") === "1";
     if (appParam) document.body.classList.add("appmode");
