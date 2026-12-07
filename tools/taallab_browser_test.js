@@ -135,7 +135,7 @@ const STATE = `({ status: document.getElementById("status-text").textContent,
     const tReplStart = Date.now();
     let rl = await replIn("fun sq(x) = x * x;");
     const tLang = Date.now() - tReplStart;
-    check(`REPL: definitie (taal geladen in ${tLang} ms)`, rl === "gedefinieerd", rl);
+    check(`REPL: definitie (taal geladen in ${tLang} ms)`, rl === "defined", rl);
     const tExpr = Date.now();
     rl = await replIn("sq(7) + 1");
     check(`REPL: expressie met de definitie: 50 (${Date.now() - tExpr} ms)`, rl === "50", rl);

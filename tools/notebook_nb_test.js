@@ -94,8 +94,8 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   let cells = cellsOf("kapot x = onbekend x + 1", "hangtAf y = kapot y * 2", "los = 7", "hangtAf 3", "los + 1", "error \"au\"", "los * 3");
   let r = await nbRun(cells);
   check("compileerfout blijft bij zijn cel", /onbekend/.test(r.defErrors[0] || ""), JSON.stringify(r.defErrors));
-  check("afhankelijke definitiecel niet uitgevoerd", /niet uitgevoerd: gebruikt kapot/.test(r.defErrors[1] || ""), JSON.stringify(r.defErrors));
-  check("afhankelijke expressiecel niet uitgevoerd", /niet uitgevoerd/.test((r.byCell[3] || {}).error || ""), JSON.stringify(r.byCell[3]));
+  check("afhankelijke definitiecel niet uitgevoerd", /not run: uses kapot/.test(r.defErrors[1] || ""), JSON.stringify(r.defErrors));
+  check("afhankelijke expressiecel niet uitgevoerd", /not run/.test((r.byCell[3] || {}).error || ""), JSON.stringify(r.byCell[3]));
   check("onafhankelijke cellen lopen door, ook na een error", r.byCell[4].blocks && r.byCell[4].blocks[0].content === "8" &&
     /au/.test(r.byCell[5].error || "") && r.byCell[6].blocks && r.byCell[6].blocks[0].content === "21", JSON.stringify(r.byCell));
   // De cel gerepareerd: de afhankelijke cellen komen terug.
@@ -119,7 +119,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   check("in elke volgorde: latere cel gebruiken", r.byCell[2].blocks && r.byCell[2].blocks[0].content === "42", JSON.stringify(r));
   await call({ type: "RSAPL_RESET" });
   r = await nbRun(cells, undefined, "top");
-  check("van boven naar beneden: latere cel is een fout", /latere cel \[2\]/.test(r.defErrors[0] || "") && /niet uitgevoerd/.test(r.byCell[2].error || ""), JSON.stringify(r));
+  check("van boven naar beneden: latere cel is een fout", /later cell \[2\]/.test(r.defErrors[0] || "") && /not run/.test(r.byCell[2].error || ""), JSON.stringify(r));
 
   // Wederzijds recursief over twee cellen heen.
   await call({ type: "RSAPL_RESET" });
@@ -173,7 +173,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   check("ADT opnieuw gedefinieerd: afhankelijke cellen mee", !Object.keys(ka.defErrors).length && v(k0, 3) === "2" && v(ka, 3) === "2" &&
     v(ka, 4) === "[Groen, Rood]" && v(ka, 5) === "42", JSON.stringify(ka.defErrors) + " " + [3, 4, 5].map((i) => v(ka, i)).join(" "));
   check("terug naar de oude definitie, en de REPL blijft bruikbaar", !Object.keys(kb.defErrors).length && v(kb, 3) === "2" &&
-    /gedefinieerd: ::K/.test(kc.output), JSON.stringify(kb.defErrors) + kc.output);
+    /defined: ::K/.test(kc.output), JSON.stringify(kb.defErrors) + kc.output);
 
   // Een cel weg: wie hem gebruikte, geeft een fout.
   await call({ type: "RSAPL_RESET" });
@@ -181,7 +181,7 @@ const cellsOf = (...srcs) => srcs.map((source) => ({ kind: "code", source }));
   await nbRun(cells);
   cells.shift();
   r = await nbRun(cells);
-  check("verwijderde cel: gebruiker geeft een fout", /weg/.test(r.defErrors[0] || "") && /niet uitgevoerd/.test(r.byCell[1].error || ""), JSON.stringify(r));
+  check("verwijderde cel: gebruiker geeft een fout", /weg/.test(r.defErrors[0] || "") && /not run/.test(r.byCell[1].error || ""), JSON.stringify(r));
 
   // == 3. Zoals de pagina: NB_RUN, ook na een wasm-trap ======================
   await call({ type: "RSAPL_RESET" });

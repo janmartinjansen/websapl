@@ -2605,7 +2605,7 @@ async function nbR2wRun(input, onProgress) {
     let dupMsg = null;
     for (const c of u.cells) {
       for (const nm of nbR2wDefinedNames(c.source)) {
-        if (definedGlobalNames.has(nm)) { dupMsg = `'${nm}' is al in een eerdere cel gedefinieerd`; break; }
+        if (definedGlobalNames.has(nm)) { dupMsg = `'${nm}' is already defined in an earlier cell`; break; }
         ownNames.push(nm);
       }
       if (dupMsg) break;

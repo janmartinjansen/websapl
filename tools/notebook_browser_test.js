@@ -112,7 +112,7 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     check("in elke volgorde: een latere cel gebruiken", st[4] === "42", st.join("\n"));
     st = await act(`const s = document.getElementById("sel-order"); s.value = "top"; s.dispatchEvent(new Event("change")); document.getElementById("btn-run").click();`);
     const saved = await ev(`JSON.parse(localStorage.getItem("${STORE_KEY}")).text.split("\\n")[0]`);
-    check("van boven naar beneden: fout bij de cel, en in het bestand", /latere cel \[2\]/.test(st[2]) && /niet uitgevoerd/.test(st[4]) &&
+    check("van boven naar beneden: fout bij de cel, en in het bestand", /later cell \[2\]/.test(st[2]) && /niet uitgevoerd|not run/.test(st[4]) &&
       saved === "//%% [instellingen] volgorde=boven-naar-beneden", st.join("\n") + "\n" + saved);
     // Formulieren (fase C van docs/2026-10-15_notebook_integraal_plan.md):
     // een wijziging komt in de definitie terecht, en wat ervan afhangt draait.
