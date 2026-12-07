@@ -30,7 +30,7 @@ const cases = [
     manifest: read("tests/caf/modules/manifest.txt"),
     entry: "hoofd.cfp",
     sources: { "tabel.cfp": read("tests/caf/modules/tabel.cfp"), "hoofd.cfp": read("tests/caf/modules/hoofd.cfp") },
-    res: read("tests/caf/modules/hoofd.cfp").match(/verwacht: *(\d+)/)[1],
+    res: read("tests/caf/modules/hoofd.cfp").match(/expected: *(\d+)/)[1],
     contains: "pushcaf",
   },
   {

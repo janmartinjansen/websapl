@@ -89,7 +89,7 @@ function check(name, ok, detail) {
   // 4. Kapotte tekst: een foutmelding, geen hang of stille uitkomst.
   {
     const r = await call({ type: "RUN", contentOrPath: "start #\n0  bestaatniet 1 2\n", isPath: false, stdin: "" });
-    check("kapotte .jmvm-tekst geeft een fout", r.metrics.res === "Error" && /unknown instruction|parse error|mislukt/.test(r.output), r.output.slice(0, 300));
+    check("kapotte .jmvm-tekst geeft een fout", r.metrics.res === "Error" && /unknown instruction|parse error|mislukt|failed/.test(r.output), r.output.slice(0, 300));
   }
 
   // 5. Compile Retag: since 5 December 2026 with Toolchain v2 (core.jvb reads
