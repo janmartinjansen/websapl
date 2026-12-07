@@ -29,7 +29,8 @@ changes its kind, and **✕** deletes it.
 
 A code cell holds either **definitions** or **one expression**. Definitions
 in any cell can be used in every other cell: all code cells together form one
-lazy program. An expression cell shows its value under the cell:
+lazy program. The [language guide](guide.html?doc=language) explains how to
+write them. An expression cell shows its value under the cell:
 
 ```
 squares = [ n * n | n <- [1 .. 10] ]

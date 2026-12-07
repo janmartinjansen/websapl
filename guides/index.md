@@ -2,6 +2,10 @@
 
 How to use the tools on this site. Each tool runs entirely in your browser.
 
+- [The Sapl+ language](guide.html?doc=language): writing programs and
+  notebook cells in Sapl+: functions, patterns, `case`, `let`, lambdas,
+  data types, records, lists, text, errors and types; and what is different
+  in Core Sapl.
 - [The notebook](guide.html?doc=notebook): cells with text, Sapl+ or Haskell
   code, and what the code computes: tables, charts, pictures, forms,
   interactive and animated cells. Presenting a notebook as slides, and its

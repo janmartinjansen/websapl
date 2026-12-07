@@ -98,6 +98,9 @@ The stage views are read-only and follow the current source and the
 A link `workbench.html?file=<path>` opens a file of the site in the
 Workbench.
 
+How to write the programs themselves is in the
+[Sapl+ language guide](guide.html?doc=language).
+
 For trying out expressions and drawing results, use the
 [notebook](notebook.html) instead; it has its own
 [guide](guide.html?doc=notebook).
