@@ -184,7 +184,7 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
   </header>
 
   <div class="kpis">
-    <div class="kpi"><div class="val">1 program</div><div class="lbl">preprocessor, compiler (gen1), typechecker and linker as modules of the REPL itself</div></div>
+    <div class="kpi"><div class="val">1 program</div><div class="lbl">Toolchain v2 frontend, typechecker, chunk compiler &amp; linker as modules of the REPL itself</div></div>
     <div class="kpi"><div class="val">~1&ndash;4 ms</div><div class="lbl">per line after the first: compile, link, install and run<sup>*</sup></div></div>
     <div class="kpi"><div class="val">Append-only</div><div class="lbl">new code always goes behind the old; old code is never changed or freed</div></div>
     <div class="kpi"><div class="val">5 calls into C</div><div class="lbl">four <code>@meta:</code> queries and one <code>@install:</code>; all linking policy is Sapl</div></div>
@@ -194,9 +194,10 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
   <h2>1. A program that compiles into itself</h2>
   <p>
     The REPL is <code>repl_sapl/mini_repl.spp</code>, built into <code>repl_sapl/build/mini_repl.jvb</code>. It imports
-    the preprocessor (<code>PP</code>), the module compiler from gen1 (<code>SM</code>), the typechecker (<code>TC</code>) and
-    the linker <code>laadformaat/link.cfp</code> (<code>LK</code>) as ordinary Sapl modules. It also contains a small
-    <em>prelude</em> (showing values, strings, lists) that every compiled line may call.
+    Toolchain v2&rsquo;s in-process session libraries &mdash; <code>toolchain/frontend/session_lib.spp</code> (cached Sapl+ parsing &amp; desugaring),
+    <code>toolchain/frontend/session_tc.spp</code> (incremental typechecking), and <code>toolchain/compiler/chunk_lib.spp</code>
+    (chunk compilation) &mdash; together with the linker <code>laadformaat/link.cfp</code> (<code>LK</code>) as ordinary Sapl modules.
+    It also contains a small <em>prelude</em> (showing values, strings, lists) that every compiled line may call.
   </p>
   <p>
     The same <code>.jvb</code> runs everywhere: in a terminal with <code>./rs-driver</code>, behind the REPL tab of the
@@ -342,7 +343,7 @@ __go9 __pat_r1077639575_0 __pat_r1077639575_1 = printValX __pat_r1077639575_0 ..
     <code>LK.lkLink img bytes</code> takes the session image (<code>LkImg</code>, a Sapl value) and the chunk. It asks the
     VM four things: where the code ends (<code>@meta:codeend</code>), how many strings, CAFs and type-ids are in use
     (<code>@meta:nstrings</code>, <code>@meta:ncafs</code>, <code>@meta:nexttid</code>). Then it rewrites every operand by
-    its kind, which it takes from the instruction table (<code>vm/instructies.tab</code>):
+    its kind, which it takes from the instruction table (<code>vm/instructions.tab</code>):
   </p>
   <ul>
     <li><strong>own code address</strong>: plus the base (the chunk goes right behind the current code);</li>
@@ -600,7 +601,7 @@ fout: List.nth: index too large</pre>
 
   <footer>
     <p>
-      <sup>*</sup> The session on this page was run on 17 November 2026 on an Apple-silicon Mac, with
+      <sup>*</sup> The session on this page was run on 17 November 2026 (prior to the December 2026 Toolchain v2 upgrade of <code>mini_repl.spp</code>) on an Apple-silicon Mac, with
       <code>./rs-driver repl_sapl/build/mini_repl.jmvm</code> (native, input over a pipe) and with the WebSapl worker
       (<code>engine/worker.js</code> + <code>jmvm.wasm</code>) driven from Node through <code>websapl/tools/worker_harness.js</code>
       (<code>RSAPL_EVAL</code>). They are wall-clock times per line, not browser measurements. The linked words come from
@@ -614,7 +615,8 @@ fout: List.nth: index too large</pre>
       Sources: <code>repl_sapl/mini_repl.spp</code> (<code>compileUnitB</code>, <code>smCompile</code>, <code>runChunkI</code>,
       <code>runChunkV</code>, <code>doExpr</code>, <code>defTurnOk</code>, <code>dependentsOf</code>, <code>doUndo</code>),
       <code>laadformaat/link.cfp</code> (<code>lkInitial</code>, <code>lkLink</code>, <code>lkPatch</code>, <code>lkWriteLinked</code>),
-      <code>vm/laden.h</code> (<code>installLinked</code>), <code>sapl_compiler/chunk_jvb.cfp</code>, <code>vm/instructies.tab</code>.
+      <code>vm/loading.h</code> (<code>installLinked</code>), <code>toolchain/compiler/chunk_lib.spp</code> (previously <code>sapl_compiler/chunk_jvb.cfp</code>), <code>vm/instructions.tab</code>.
+      See also <a href="toolchain_v2_factsheet.html">Toolchain v2</a>.
       Design history: <code>docs/2026-10-07_repl_in_sapl_plan.md</code>, <code>docs/2026-10-10_samenvoegen_in_sapl_plan.md</code>,
       <code>docs/repl_ontwerp.md</code>.
     </p>

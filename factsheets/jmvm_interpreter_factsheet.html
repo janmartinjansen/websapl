@@ -152,7 +152,7 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
   <div class="kpis">
     <div class="kpi"><div class="val">5,244</div><div class="lbl">Active runtime lines in C/C++ for <code>jmvm.wasm</code> (6,620 total incl. text parser)</div></div>
     <div class="kpi"><div class="val">65 KB</div><div class="lbl"><code>jmvm.wasm</code> gzipped (150,755 B uncompressed, ~147 KB)</div></div>
-    <div class="kpi"><div class="val">45 + 39 + 7</div><div class="lbl">Active regular opcodes, <code>_AUX</code> primitives &amp; superinstructions in <code>instructies.tab</code></div></div>
+    <div class="kpi"><div class="val">45 + 39 + 7</div><div class="lbl">Active regular opcodes, <code>_AUX</code> primitives &amp; superinstructions in <code>instructions.tab</code></div></div>
     <div class="kpi"><div class="val">3 loops</div><div class="lbl"><code>musttail</code>, <code>switch</code>, and computed <code>goto</code> emitted by one 599-line Sapl generator</div></div>
   </div>
 
@@ -179,7 +179,7 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
         <td>C implementations of all opcodes and <code>_AUX</code> primitives (1,277 SLOC)</td>
       </tr>
       <tr>
-        <td>3. Declarative opcode table (<code>instructies.tab</code> + <code>volgorde.txt</code>)</td>
+        <td>3. Declarative opcode table (<code>instructions.tab</code> + <code>order.txt</code>)</td>
         <td class="num">2</td><td class="num">166</td><td class="num">0.8%</td>
         <td>Numbers, flags, operand schemas and source ordering</td>
       </tr>
@@ -191,17 +191,17 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
       <tr>
         <td>4. Generated C dispatch includes (<code>vm/gen/*</code>)</td>
         <td class="num">11</td><td class="num">5,750</td><td class="num">26.2%</td>
-        <td>Emitted by <code>genereer.cfp</code>: <code>musttail</code> (1,862), <code>switch</code> (1,700), <code>goto</code> (1,696) &amp; tables (492)</td>
+        <td>Emitted by <code>generate.cfp</code>: <code>musttail</code> (1,862), <code>switch</code> (1,700), <code>goto</code> (1,696) &amp; tables (492)</td>
       </tr>
       <tr>
         <td>5. Compiled bytecode &amp; binaries in <code>vm/</code></td>
         <td class="num">3</td><td class="num">7,974</td><td class="num">36.3%</td>
-        <td><code>genereer.jmvm</code> (6,894 lines bytecode) plus raw line counts of binaries <code>tools/genvm</code> (812) and <code>genereer.jvb</code> (268)</td>
+        <td><code>generate.jmvm</code> (6,894 lines bytecode) plus raw line counts of binaries <code>tools/genvm</code> (812) and <code>generate.jvb</code> (268)</td>
       </tr>
       <tr>
         <td>6. Sapl generator &amp; tooling</td>
         <td class="num">8</td><td class="num">1,429</td><td class="num">6.5%</td>
-        <td><code>genereer.cfp</code> (599 lines Sapl), Python/shell verification tools (587), docs (227), <code>toets_namen.cpp</code> (25)</td>
+        <td><code>generate.cfp</code> (599 lines Sapl), Python/shell verification tools (587), docs (227), <code>check_names.cpp</code> (25)</td>
       </tr>
       <tr class="total">
         <td>Total across <code>vm/</code></td>
@@ -315,10 +315,11 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
 
   <div class="callout ok">
     <strong>Single source of truth for three engines:</strong> All 45 active regular opcodes, 7 superinstructions,
-    1 deprecated ABI slot (<code>FDIV</code>) and 39 <code>_AUX</code> primitives live in <code>vm/instructies.tab</code>
-    (142 lines). A 599-line Sapl program (<code>vm/genereer.cfp</code>) compiles those bodies together with
+    1 deprecated ABI slot (<code>FDIV</code>) and 39 <code>_AUX</code> primitives live in <code>vm/instructions.tab</code>
+    (142 lines). A 599-line Sapl program (<code>vm/generate.cfp</code>) compiles those bodies together with
     <code>vm/instr/*.c</code> into all three dispatch loops in <code>vm/gen/</code>, plus the matching
-    assembler/linker tables in Sapl.
+    assembler/linker tables in Sapl (and <code>toolchain/tools/gen_vm_tables.py</code> keeps Toolchain v2&rsquo;s
+    <code>vm_tables.spp</code> in sync).
   </div>
 
   <h2>5. In the browser: the JMVM against Clean&rsquo;s ABC interpreter (16 Nov)</h2>
@@ -351,8 +352,9 @@ footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
   </div>
 
   <footer>
-    Measured on the repository state of 16 November 2026. Sources: <code>docs/2026-11-16_uitsplitsing_regels_code_vm_en_sapl.md</code>,
-    <code>vm/instructies.tab</code>, <code>vm/vm.cpp</code>, and <code>docs/performance_bevindingen.md</code>.
+    Measured on the repository state of 16 November 2026 (file names updated to their English equivalents: <code>vm/instructions.tab</code>,
+    <code>vm/generate.cfp</code>, <code>check_names.cpp</code>). Sources: <code>docs/2026-11-16_uitsplitsing_regels_code_vm_en_sapl.md</code>,
+    <code>vm/instructions.tab</code>, <code>vm/vm.cpp</code>, and <code>docs/performance_bevindingen.md</code>.
   </footer>
 </div>
 
