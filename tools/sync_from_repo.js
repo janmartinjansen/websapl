@@ -303,6 +303,7 @@ const ENTRIES = [
   { src: "docs/2026-11-11_sapl2c_native_factsheet.html", dst: "factsheets/sapl2c_native_factsheet.html" },
   { src: "docs/2026-11-13_superseded_experiments_factsheet.html", dst: "factsheets/superseded_experiments_factsheet.html" },
   { src: "docs/2026-11-13_toolchain_factsheet.html", dst: "factsheets/toolchain_factsheet.html" },
+  { src: "docs/2026-12-08_toolchain_v2_factsheet.html", dst: "factsheets/toolchain_v2_factsheet.html" },
   { src: "docs/2026-11-13_retag_format_factsheet.html", dst: "factsheets/retag_format_factsheet.html" },
   { src: "docs/2026-11-13_sapl2c_translation_factsheet.html", dst: "factsheets/sapl2c_translation_factsheet.html" },
   { src: "docs/2026-11-27_retag2wasm_factsheet.html", dst: "factsheets/retag2wasm_factsheet.html" },

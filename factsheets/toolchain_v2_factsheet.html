@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Toolchain v2 — Modular Sapl+ Compiler Architecture, Components &amp; Legacy Mapping</title>
+<meta name="description" content="Complete technical overview of JMVM Toolchain v2 (toolchain/): single-parse Sapl+ frontend, binary Retag IR, unified core compiler, typed Low-IR C/Wasm backends, REPL session libraries, self-hosting bootstrap, and mapping to legacy tools.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Sans:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<script>
+  try {
+    const t = localStorage.getItem("websapl_theme");
+    if (t) document.documentElement.setAttribute("data-theme", t);
+  } catch (_) {}
+</script>
+<style>
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --fg: #1b2230;
+  --muted: #5a6475;
+  --line: #d9dee6;
+  --accent: #1f5f8b;
+  --accent-soft: #e3eef6;
+  --warn: #9a5b00;
+  --warn-soft: #fbf0de;
+  --ok: #2c6b45;
+  --ok-soft: #e3f2e8;
+  --purple: #6d28d9;
+  --purple-soft: #f3e8ff;
+  --f-display: "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif;
+  --f-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12161d;
+    --surface: #1a2029;
+    --fg: #e4e8ee;
+    --muted: #9aa5b6;
+    --line: #2d3542;
+    --accent: #7db7e0;
+    --accent-soft: #1d3346;
+    --warn: #e7b25c;
+    --warn-soft: #3a2c14;
+    --ok: #7fcf9c;
+    --ok-soft: #173025;
+    --purple: #c084fc;
+    --purple-soft: #2e1d47;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12161d;
+  --surface: #1a2029;
+  --fg: #e4e8ee;
+  --muted: #9aa5b6;
+  --line: #2d3542;
+  --accent: #7db7e0;
+  --accent-soft: #1d3346;
+  --warn: #e7b25c;
+  --warn-soft: #3a2c14;
+  --ok: #7fcf9c;
+  --ok-soft: #173025;
+  --purple: #c084fc;
+  --purple-soft: #2e1d47;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15.5px/1.62 var(--f-body);
+}
+.wrap { max-width: 1020px; margin: 0 auto; padding: 32px 20px 64px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; font-size: 14px; }
+.topbar a { color: var(--muted); text-decoration: none; }
+.topbar a:hover { color: var(--accent); }
+.theme-btn {
+  background: var(--surface); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 11px; font: 13px var(--f-body); cursor: pointer;
+}
+header { border-bottom: 2px solid var(--line); padding-bottom: 18px; margin-bottom: 28px; }
+.eyebrow {
+  font: 600 12px/1.2 var(--f-mono); text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--accent); margin-bottom: 8px;
+}
+h1 { font: 700 32px/1.15 var(--f-display); margin: 0 0 10px; letter-spacing: -0.01em; }
+.lead { color: var(--muted); font-size: 16.5px; margin: 0; max-width: 78ch; }
+h2 { font: 700 22px/1.25 var(--f-display); margin: 38px 0 12px; }
+h3 { font: 600 16.5px/1.3 var(--f-display); margin: 0 0 8px; }
+p { margin: 0 0 12px; }
+ul { margin: 6px 0 14px; padding-left: 20px; }
+li { margin: 4px 0; }
+code { font-family: var(--f-mono); font-size: 0.87em; background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; }
+a { color: var(--accent); }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 14px 0; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
+@media (max-width: 820px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .grid-2 { grid-template-columns: 1fr; } }
+.stat {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px;
+}
+.stat .num { font: 700 24px/1.1 var(--f-display); color: var(--accent); margin-bottom: 4px; }
+.stat .lbl { font-size: 13px; color: var(--muted); line-height: 1.35; }
+.card {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 18px 20px; margin: 14px 0;
+}
+.card.accent { border-left: 4px solid var(--accent); }
+.card.warn { border-left: 4px solid var(--warn); }
+.card.ok { border-left: 4px solid var(--ok); }
+.card.purple { border-left: 4px solid var(--purple); }
+pre {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 12px 14px; overflow-x: auto; font: 12.5px/1.5 var(--f-mono); margin: 10px 0;
+}
+.callout {
+  background: var(--accent-soft); border-left: 3px solid var(--accent);
+  padding: 12px 15px; border-radius: 0 8px 8px 0; margin: 16px 0; font-size: 14.5px;
+}
+.diagram {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px; margin: 16px 0; overflow-x: auto;
+}
+.diagram svg { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.diagram-cap { font-size: 13px; color: var(--muted); text-align: center; margin-top: 10px; }
+table {
+  width: 100%; border-collapse: collapse; margin: 16px 0; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px; overflow: hidden; font-size: 14px;
+}
+th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { background: var(--accent-soft); font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+.num-col { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--f-mono); font-size: 13px; }
+footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="index.html">&larr; All factsheets</a>
+    <button class="theme-btn" id="themeBtn" type="button">Theme</button>
+  </div>
+
+  <header>
+    <div class="eyebrow">Architecture &amp; Reference &middot; Toolchain v2</div>
+    <h1>Toolchain v2: Modular Sapl+ Compiler Suite</h1>
+    <p class="lead">
+      A clean, English-only, self-hosting compiler toolchain in <code>toolchain/</code> built in complete isolation from legacy tools.
+      It replaces stringly-typed IRs, repeated text round-trips, and 7 separate legacy binaries with typed in-memory ADTs, binary Retag (<code>.rtb</code>), and 4 modular <code>.jvb</code> programs driven by <code>saplc</code>.
+    </p>
+  </header>
+
+  <div class="grid-4">
+    <div class="stat">
+      <div class="num">4 binaries</div>
+      <div class="lbl"><code>spp_frontend.jvb</code>, <code>core.jvb</code>, <code>codegen.jvb</code>, <code>rtb_tool.jvb</code> (down from 7 legacy tools)</div>
+    </div>
+    <div class="stat">
+      <div class="num">1.3x&ndash;3.1x</div>
+      <div class="lbl">Compile-time speedup vs. legacy tools across frontend, Core&rarr;JVB, and Low-IR&rarr;Wasm</div>
+    </div>
+    <div class="stat">
+      <div class="num">17,630 lines</div>
+      <div class="lbl">Clean Sapl+ (<code>.spp</code>), CLI driver, build &amp; generator scripts across <code>toolchain/</code></div>
+    </div>
+    <div class="stat">
+      <div class="num">4-byte safe</div>
+      <div class="lbl">Every built <code>.jvb</code> is verified 32-bit literal safe for WebSapl browser execution</div>
+    </div>
+  </div>
+
+  <h2>1. Why Toolchain v2 Was Built</h2>
+  <p>
+    An end-to-end audit of the legacy toolchain (<code>preprocess/</code>, <code>sapl_compiler/</code>, <code>experiments/sapl2c/</code>) identified four structural bottlenecks caused by incremental growth:
+  </p>
+  <ul>
+    <li><strong>Stringly-typed IR seams:</strong> Legacy <code>sapl2c.cfp</code> encoded expressions as raw C syntax strings, forcing <code>sapl2wasm.cfp</code> to embed a 150-line C lexer and parser just to reconstruct an AST. Similarly, <code>stage5_codegen.cfp</code> emitted formatted instruction strings that <code>jvb_asm.cfp</code> had to re-tokenize and hash.</li>
+    <li><strong>Repeated text round-trips:</strong> Compiling <code>.spp</code> ran <code>preprocess/driver</code> (lex + parse) and then <code>preprocess/typecheck</code> (lex + parse the exact same file a second time). <code>retag_opt</code>, <code>sapl2c</code>, and <code>sapl2wasm</code> repeatedly serialized and re-parsed <code>.retag.txt</code>, and <code>eqrewrite</code> injected reflection-based <code>__deepEq</code> into hot integer/char comparisons without type information.</li>
+    <li><strong>Container &amp; helper duplication:</strong> Plain <code>.cfp</code> lacked namespaces, so every compiler file carried its own prefixed AVL/BST/Opt and string-mangling copy.</li>
+    <li><strong>Positional stdin protocols:</strong> VM programs had no <code>argv</code> access, requiring fragile multi-line stdin protocols and noisy <code>res: ...</code> output.</li>
+  </ul>
+
+  <h2>2. End-to-End Compilation Pipeline</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 960 360" width="960" height="360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Toolchain v2 end-to-end compilation pipeline from .hs, .spp, .cfp, and .rtb inputs to VM, C, native, and WebAssembly targets">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)"/>
+        </marker>
+        <marker id="arr-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+        </marker>
+      </defs>
+
+      <!-- Inputs -->
+      <rect x="20" y="25" width="130" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="85" y="45" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">.hs</text>
+      <text x="85" y="61" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Haskell-lite</text>
+
+      <rect x="20" y="95" width="130" height="44" rx="8" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.8"/>
+      <text x="85" y="115" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">.spp</text>
+      <text x="85" y="131" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Sapl+ source</text>
+
+      <rect x="20" y="175" width="130" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="85" y="195" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">.cfp</text>
+      <text x="85" y="211" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Core Sapl</text>
+
+      <rect x="20" y="265" width="130" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="85" y="285" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">.rtb / .retag</text>
+      <text x="85" y="301" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Retag IR</text>
+
+      <!-- hs_adapter -->
+      <rect x="195" y="25" width="130" height="44" rx="8" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.5"/>
+      <text x="260" y="44" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">hs_adapter.sh</text>
+      <text x="260" y="60" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">wraps hs2spp</text>
+
+      <!-- spp_frontend.jvb -->
+      <rect x="195" y="95" width="165" height="62" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8"/>
+      <text x="277" y="116" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">spp_frontend.jvb</text>
+      <text x="277" y="133" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Single-parse + HM typecheck</text>
+      <text x="277" y="148" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">+ type-directed == desugar</text>
+
+      <!-- LSP check -->
+      <rect x="405" y="25" width="155" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="482" y="44" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">lsp_check.py</text>
+      <text x="482" y="60" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">JSON diagnostics &amp; types</text>
+
+      <!-- core.jvb -->
+      <rect x="405" y="145" width="175" height="78" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.8"/>
+      <text x="492" y="168" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">core.jvb</text>
+      <text x="492" y="185" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Strictness, lifting, retag</text>
+      <text x="492" y="200" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">In-memory --opt &amp; --link</text>
+      <text x="492" y="215" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">VmInstr &rarr; .jvb / .jmvm / .rtb</text>
+
+      <!-- rtb_tool.jvb -->
+      <rect x="205" y="265" width="145" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="277" y="284" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">rtb_tool.jvb</text>
+      <text x="277" y="300" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">.rtb &harr; .retag.txt</text>
+
+      <!-- codegen.jvb -->
+      <rect x="405" y="260" width="175" height="62" rx="8" fill="var(--purple-soft)" stroke="var(--purple)" stroke-width="1.8"/>
+      <text x="492" y="281" text-anchor="middle" font-family="var(--f-mono)" font-size="13" font-weight="600" fill="var(--fg)">codegen.jvb</text>
+      <text x="492" y="298" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">Low-IR + return-kind + liveness</text>
+      <text x="492" y="313" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">emit_c &amp; emit_wasm</text>
+
+      <!-- Outputs -->
+      <rect x="640" y="95" width="140" height="46" rx="8" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.5"/>
+      <text x="710" y="115" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">.jvb / .jmvm</text>
+      <text x="710" y="131" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">runfast-big / WebSapl</text>
+
+      <rect x="640" y="160" width="140" height="46" rx="8" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.5"/>
+      <text x="710" y="180" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">REPL chunks</text>
+      <text x="710" y="196" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">defs, typedefs, chunk-jvb</text>
+
+      <rect x="640" y="232" width="140" height="44" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="710" y="251" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">.c (rt.h)</text>
+      <text x="710" y="267" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">clang / zig cc (-O2)</text>
+
+      <rect x="815" y="232" width="125" height="44" rx="8" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.5"/>
+      <text x="877" y="251" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">Native binary</text>
+      <text x="877" y="267" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">musttail C runtime</text>
+
+      <rect x="640" y="294" width="140" height="44" rx="8" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.5"/>
+      <text x="710" y="313" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">.wasm + .json</text>
+      <text x="710" y="329" text-anchor="middle" font-family="var(--f-body)" font-size="11" fill="var(--muted)">mk / mt / tramp / mod</text>
+
+      <!-- Arrows -->
+      <path d="M 150 47 L 195 47" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 260 69 L 260 95" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 150 117 L 195 117" stroke="var(--accent)" stroke-width="1.8" fill="none" marker-end="url(#arr-acc)"/>
+      <path d="M 360 108 L 405 52" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 360 128 L 405 162" stroke="var(--accent)" stroke-width="1.8" fill="none" marker-end="url(#arr-acc)"/>
+      <path d="M 150 197 L 405 197" stroke="var(--accent)" stroke-width="1.8" fill="none" marker-end="url(#arr-acc)"/>
+      <path d="M 150 287 L 205 287" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 350 287 L 405 287" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 350 278 L 405 208" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 492 223 L 492 260" stroke="var(--accent)" stroke-width="1.8" fill="none" marker-end="url(#arr-acc)"/>
+      <text x="500" y="246" font-family="var(--f-mono)" font-size="11" fill="var(--accent)">.rtb</text>
+
+      <path d="M 580 164 L 640 122" stroke="var(--accent)" stroke-width="1.8" fill="none" marker-end="url(#arr-acc)"/>
+      <path d="M 580 183 L 640 183" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 580 280 L 640 256" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 780 254 L 815 254" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+      <path d="M 580 302 L 640 315" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+    </svg>
+    <div class="diagram-cap">Figure 1: Unified compilation pipeline orchestrated by <code>toolchain/saplc</code>.</div>
+  </div>
+
+  <h2>3. Component-by-Component Reference</h2>
+
+  <h3>A. Unified CLI Driver (<code>toolchain/saplc</code>)</h3>
+  <p>
+    <code>toolchain/saplc</code> (588 lines) is the single user-facing driver supporting <code>.cfp</code>, <code>.spp</code>, <code>.hs</code>, <code>.rtb</code>, and <code>.retag</code>/<code>.retag.txt</code> inputs.
+    It automatically bootstraps <code>toolchain/build/</code> from <code>toolchain/seed/</code> if stale, supports <code>--opt</code> / <code>--opt-all</code>, <code>--no-strict</code>, <code>--no-typecheck</code>, <code>--strict-types</code>, <code>--entry=auto|start|main|legacy</code>, <code>--run</code>, <code>--stats</code>, and forwards program arguments after <code>--</code> via <code>syscall 10</code> (<code>sysArg</code>).
+    Native builds (<code>--target=native</code>) compile generated C with <code>clang</code> or <code>zig cc</code> (including cross-compilation via <code>--zig=&lt;triple&gt;</code>) because <code>emit_c</code> relies on guaranteed tail calls (<code>musttail</code>).
+  </p>
+
+  <h3>B. Common Foundation (<code>toolchain/common/</code>)</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h3><code>containers.spp</code> <small>(278 lines)</small></h3>
+      <p>Shared balanced AVL maps (<code>StrMap</code>, <code>CharsMap</code>), binary-trie <code>IntMap</code>, <code>Opt</code>, and list helpers—eliminating the duplicated containers copied into every legacy <code>.cfp</code> compiler file.</p>
+    </div>
+    <div class="card">
+      <h3><code>text.spp</code> &amp; <code>cli.spp</code> <small>(180 + 31 lines)</small></h3>
+      <p><code>text.spp</code> provides the chunk-list <code>Buf</code> string builder, symbol mangling, escaping, and LEB128 encoders. <code>cli.spp</code> (<code>TcCli</code>) wraps <code>sysArg</code> (<code>syscall 10</code>) argument parsing.</p>
+    </div>
+  </div>
+
+  <h3>C. Retag IR &amp; Binary Format (<code>toolchain/ir/</code>)</h3>
+  <table>
+    <thead>
+      <tr><th>File</th><th class="num-col">Lines</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>retag_ast.spp</code></td><td class="num-col">94</td><td>Canonical Retag AST plus optional RTB2 metadata (<code>extArities</code> and primitive <code>kindHints</code>).</td></tr>
+      <tr><td><code>rtb_read.spp</code> / <code>rtb_write.spp</code></td><td class="num-col">230 / 177</td><td>Binary Retag (<code>RTB1</code> v1 + v2) reader and writer, eliminating text round-trips between compiler and backends.</td></tr>
+      <tr><td><code>retag_text.spp</code></td><td class="num-col">612</td><td>Human-readable <code>.retag.txt</code> parser and pretty-printer for debugging and interop.</td></tr>
+      <tr><td><code>retag_opt.spp</code></td><td class="num-col">835</td><td>Consolidated 5-pass in-memory Retag optimizer (<code>--opt</code>, <code>--opt-all</code>).</td></tr>
+      <tr><td><code>rtb_tool.spp</code></td><td class="num-col">90</td><td>Standalone CLI/stdin utility (<code>encode</code> | <code>decode</code> | <code>roundtrip</code>) compiled to <code>rtb_tool.jvb</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>D. Single-Parse Sapl+ Frontend (<code>toolchain/frontend/</code>)</h3>
+  <p>
+    Merges legacy <code>preprocess/driver</code> and <code>preprocess/typecheck</code> so every <code>.spp</code> file is lexed and parsed <strong>once</strong>.
+    Running Hindley-Milner type inference before desugaring enables <strong>type-directed <code>==</code>/<code>!=</code> lowering</strong>: raw VM <code>==</code> is kept for <code>Num</code>/<code>Char</code>/<code>Bool</code>/<code>Float</code>, <code>strEqual</code> is emitted for <code>Str</code>, and <code>__deepEq</code> is emitted only for polymorphic/ADT comparisons.
+  </p>
+  <table>
+    <thead>
+      <tr><th>File</th><th class="num-col">Lines</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>spp_ast.spp</code>, <code>spp_lex.spp</code>, <code>spp_parse.spp</code></td><td class="num-col">294 / 333 / 1,701</td><td>Sapl+ AST, lexer, and single-pass parser.</td></tr>
+      <tr><td><code>spp_modules.spp</code></td><td class="num-col">531</td><td>Module resolution and <code>.cfp</code> import provenance tracking (skips <code>__deepEq</code> on plain <code>.cfp</code> imports).</td></tr>
+      <tr><td><code>spp_typecheck.spp</code></td><td class="num-col">1,002</td><td>Hindley-Milner type inference, diagnostics, and signature reporting (powers <code>--mode=check-only</code> &amp; <code>lsp_check.py</code>).</td></tr>
+      <tr><td><code>spp_desugar.spp</code></td><td class="num-col">1,058</td><td>Type-directed lowering, pattern compilation, lambda/let lifting with readable helper names (<code>&lt;fn&gt;__letN</code>), and plain <code>.cfp</code> emission.</td></tr>
+      <tr><td><code>spp_frontend_lib.spp</code> / <code>spp_frontend.spp</code> / <code>spp_frontend_boot.spp</code></td><td class="num-col">68 / 66 / 18</td><td>Shared frontend library, CLI binary entrypoint (<code>sysArg</code> + 0-arg legacy stdin fallback), and no-<code>sysArg</code> GHC bootstrap entrypoint.</td></tr>
+      <tr><td><code>session_lib.spp</code> / <code>session_tc.spp</code></td><td class="num-col">134 / 161</td><td>In-process session parsing/desugaring (<code>ModInfo</code> cache) and incremental typechecking against accumulated schemes for <code>mini_repl.spp</code>.</td></tr>
+      <tr><td><code>hs_adapter.sh</code></td><td class="num-col">&mdash;</td><td>Shell adapter wrapping <code>haskell_lite/hs2spp</code> so <code>.hs</code> inputs enter the v2 pipeline cleanly.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>E. Core Compiler &amp; Structured Bytecode IR (<code>toolchain/compiler/</code>)</h3>
+  <p>
+    Consolidates <code>saplcomp</code>, <code>saplcomp_module</code>, <code>retagcomp</code>, <code>retagopt</code>, <code>retaglink</code>, and <code>jmvm2jvb</code> into <code>core.jvb</code>, replacing string-encoded VM instructions with the structured <code>VmInstr</code> ADT and <code>CharsMap</code> lexical scopes.
+  </p>
+  <table>
+    <thead>
+      <tr><th>File</th><th class="num-col">Lines</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>vm_tables.spp</code></td><td class="num-col">228</td><td>Generated opcode, aux, float-op, and syscall tables synced from <code>vm/instructions.tab</code> via <code>gen_vm_tables.py</code>.</td></tr>
+      <tr><td><code>vm_ir.spp</code></td><td class="num-col">99</td><td>Structured <code>VmInstr</code> bytecode IR ADT.</td></tr>
+      <tr><td><code>vm_codegen.spp</code></td><td class="num-col">811</td><td>Unified whole-program and incremental chunk VM codegen over <code>VmInstr</code> and <code>CharsMap</code> scopes (fixing quadratic <code>let</code> lookup).</td></tr>
+      <tr><td><code>vm_jvb.spp</code> / <code>vm_text.spp</code></td><td class="num-col">346 / 171</td><td>Direct 32-bit-safe <code>.jvb</code> binary encoder (no mnemonic tokenization/hashing) and <code>.jmvm</code> text printer.</td></tr>
+      <tr><td><code>core_parse.spp</code> / <code>core_passes.spp</code></td><td class="num-col">903 / 943</td><td><code>.cfp</code> parser plus strictness inference, boolean lowering, lambda/let lifting, and retag passes.</td></tr>
+      <tr><td><code>core_lib.spp</code> / <code>core.spp</code> / <code>core_boot.spp</code></td><td class="num-col">260 / 92 / 19</td><td>Unified compiler library (<code>--opt</code>, <code>--link</code>, <code>start</code> <code>print 5</code> / <code>main</code> <code>print 6</code>), CLI entrypoint, and Stage-1 bootstrap entrypoint.</td></tr>
+      <tr><td><code>chunk_lib.spp</code></td><td class="num-col">50</td><td>In-process chunk compiler returning <code>.jvb</code> bytes for stateful callers like <code>mini_repl.spp</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>F. Typed Lowering IR &amp; C/Wasm Backends (<code>toolchain/backend/</code>)</h3>
+  <table>
+    <thead>
+      <tr><th>File</th><th class="num-col">Lines</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>low_ir.spp</code></td><td class="num-col">1,406</td><td>Structured <code>LowExpr</code> / <code>AllocPrim</code> / <code>NodeAdm</code> / <code>LowStm</code> IR (zero C syntax strings), worklist return-kind analysis, backward liveness, and heap-check coalescing.</td></tr>
+      <tr><td><code>emit_c.spp</code></td><td class="num-col">706</td><td>Clean structural C emitter targeting <code>experiments/sapl2c/rt.h</code>.</td></tr>
+      <tr><td><code>emit_wasm.spp</code></td><td class="num-col">1,907</td><td>Direct binary WebAssembly emitter supporting <code>mk</code>, <code>mt</code> (CPS), Safari trampolines (<code>-tr</code>), and incremental <code>R2W_INCR</code> modules (<code>-mod</code>).</td></tr>
+      <tr><td><code>codegen.spp</code></td><td class="num-col">132</td><td>CLI entrypoint (<code>sysArg</code> + legacy stdin fallback) compiled to <code>codegen.jvb</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4. Internal Module Dependency Graph</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 960 450" width="960" height="450" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Internal module import dependencies across common, ir, frontend, compiler, and backend">
+      <defs>
+        <marker id="dep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)"/>
+        </marker>
+      </defs>
+
+      <!-- Layer 1: common -->
+      <rect x="20" y="370" width="920" height="64" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2"/>
+      <text x="36" y="392" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--accent)">common/</text>
+      <rect x="130" y="382" width="190" height="38" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+      <text x="225" y="406" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">containers.spp</text>
+      <rect x="365" y="382" width="190" height="38" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+      <text x="460" y="406" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">text.spp</text>
+      <rect x="600" y="382" width="190" height="38" rx="6" fill="var(--surface)" stroke="var(--line)"/>
+      <text x="695" y="406" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">cli.spp</text>
+      <path d="M 365 401 L 320 401" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+      <path d="M 600 401 L 555 401" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+
+      <!-- Layer 2: ir -->
+      <rect x="20" y="265" width="920" height="82" rx="10" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="36" y="287" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--fg)">ir/</text>
+      <rect x="130" y="288" width="150" height="42" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="205" y="313" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">retag_ast.spp</text>
+      <rect x="315" y="288" width="175" height="42" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="402" y="313" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">rtb_read / rtb_write</text>
+      <rect x="520" y="288" width="175" height="42" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="607" y="313" text-anchor="middle" font-family="var(--f-mono)" font-size="12" fill="var(--fg)">retag_text / retag_opt</text>
+      <rect x="725" y="288" width="190" height="42" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+      <text x="820" y="313" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">rtb_tool.spp (.jvb)</text>
+
+      <path d="M 315 309 L 280 309" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+      <path d="M 520 309 L 490 309" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+      <path d="M 725 309 L 695 309" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+      <path d="M 205 330 L 220 370" stroke="var(--muted)" stroke-width="1.3" fill="none" marker-end="url(#dep)"/>
+
+      <!-- Layer 3: frontend, compiler, backend -->
+      <!-- frontend -->
+      <rect x="20" y="20" width="290" height="225" rx="10" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+      <text x="36" y="42" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--accent)">frontend/</text>
+      <rect x="36" y="54" width="258" height="36" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+      <text x="165" y="76" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" font-weight="600" fill="var(--fg)">spp_frontend.spp (.jvb) / _boot</text>
+      <rect x="36" y="100" width="258" height="34" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="165" y="121" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" fill="var(--fg)">spp_frontend_lib.spp</text>
+      <rect x="36" y="144" width="258" height="44" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="165" y="163" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--fg)">spp_ast &larr; spp_lex &larr; spp_parse</text>
+      <text x="165" y="179" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--muted)">spp_modules, spp_typecheck, spp_desugar</text>
+      <rect x="36" y="198" width="258" height="34" rx="6" fill="var(--warn-soft)" stroke="var(--warn)"/>
+      <text x="165" y="219" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--fg)">session_lib.spp / session_tc.spp</text>
+
+      <!-- compiler -->
+      <rect x="330" y="20" width="320" height="225" rx="10" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+      <text x="346" y="42" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--accent)">compiler/</text>
+      <rect x="346" y="54" width="288" height="36" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+      <text x="490" y="76" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" font-weight="600" fill="var(--fg)">core.spp (.jvb) / core_boot.spp</text>
+      <rect x="346" y="100" width="288" height="34" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="490" y="121" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" fill="var(--fg)">core_lib.spp</text>
+      <rect x="346" y="144" width="288" height="44" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="490" y="163" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--fg)">core_parse, core_passes</text>
+      <text x="490" y="179" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--muted)">vm_tables &larr; vm_ir &larr; vm_codegen / vm_jvb / vm_text</text>
+      <rect x="346" y="198" width="288" height="34" rx="6" fill="var(--warn-soft)" stroke="var(--warn)"/>
+      <text x="490" y="219" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--fg)">chunk_lib.spp (REPL in-process)</text>
+
+      <!-- backend -->
+      <rect x="670" y="20" width="270" height="225" rx="10" fill="var(--surface)" stroke="var(--purple)" stroke-width="1.5"/>
+      <text x="686" y="42" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--purple)">backend/</text>
+      <rect x="686" y="54" width="238" height="36" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+      <text x="805" y="76" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" font-weight="600" fill="var(--fg)">codegen.spp (.jvb)</text>
+      <rect x="686" y="106" width="238" height="42" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="805" y="131" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" fill="var(--fg)">emit_c.spp / emit_wasm.spp</text>
+      <rect x="686" y="164" width="238" height="42" rx="6" fill="var(--bg)" stroke="var(--line)"/>
+      <text x="805" y="189" text-anchor="middle" font-family="var(--f-mono)" font-size="11.5" fill="var(--fg)">low_ir.spp</text>
+
+      <!-- Cross-layer arrows -->
+      <path d="M 100 245 L 100 370" stroke="var(--muted)" stroke-width="1.4" fill="none" marker-end="url(#dep)"/>
+      <path d="M 490 245 L 490 265" stroke="var(--muted)" stroke-width="1.4" fill="none" marker-end="url(#dep)"/>
+      <path d="M 805 245 L 540 265" stroke="var(--muted)" stroke-width="1.4" fill="none" marker-end="url(#dep)"/>
+      <path d="M 420 245 L 420 370" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#dep)"/>
+      <path d="M 860 245 L 860 370" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#dep)"/>
+    </svg>
+    <div class="diagram-cap">Figure 2: Layered module import graph. Green boxes are the 4 built CLI <code>.jvb</code> programs; amber boxes are in-process REPL libraries imported by <code>mini_repl.spp</code>.</div>
+  </div>
+
+  <h2>5. How Toolchain v2 Relates to the Old Tools</h2>
+  <p>
+    All legacy directories (<code>sapl_compiler/</code>, <code>preprocess/</code>, <code>haskell_lite/</code>, <code>experiments/sapl2c/</code>, <code>websapl/</code>, <code>repl_sapl/</code>) remain untouched as the <strong>test oracle</strong>.
+    In particular, <code>core.jvb</code> is the single combined equivalent of <code>gen1</code> (<code>sapl_compiler/saplcomp.jmvm</code> and its sibling tools), while <code>mini_repl</code> retains its name and role but is now both <strong>built by</strong> and <strong>powered internally by</strong> Toolchain v2.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Domain</th><th>Legacy Tool(s)</th><th>Toolchain v2 Equivalent</th><th>Key Improvement</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CLI Driver</strong></td>
+        <td><code>./compile</code>, <code>./compile-spp</code>, <code>./compile-hs</code>, <code>./compile-retag</code>, <code>./run-sapl</code>, <code>./run-spp</code></td>
+        <td><code>toolchain/saplc</code></td>
+        <td>Single driver for all inputs/targets; supports <code>sysArg</code> (<code>-- &lt;args&gt;</code>), <code>--opt</code>, native (<code>clang</code>/<code>zig cc</code>), and Wasm.</td>
+      </tr>
+      <tr>
+        <td><strong>Sapl+ Frontend</strong></td>
+        <td><code>preprocess/driver.jvb</code> + <code>preprocess/typecheck.jvb</code> + <code>preprocess/eqrewrite.cfp</code></td>
+        <td><code>spp_frontend.jvb</code></td>
+        <td>Single lex/parse pass; type-directed <code>==</code> lowering (no <code>__deepEq</code> on primitives/strings); <code>.cfp</code> import provenance.</td>
+      </tr>
+      <tr>
+        <td><strong>Haskell-Lite</strong></td>
+        <td><code>haskell_lite/hs2spp</code></td>
+        <td><code>hs_adapter.sh</code> + <code>saplc</code></td>
+        <td>Wires <code>hs2spp</code> directly into the v2 <code>.spp</code> &rarr; VM/C/Wasm pipeline.</td>
+      </tr>
+      <tr>
+        <td><strong><code>gen1</code> Core Compiler</strong></td>
+        <td><code>sapl_compiler/saplcomp.jmvm</code> + <code>saplcomp_module</code> + <code>retagcomp</code> + <code>retagopt</code> + <code>retaglink</code></td>
+        <td><code>core.jvb</code></td>
+        <td>Consolidates 5 legacy binaries into 1; in-memory <code>--opt</code>; <code>CharsMap</code> scopes (fixes quadratic <code>let</code> lookup); clean <code>start</code>/<code>main</code> exit codes.</td>
+      </tr>
+      <tr>
+        <td><strong>VM Assembler</strong></td>
+        <td><code>stage5_codegen.cfp</code> + <code>jvb_asm.cfp</code> + <code>jmvm2jvb</code></td>
+        <td><code>vm_ir.spp</code> + <code>vm_codegen.spp</code> + <code>vm_jvb.spp</code></td>
+        <td>Encodes structured <code>VmInstr</code> directly to <code>.jvb</code> bytes without string formatting, tokenization, or mnemonic hashing.</td>
+      </tr>
+      <tr>
+        <td><strong>C &amp; Wasm Backends</strong></td>
+        <td><code>sapl2c.jvb</code> + <code>sapl2wasm.cfp</code> + <code>experiments/sapl2c/wasm/r2w/</code> + <code>jvbtool.wasm</code></td>
+        <td><code>codegen.jvb</code> (<code>low_ir</code>, <code>emit_c</code>, <code>emit_wasm</code>)</td>
+        <td>Replaces C syntax strings and the 150-line embedded C parser with typed <code>LowExpr</code>/<code>LowStm</code> IR and direct binary Wasm emission.</td>
+      </tr>
+      <tr>
+        <td><strong><code>mini_repl</code></strong></td>
+        <td><code>repl_sapl/mini_repl.spp</code> (with <code>preprocess/</code> + <code>sapl_compiler/</code>)</td>
+        <td><code>repl_sapl/mini_repl.spp</code> (with <code>session_lib</code>, <code>session_tc</code>, <code>chunk_lib</code>)</td>
+        <td>Still called <code>mini_repl</code>, now built with <code>saplc</code> and embedding v2's cached module/scheme/chunk libraries in-process.</td>
+      </tr>
+      <tr>
+        <td><strong>WebSapl Compat</strong></td>
+        <td><code>websapl/engine/</code> (7 binaries)</td>
+        <td><code>spp_frontend.jvb</code>, <code>core.jvb</code>, <code>codegen.jvb</code></td>
+        <td>4-byte word safe; preserves <code>jvb-legacy</code>/<code>c-legacy</code> (<code>"res: "</code>), all 8 Wasm modes, and 0-<code>sysArg</code> stdin fallback for <code>worker.js</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>6. Bootstrapping &amp; Fixpoint Verification</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 960 220" width="960" height="220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Toolchain v2 self-hosting seed bootstrap and GHC verification flow">
+      <defs>
+        <marker id="b-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)"/>
+        </marker>
+      </defs>
+
+      <rect x="20" y="25" width="205" height="58" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
+      <text x="122" y="48" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">toolchain/seed/</text>
+      <text x="122" y="66" text-anchor="middle" font-family="var(--f-mono)" font-size="11" fill="var(--muted)">spp_frontend.jvb, core.jvb</text>
+
+      <rect x="275" y="25" width="185" height="58" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="367" y="48" text-anchor="middle" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--fg)">Round 1 (build.sh)</text>
+      <text x="367" y="66" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--muted)">Builds all 4 .jvb from .spp</text>
+
+      <rect x="510" y="25" width="185" height="58" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="602" y="48" text-anchor="middle" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--fg)">Round 2 (build.sh)</text>
+      <text x="602" y="66" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--muted)">Round 1 rebuilds all 4 .jvb</text>
+
+      <rect x="745" y="25" width="195" height="58" rx="8" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.8"/>
+      <text x="842" y="48" text-anchor="middle" font-family="var(--f-mono)" font-size="12.5" font-weight="600" fill="var(--fg)">toolchain/build/*.jvb</text>
+      <text x="842" y="66" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--ok)">Fixpoint: R1 == R2 byte-for-byte</text>
+
+      <!-- GHC route -->
+      <rect x="20" y="132" width="240" height="58" rx="8" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.5"/>
+      <text x="140" y="155" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">GHC + saplcomp_typed.hs</text>
+      <text x="140" y="173" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--muted)">check_seed_ghc.sh</text>
+
+      <rect x="315" y="132" width="275" height="58" rx="8" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5"/>
+      <text x="452" y="155" text-anchor="middle" font-family="var(--f-mono)" font-size="12" font-weight="600" fill="var(--fg)">core_boot &rarr; spp_frontend_boot</text>
+      <text x="452" y="173" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--muted)">Stage-1 bootstrap (no sysArg)</text>
+
+      <rect x="650" y="132" width="290" height="58" rx="8" fill="var(--surface)" stroke="var(--ok)" stroke-width="1.5"/>
+      <text x="795" y="155" text-anchor="middle" font-family="var(--f-display)" font-size="13" font-weight="700" fill="var(--fg)">update_seed.sh Gate</text>
+      <text x="795" y="173" text-anchor="middle" font-family="var(--f-body)" font-size="11.5" fill="var(--muted)">Must match toolchain/build/*.jvb byte-for-byte</text>
+
+      <path d="M 225 54 L 275 54" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#b-arr)"/>
+      <path d="M 460 54 L 510 54" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#b-arr)"/>
+      <path d="M 695 54 L 745 54" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#b-arr)"/>
+
+      <path d="M 260 161 L 315 161" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#b-arr)"/>
+      <path d="M 590 161 L 650 161" stroke="var(--muted)" stroke-width="1.5" fill="none" marker-end="url(#b-arr)"/>
+      <path d="M 842 83 L 842 132" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#b-arr)"/>
+    </svg>
+    <div class="diagram-cap">Figure 3: Self-hosting fixpoint build (<code>toolchain/build.sh</code>) and independent GHC seed verification (<code>check_seed_ghc.sh</code>).</div>
+  </div>
+
+  <h2>7. Measured Performance &amp; Artifact Metrics</h2>
+  <table>
+    <thead>
+      <tr><th>Stage / Metric</th><th>Input</th><th class="num-col">Legacy</th><th class="num-col">Toolchain v2</th><th class="num-col">Speedup</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Sapl+ frontend</td><td><code>emit_wasm.spp</code></td><td class="num-col">882.1 ms</td><td class="num-col">288.4 ms</td><td class="num-col"><strong>3.06x</strong></td></tr>
+      <tr><td>Core &rarr; <code>.jvb</code></td><td><code>eval2.cfp</code></td><td class="num-col">85.9 ms</td><td class="num-col">42.8 ms</td><td class="num-col"><strong>2.00x</strong></td></tr>
+      <tr><td>Core &rarr; <code>.jvb</code></td><td><code>prolog.cfp</code></td><td class="num-col">28.0 ms</td><td class="num-col">13.4 ms</td><td class="num-col"><strong>2.09x</strong></td></tr>
+      <tr><td>Core &rarr; <code>.jvb</code></td><td><code>core_boot.flat.cfp</code></td><td class="num-col">1,504.2 ms</td><td class="num-col">679.0 ms</td><td class="num-col"><strong>2.22x</strong></td></tr>
+      <tr><td>Low-IR &rarr; <code>.wasm</code> (<code>mk</code>)</td><td><code>eval2.rtb</code></td><td class="num-col">98.2 ms</td><td class="num-col">64.6 ms</td><td class="num-col"><strong>1.52x</strong></td></tr>
+      <tr><td>Low-IR &rarr; <code>.wasm</code> (<code>mt</code>)</td><td><code>gen1.rtb</code></td><td class="num-col">830.5 ms</td><td class="num-col">635.4 ms</td><td class="num-col"><strong>1.31x</strong></td></tr>
+      <tr><td>Total compiler binary size</td><td>All WebSapl / CLI tools</td><td class="num-col">4,604,859 B (7 files)</td><td class="num-col">4,390,552 B (4 files)</td><td class="num-col"><strong>4,087,180 B</strong> w/o <code>rtb_tool</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>8. Quickstart Commands</h2>
+<pre># Build &amp; fixpoint-verify Toolchain v2 from toolchain/seed/
+bash toolchain/build.sh
+
+# Run all 6 regression &amp; oracle-parity test suites
+bash toolchain/tests/run_all.sh
+
+# Compile &amp; run .cfp / .spp / .hs on JMVM, native binary, or Wasm
+./toolchain/saplc benchmarks/fib.cfp --run
+./toolchain/saplc my_cli.spp --target=native --run -- alpha beta
+./toolchain/saplc benchmarks/eval2.cfp --opt --target=wasm -o /tmp/eval2.wasm
+./toolchain/saplc haskell_lite/tests/ok/types/g01_let_poly.hs --target=native --run
+
+# Typecheck diagnostics (JSON for editors/LSP) &amp; opcode table sync check
+python3 toolchain/tools/lsp_check.py my_module.spp
+python3 toolchain/tools/gen_vm_tables.py --check</pre>
+
+  <footer>
+    Part of the JMVM &amp; Sapl factsheet series. Maintained in <code>docs/2026-12-08_toolchain_v2_factsheet.html</code> (mirrored in <code>websapl/factsheets/toolchain_v2_factsheet.html</code>). See <code>toolchain/README.md</code> and <code>docs/2026-12-03_toolchain_v2_plan.md</code> for full design notes.
+  </footer>
+</div>
+
+<script>
+document.getElementById("themeBtn").addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") ||
+    (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try { localStorage.setItem("websapl_theme", next); } catch (_) {}
+});
+</script>
+</body>
+</html>
