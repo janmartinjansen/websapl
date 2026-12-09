@@ -26,6 +26,8 @@
   const PRESETS = [
     { id: "tiny", label: "tiny (de taal van de handleiding)", lang: "taalproto/tiny/tiny.spp", template: "fun main() = %;",
       programs: ["taalproto/tiny/progs/queens.tiny", "taalproto/tiny/progs/primes.tiny", "taalproto/tiny/progs/higher.tiny"] },
+    { id: "tiny_bnf", label: "tiny (BNF grammar)", lang: "taalproto/tiny/tiny_bnf.spp", template: "fun main() = %;",
+      programs: ["taalproto/tiny/progs/queens.tiny", "taalproto/tiny/progs/primes.tiny", "taalproto/tiny/progs/higher.tiny"] },
     { id: "calc", label: "calc (rekenmachine)", lang: "taalproto/calc/calc.spp", template: "",
       programs: [{ name: "voorbeeld.calc", text: "// operatoren, unaire min, let\nlet x = 3 * 4 in x - (2 - 1) * -x\n" },
                  { name: "macht.calc", text: "2 ^ 3 ^ 2 + -2 ^ 2\n" }] },

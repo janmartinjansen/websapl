@@ -65,5 +65,12 @@ const runJit = (jmvm, program) => TL.runJit(call, jmvm, program, null);
   // een taal zonder Lang-waarde
   const e3 = await buildLang("f x = x\n");
   check("geen taal", e3.error ? "fout" : "geen fout", "fout");
+  // een BNF-fout in tiny_bnf wordt netjes als foutmelding teruggegeven
+  const badBnf = await buildLang(web("taalproto/tiny/tiny_bnf.spp").replace("=> TFun", "=> UnknownAct"));
+  if (badBnf.error) { fail = 1; console.log(`FOUT  tiny_bnf met foute actie compileert niet: ${badBnf.error}`); }
+  else {
+    const eb = await run(badBnf.jmvm, "fun main() = 1;");
+    check("tiny_bnf foute actie", eb.ok ? "geen fout" : eb.text, "grammatica: bnf: line 2: unknown action UnknownAct");
+  }
   process.exit(fail);
 })();

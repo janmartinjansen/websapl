@@ -12,6 +12,7 @@
 // sapl_naar_lc geïmporteerd, en #import kent geen namespaces.
 
 ::gram = Gram !start rules
+       | GramErr !msg
 ::rule = Rule !name alts
        | OpRule !name !atom ops      // binaire operatoren boven niet-terminaal atom
 ::alt  = Alt syms action
@@ -67,6 +68,7 @@ tpIsSpace c = (c == 32) \/ (c == 9) \/ (c == 13)
 tpIsWord t = (strlen t > 0) /\ tpIsAlpha (strat 0 t)
 
 // alle teksten van K-symbolen en operatoren
+tpTexts (GramErr m) = []
 tpTexts (Gram st rules) = tpRuleTexts rules
 
 tpRuleTexts [] = []
@@ -192,6 +194,7 @@ tpLexSym syms cs line pos n
 // ---------------------------------------------------------------------------
 // De parser: interpreteert de grammatica
 
+tpFindRule (PEnv (GramErr m) kws) name = error m
 tpFindRule (PEnv (Gram st rules) kws) name = tpFindIn rules name
 
 tpFindIn [] name = error (strcat "grammatica: onbekende niet-terminaal " name)
@@ -340,6 +343,7 @@ tpPenv g = PEnv g (tpKeywords g)
 
 tpParse g src = tpParseToks (tpPenv g) g (tpLex (tpSymbolList g) src)
 
+tpParseToks pe (GramErr m) toks = ParseErr m
 tpParseToks pe (Gram st rules) toks
   | tpLexErr toks = ParseErr (tpLexErrMsg toks)
   | otherwise = tpParseEnd (tpParseNT pe st toks)
@@ -370,6 +374,7 @@ tpOfN x (y : ys) = strcat3 x ", " (tpOfN y ys)
 // ---------------------------------------------------------------------------
 // Controle bij het laden: onbekende niet-terminalen en directe linksrecursie
 
+tpCheck (GramErr m) = [m]
 tpCheck (Gram st rules) = append (tpCheckStart rules st) (tpCheckRules rules rules)
 
 tpCheckStart rules st

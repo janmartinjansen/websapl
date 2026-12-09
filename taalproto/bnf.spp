@@ -1,0 +1,371 @@
+#import "taalproto/taal.spp"
+
+// bnf.spp - parse EBNF/BNF grammar strings into ::gram values for taalproto.
+//
+// Example:
+//   ::act = Act !name fn
+//   myGram = bnfLines
+//     [ "prog ::= exp ;"
+//     , "exp  ::= NUM => ENum ;"
+//     ] [ Act "ENum" ENum ]
+
+::act = Act !name fn
+
+// Token kinds: 0=ident, 1=int, 2=string/terminal, 3=symbol, 4=EOF, 9=lex error
+::bnfTk = BTk !kind !text !num !line
+
+// Parser / evaluation results
+::bnfRes = BOk val rest | BErr !msg
+::bnfEval = EOk val | EErr !msg
+::bnfAct = BAct !name args !line
+::bnfArg = BAOp | BABool !b | BANum !n | BAStr !s | BAName !name
+
+// Public entry points
+bnfLines lines acts = bnfGram (bnfJoinLines lines) acts
+
+bnfJoinLines [] = ""
+bnfJoinLines [l] = l
+bnfJoinLines (l : ls) = strcat3 l "\n" (bnfJoinLines ls)
+
+bnfGram src acts = bnfFromToks acts (bnfLex src)
+
+bnfFromToks acts toks
+  | bnfHasLexErr toks = GramErr (bnfLexErrMsg toks)
+  | otherwise = bnfFinish (bnfParseRules acts toks)
+
+bnfFinish (BErr m) = GramErr m
+bnfFinish (BOk rules rest) = bnfMakeGram rules
+
+bnfMakeGram [] = GramErr "bnf: line 1: expected a rule"
+bnfMakeGram (r : rs) = Gram (tpRuleName r) (r : rs)
+
+// ---------------------------------------------------------------------------
+// Lexer
+
+bnfIsIdCh c = tpIsAlpha c \/ tpIsDigit c
+
+bnfLex src = bnfLexGo (str2list src) 1
+
+bnfLexGo [] line = [BTk 4 "end of input" 0 line]
+bnfLexGo (c : cs) line
+  | c == 10 = bnfLexGo cs (line + 1)
+  | tpIsSpace c = bnfLexGo cs line
+  | (c == '/') /\ tpStartsSlash cs = bnfLexGo (tpSkipLine cs) line
+  | tpIsAlpha c = bnfLexWord (c : cs) line
+  | tpIsDigit c = bnfLexNum (c : cs) line
+  | (c == 34) \/ (c == 39) = bnfLexStr c cs line
+  | otherwise = bnfLexSym c cs line
+
+bnfLexWord cs line =
+  BTk 0 (list2str (tpTakeW bnfIsIdCh cs)) 0 line : bnfLexGo (tpDropW bnfIsIdCh cs) line
+
+bnfLexNum cs line =
+  BTk 1 (list2str (tpTakeW tpIsDigit cs)) (tpDigits 0 (tpTakeW tpIsDigit cs)) line
+  : bnfLexGo (tpDropW tpIsDigit cs) line
+
+bnfLexStr q cs line =
+  bnfLexStrRest (bnfTakeNot q cs) (bnfDropNot q cs) line
+
+bnfTakeNot q [] = []
+bnfTakeNot q (c : cs)
+  | c == q = []
+  | otherwise = c : bnfTakeNot q cs
+
+bnfDropNot q [] = []
+bnfDropNot q (c : cs)
+  | c == q = c : cs
+  | otherwise = bnfDropNot q cs
+
+bnfLexStrRest inh [] line = [BTk 9 "unterminated string" 0 line]
+bnfLexStrRest inh rest line =
+  BTk 2 (list2str inh) 0 line : bnfLexGo (tpDrop1 rest) (line + tpTelNl inh)
+
+bnfLexSym c cs line
+  | c == ':' = bnfLexColon cs line
+  | c == '=' = bnfLexEq cs line
+  | c == '$' = bnfLexDollar cs line
+  | bnfIsSingleSym c = BTk 3 (list2str [c]) 0 line : bnfLexGo cs line
+  | otherwise = [BTk 9 (strcat "unexpected character " (list2str [c])) 0 line]
+
+bnfLexColon (c1 : cs1) line
+  | c1 == ':' = bnfLexColon2 cs1 line
+bnfLexColon cs line = BTk 3 ":" 0 line : bnfLexGo cs line
+
+bnfLexColon2 (c2 : cs2) line
+  | c2 == '=' = BTk 3 "::=" 0 line : bnfLexGo cs2 line
+bnfLexColon2 cs line = [BTk 9 "expected '=' after '::'" 0 line]
+
+bnfLexEq (c1 : cs1) line
+  | c1 == '>' = BTk 3 "=>" 0 line : bnfLexGo cs1 line
+bnfLexEq cs line = [BTk 9 "unexpected character =" 0 line]
+
+bnfLexDollar (c1 : cs1) line
+  | c1 == 'o' = bnfLexDollar2 cs1 line
+bnfLexDollar cs line = [BTk 9 "unexpected character $" 0 line]
+
+bnfLexDollar2 (c2 : cs2) line
+  | c2 == 'p' = BTk 3 "$op" 0 line : bnfLexGo cs2 line
+bnfLexDollar2 cs line = [BTk 9 "unexpected character $" 0 line]
+
+bnfIsSingleSym c =
+  (c == '|') \/ (c == ';') \/ (c == '*') \/ (c == '+') \/ (c == '?')
+  \/ (c == '(') \/ (c == ')') \/ (c == '{') \/ (c == '}') \/ (c == ',') \/ (c == ':')
+
+bnfHasLexErr [] = False
+bnfHasLexErr (BTk k t n l : r)
+  | k == 9 = True
+  | otherwise = bnfHasLexErr r
+
+bnfLexErrMsg (BTk k t n l : r)
+  | k == 9 = bnfErrMsg l t
+  | otherwise = bnfLexErrMsg r
+
+bnfErrMsg line msg = strcat3 "bnf: line " (list2str (itoa line)) (strcat ": " msg)
+
+bnfShowTk (BTk 4 t n l) = t
+bnfShowTk (BTk 2 t n l) = strcat3 "'" t "'"
+bnfShowTk (BTk k t n l) = strcat3 "'" t "'"
+
+bnfTkLine (BTk k t n l) = l
+
+// ---------------------------------------------------------------------------
+// Parser
+
+bnfParseRules acts (BTk 4 t n l : r) = BOk [] (BTk 4 t n l : r)
+bnfParseRules acts toks = bnfBind (bnfParseRule acts toks) (\rule r ->
+  bnfBind (bnfParseRules acts r) (\rules r2 -> BOk (rule : rules) r2))
+
+bnfBind (BErr m) k = BErr m
+bnfBind (BOk v r) k = k v r
+
+bnfParseRule acts (BTk 0 name n l : r) =
+  bnfBind (bnfExpectSym "::=" r) (\x r1 -> bnfParseRuleBody acts name r1)
+bnfParseRule acts (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected rule name, got " (bnfShowTk tk)))
+
+bnfParseRuleBody acts name (BTk 0 t n l : r)
+  | strEqual t "precedence" = bnfParseOpRule acts name r
+bnfParseRuleBody acts name toks =
+  bnfBind (bnfParseAlts acts toks) (\alts r ->
+    bnfBind (bnfExpectSym ";" r) (\x r2 -> BOk (Rule name alts) r2))
+
+bnfExpectSym sym (BTk 3 t n l : r)
+  | strEqual t sym = BOk t r
+bnfExpectSym sym (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat3 "expected '" sym (strcat "', got " (bnfShowTk tk))))
+
+bnfExpectId (BTk 0 t n l : r) = BOk t r
+bnfExpectId (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected identifier, got " (bnfShowTk tk)))
+
+bnfExpectStr (BTk 2 t n l : r) = BOk t r
+bnfExpectStr (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected string literal, got " (bnfShowTk tk)))
+
+// --- precedence rule -------------------------------------------------------
+
+bnfParseOpRule acts name toks =
+  bnfBind (bnfExpectSym "(" toks) (\x1 r1 ->
+  bnfBind (bnfExpectId r1) (\atom r2 ->
+  bnfBind (bnfExpectSym ")" r2) (\x2 r3 ->
+  bnfBind (bnfExpectSym "{" r3) (\x3 r4 ->
+  bnfBind (bnfParseOpEntries acts r4) (\ops r5 ->
+  bnfBind (bnfExpectSym "}" r5) (\x4 r6 ->
+  bnfBind (bnfExpectSym ";" r6) (\x5 r7 ->
+    BOk (OpRule name atom ops) r7)))))))
+
+bnfParseOpEntries acts (BTk 3 t n l : r)
+  | strEqual t "}" = BErr (bnfErrMsg l "expected at least one precedence entry")
+bnfParseOpEntries acts toks =
+  bnfBind (bnfParseOpEntry acts toks) (\ops1 r1 -> bnfParseOpMore acts ops1 r1)
+
+bnfParseOpMore acts acc (BTk 3 t n l : r)
+  | strEqual t "}" = BOk acc (BTk 3 t n l : r)
+bnfParseOpMore acts acc toks =
+  bnfBind (bnfParseOpEntry acts toks) (\ops1 r1 ->
+    bnfParseOpMore acts (append acc ops1) r1)
+
+bnfParseOpEntry acts (BTk 0 kind n l : r)
+  | bnfIsOpKind kind = bnfParseOpPrio acts kind r
+bnfParseOpEntry acts (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected 'left', 'right' or 'prefix', got " (bnfShowTk tk)))
+
+bnfParseOpPrio acts kind (BTk 1 pt prio pl : r) =
+  bnfBind (bnfExpectSym ":" r) (\x1 r1 ->
+  bnfBind (bnfParseLits r1) (\lits r2 ->
+  bnfBind (bnfExpectSym "=>" r2) (\x2 r3 ->
+  bnfBind (bnfParseAction True r3) (\act r4 ->
+    bnfMakeOps acts kind prio lits act (bnfSkipSemi r4)))))
+bnfParseOpPrio acts kind (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected precedence number, got " (bnfShowTk tk)))
+
+bnfIsOpKind t = strEqual t "left" \/ strEqual t "right" \/ strEqual t "prefix"
+
+bnfSkipSemi (BTk 3 t n l : r)
+  | strEqual t ";" = r
+bnfSkipSemi toks = toks
+
+bnfParseLits toks =
+  bnfBind (bnfExpectStr toks) (\s r -> bnfParseMoreLits [s] r)
+
+bnfParseMoreLits acc (BTk 3 t n l : r)
+  | strEqual t "|" = bnfBind (bnfExpectStr r) (\s r2 -> bnfParseMoreLits (append acc [s]) r2)
+bnfParseMoreLits acc toks = BOk acc toks
+
+bnfMakeOps acts kind prio [] act rest = BOk [] rest
+bnfMakeOps acts kind prio (t : ts) act rest =
+  bnfMakeOpsEval acts kind prio t ts rest act (bnfEvalAct acts True t act)
+
+bnfMakeOpsEval acts kind prio t ts rest act (EErr m) = BErr m
+bnfMakeOpsEval acts kind prio t ts rest act (EOk fn) =
+  bnfBind (bnfMakeOps acts kind prio ts act rest) (\more r ->
+    BOk (bnfMkOp kind t prio fn : more) r)
+
+bnfMkOp kind t prio fn
+  | strEqual kind "left" = Op t prio 0 fn
+  | strEqual kind "right" = Op t prio 1 fn
+  | otherwise = Pre t prio fn
+
+// --- normal rules & alternatives ------------------------------------------
+
+bnfParseAlts acts toks =
+  bnfBind (bnfParseAlt acts toks) (\a r -> bnfParseMoreAlts acts [a] r)
+
+bnfParseMoreAlts acts acc (BTk 3 t n l : r)
+  | strEqual t "|" = bnfBind (bnfParseAlt acts r) (\a r2 -> bnfParseMoreAlts acts (append acc [a]) r2)
+bnfParseMoreAlts acts acc toks = BOk acc toks
+
+bnfParseAlt acts toks =
+  bnfBind (bnfParseSym toks) (\s r ->
+  bnfBind (bnfParseSyms r) (\ss r2 ->
+    bnfParseAltAct acts (s : ss) r2))
+
+bnfParseAltAct acts syms (BTk 3 t n l : r)
+  | strEqual t "=>" = bnfBind (bnfParseAction False r) (\act r2 -> bnfFinishAlt acts syms act r2)
+bnfParseAltAct acts syms toks = BOk (Alt syms id) toks
+
+bnfFinishAlt acts syms act rest =
+  bnfFinishAltEval syms rest (bnfEvalAct acts False "" act)
+
+bnfFinishAltEval syms rest (EErr m) = BErr m
+bnfFinishAltEval syms rest (EOk fn) = BOk (Alt syms fn) rest
+
+// --- symbols ---------------------------------------------------------------
+
+bnfStartsRule (BTk 0 t n l : r) = bnfStartsDef r
+bnfStartsRule toks = False
+
+bnfStartsDef (BTk 3 s n l : r) = strEqual s "::="
+bnfStartsDef toks = False
+
+bnfStartsSym toks
+  | bnfStartsRule toks = False
+  | otherwise = bnfStartsSymHead toks
+
+bnfStartsSymHead (BTk 2 t n l : r) = True
+bnfStartsSymHead (BTk 0 t n l : r) = True
+bnfStartsSymHead toks = False
+
+bnfParseSyms toks
+  | bnfStartsSym toks =
+      bnfBind (bnfParseSym toks) (\s r ->
+      bnfBind (bnfParseSyms r) (\ss r2 -> BOk (s : ss) r2))
+  | otherwise = BOk [] toks
+
+bnfStartsParen (BTk 3 t n l : r)
+  | strEqual t "(" = True
+bnfStartsParen toks = False
+
+bnfParseSym (BTk 2 t n l : r) = bnfParsePostfix (K t) r
+bnfParseSym (BTk 0 t n l : r)
+  | strEqual t "ID" = bnfParsePostfix Id r
+  | strEqual t "NUM" = bnfParsePostfix Num r
+  | strEqual t "STR" = bnfParsePostfix Str r
+  | strEqual t "sep" /\ bnfStartsParen r = bnfParseSep False r
+  | strEqual t "sep1" /\ bnfStartsParen r = bnfParseSep True r
+  | otherwise = bnfParsePostfix (N t) r
+bnfParseSym (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected a symbol, got " (bnfShowTk tk)))
+
+bnfParseSep is1 toks =
+  bnfBind (bnfExpectSym "(" toks) (\x1 r1 ->
+  bnfBind (bnfParseSym r1) (\s r2 ->
+  bnfBind (bnfExpectSym "," r2) (\x2 r3 ->
+  bnfBind (bnfExpectStr r3) (\sep r4 ->
+  bnfBind (bnfExpectSym ")" r4) (\x3 r5 ->
+    bnfParsePostfix (if is1 (SepBy1 s sep) (SepBy s sep)) r5)))))
+
+bnfParsePostfix sym (BTk 3 t n l : r)
+  | strEqual t "*" = bnfParsePostfix (Many sym) r
+  | strEqual t "+" = bnfParsePostfix (Many1 sym) r
+  | strEqual t "?" = bnfParsePostfix (Opt sym) r
+bnfParsePostfix sym toks = BOk sym toks
+
+// --- actions & arguments ---------------------------------------------------
+
+bnfParseAction inOp (BTk 0 name n l : r) =
+  bnfBind (bnfParseActArgs inOp r) (\args r2 -> BOk (BAct name args l) r2)
+bnfParseAction inOp (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "expected action name, got " (bnfShowTk tk)))
+
+bnfIsActStop inOp (BTk 3 t n l : r) = strEqual t "|" \/ strEqual t ";" \/ strEqual t "}"
+bnfIsActStop inOp (BTk 4 t n l : r) = True
+bnfIsActStop inOp (BTk 0 t n l : r)
+  | inOp = bnfIsOpKind t
+  | otherwise = False
+bnfIsActStop inOp toks = False
+
+bnfParseActArgs inOp toks
+  | bnfIsActStop inOp toks = BOk [] toks
+  | otherwise =
+      bnfBind (bnfParseActArg toks) (\a r ->
+      bnfBind (bnfParseActArgs inOp r) (\as r2 -> BOk (a : as) r2))
+
+bnfParseActArg (BTk 3 t n l : r)
+  | strEqual t "$op" = BOk BAOp r
+bnfParseActArg (BTk 1 t n l : r) = BOk (BANum n) r
+bnfParseActArg (BTk 2 t n l : r) = BOk (BAStr t) r
+bnfParseActArg (BTk 0 t n l : r)
+  | strEqual t "True" = BOk (BABool True) r
+  | strEqual t "False" = BOk (BABool False) r
+  | otherwise = BOk (BAName t) r
+bnfParseActArg (tk : r) =
+  BErr (bnfErrMsg (bnfTkLine tk) (strcat "unexpected token in action: " (bnfShowTk tk)))
+
+// --- action evaluation -----------------------------------------------------
+
+bnfFindAct acts name
+  | strEqual name "id" = [id]
+  | otherwise = bnfLookupActs acts name
+
+bnfLookupActs [] name = []
+bnfLookupActs (Act n fn : rest) name
+  | strEqual n name = [fn]
+  | otherwise = bnfLookupActs rest name
+
+bnfEvalAct acts allowOp opTxt (BAct name args line) =
+  bnfEvalHead acts name line allowOp opTxt args (bnfFindAct acts name)
+
+bnfEvalHead acts name line allowOp opTxt args [] =
+  EErr (bnfErrMsg line (strcat "unknown action " name))
+bnfEvalHead acts name line allowOp opTxt args (fn : xs) =
+  bnfApplyArgs acts line allowOp opTxt fn args
+
+bnfApplyArgs acts line allowOp opTxt fn [] = EOk fn
+bnfApplyArgs acts line allowOp opTxt fn (a : as) =
+  bnfApplyOne acts line allowOp opTxt fn as (bnfEvalArg acts line allowOp opTxt a)
+
+bnfApplyOne acts line allowOp opTxt fn as (EErr m) = EErr m
+bnfApplyOne acts line allowOp opTxt fn as (EOk v) =
+  bnfApplyArgs acts line allowOp opTxt (fn v) as
+
+bnfEvalArg acts line allowOp opTxt BAOp
+  | allowOp = EOk opTxt
+  | otherwise = EErr (bnfErrMsg line "$op is only allowed inside precedence")
+bnfEvalArg acts line allowOp opTxt (BABool b) = EOk b
+bnfEvalArg acts line allowOp opTxt (BANum n) = EOk n
+bnfEvalArg acts line allowOp opTxt (BAStr s) = EOk s
+bnfEvalArg acts line allowOp opTxt (BAName n) = bnfEvalNameArg line n (bnfFindAct acts n)
+
+bnfEvalNameArg line n [] = EErr (bnfErrMsg line (strcat "unknown action " n))
+bnfEvalNameArg line n (fn : xs) = EOk fn
