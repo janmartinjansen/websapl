@@ -15,39 +15,48 @@
 ::tdecl = TFun !name params !body
 
 // --- 2. the grammar, written in BNF -----------------------------------------
-tinyBnfGram = bnfLines
-  [ "prog ::= fun* ;"
-  , "fun  ::= 'fun' ID '(' sep(ID, ',') ')' '=' exp ';' => TFun ;"
-  , "exp  ::= 'if' exp 'then' exp 'else' exp            => TIf"
-  , "       | 'let' ID '=' exp 'in' exp                 => TLet"
-  , "       | 'fn' '(' sep(ID, ',') ')' '->' exp        => TFn"
-  , "       | 'match' exp '{' sep1(arm, '|') '}'        => TMatch"
-  , "       | ops ;"
-  , "arm  ::= pat '->' exp                              => TArm ;"
-  , "ops  ::= precedence(atom) {"
-  , "           left   1: '||'                                  => TBin $op"
-  , "           left   2: '&&'                                  => TBin $op"
-  , "           left   3: '==' | '!=' | '<' | '<=' | '>' | '>=' => TBin $op"
-  , "           right  4: '::'                                  => TBin $op"
-  , "           left   5: '+'  | '-'                            => TBin $op"
-  , "           left   6: '*'  | '/'  | '%'                     => TBin $op"
-  , "           prefix 6: '-'                                   => TNeg"
-  , "         } ;"
-  , "atom ::= NUM                                       => TNum"
-  , "       | 'true'                                    => TBool True"
-  , "       | 'false'                                   => TBool False"
-  , "       | ID '(' sep(exp, ',') ')'                  => TCall"
-  , "       | ID                                        => TVar"
-  , "       | '[' sep(exp, ',') ']'                     => TList"
-  , "       | '(' exp ')' ;"
-  , "pat  ::= precedence(apat) {"
-  , "           right  4: '::'                                  => TPCons"
-  , "         } ;"
-  , "apat ::= NUM                                       => TPNum"
-  , "       | '[' ']'                                   => TPNil"
-  , "       | ID                                        => TPVar"
-  , "       | '(' pat ')' ;"
-  ]
+tinyBnfGram = bnfGram """
+// The first rule is the start symbol.
+// Omitting "=> action" on a single-value alternative defaults to `id`.
+prog ::= fun* ;
+
+fun  ::= "fun" ID "(" sep(ID, ",") ")" "=" exp ";"  => TFun ;
+
+exp  ::= "if" exp "then" exp "else" exp             => TIf
+       | "let" ID "=" exp "in" exp                  => TLet
+       | "fn" "(" sep(ID, ",") ")" "->" exp         => TFn
+       | "match" exp "{" sep1(arm, "|") "}"         => TMatch
+       | ops ;
+
+arm  ::= pat "->" exp                               => TArm ;
+
+ops  ::= precedence(atom) {
+           left   1: "||"                                    => TBin $op
+           left   2: "&&"                                    => TBin $op
+           left   3: "==" | "!=" | "<" | "<=" | ">" | ">="   => TBin $op
+           right  4: "::"                                    => TBin $op
+           left   5: "+"  | "-"                              => TBin $op
+           left   6: "*"  | "/"  | "%"                       => TBin $op
+           prefix 6: "-"                                     => TNeg
+         } ;
+
+atom ::= NUM                                        => TNum
+       | "true"                                     => TBool True
+       | "false"                                    => TBool False
+       | ID "(" sep(exp, ",") ")"                   => TCall
+       | ID                                         => TVar
+       | "[" sep(exp, ",") "]"                      => TList
+       | "(" exp ")" ;
+
+pat  ::= precedence(apat) {
+           right  4: "::"                           => TPCons
+         } ;
+
+apat ::= NUM                                        => TPNum
+       | "[" "]"                                    => TPNil
+       | ID                                         => TPVar
+       | "(" pat ")" ;
+"""
   [ Act "TFun"   TFun,   Act "TIf"    TIf,    Act "TLet"  TLet
   , Act "TFn"    TFn,    Act "TMatch" TMatch, Act "TArm"  TArm
   , Act "TBin"   TBin,   Act "TNeg"   TNeg,   Act "TNum"  TNum

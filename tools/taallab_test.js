@@ -70,7 +70,7 @@ const runJit = (jmvm, program) => TL.runJit(call, jmvm, program, null);
   if (badBnf.error) { fail = 1; console.log(`FOUT  tiny_bnf met foute actie compileert niet: ${badBnf.error}`); }
   else {
     const eb = await run(badBnf.jmvm, "fun main() = 1;");
-    check("tiny_bnf foute actie", eb.ok ? "geen fout" : eb.text, "grammatica: bnf: line 2: unknown action UnknownAct");
+    check("tiny_bnf foute actie", eb.ok ? "geen fout" : eb.text, "grammatica: bnf: line 5: unknown action UnknownAct");
   }
   process.exit(fail);
 })();

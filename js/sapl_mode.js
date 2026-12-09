@@ -31,10 +31,21 @@
 
     return {
       startState: function() {
-        return { inString: false, inComment: false };
+        return { inString: false, inTripleString: false, inComment: false };
       },
 
       token: function(stream, state) {
+        if (state.inTripleString) {
+          while (!stream.eol()) {
+            if (stream.match('"""')) {
+              state.inTripleString = false;
+              break;
+            }
+            stream.next();
+          }
+          return "string";
+        }
+
         // Whitespace
         if (stream.eatSpace()) return null;
 
@@ -49,6 +60,19 @@
         // 2. Preprocessor: #import "..."
         if (stream.sol() && stream.match(/^#import\b/)) {
           return "def";
+        }
+
+        // 3a. Multiline string literals: """..."""
+        if (stream.match('"""')) {
+          state.inTripleString = true;
+          while (!stream.eol()) {
+            if (stream.match('"""')) {
+              state.inTripleString = false;
+              break;
+            }
+            stream.next();
+          }
+          return "string";
         }
 
         // 3. String literals: "..."
