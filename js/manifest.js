@@ -3517,6 +3517,14 @@ window.WEBSAPL_TREE = [
         "isBinary": false
       },
       {
+        "name": "task_live.spp",
+        "path": "lib/task_live.spp",
+        "type": "file",
+        "ext": ".spp",
+        "size": 5815,
+        "isBinary": false
+      },
+      {
         "name": "task_sim.spp",
         "path": "lib/task_sim.spp",
         "type": "file",
@@ -3798,7 +3806,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/index.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 2369,
+            "size": 2639,
             "isBinary": false
           },
           {
@@ -3823,6 +3831,14 @@ window.WEBSAPL_TREE = [
             "type": "file",
             "ext": ".spp",
             "size": 2613,
+            "isBinary": false
+          },
+          {
+            "name": "live_code.spp",
+            "path": "notebooks/task/live_code.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 3325,
             "isBinary": false
           },
           {

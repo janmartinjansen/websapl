@@ -1,0 +1,75 @@
+//%% [markdown]
+// # Live code: new workflows and new versions while tasks run
+//
+// A first experiment for [the live-code note](../../docs/2026-12-09_live_code_applications.md)
+// (`lib/task_live.spp`, module `Live`). Two things that iTasks cannot do
+// without rebuilding and restarting the server:
+//
+// 1. **A workflow written while the system runs.** The console below keeps
+//    running. Write a new workflow in a cell *after* it started, type its
+//    name in a launcher, and Start it. The name is only looked up when you
+//    press Start, so the console cell does not depend on the workflows and
+//    is not run again when you change them.
+// 2. **Running workflows keep their code until you upgrade them.** Change
+//    `prio` (the priority rule) and run that cell again. An incident that is
+//    already running keeps the old rule. Its *Code* line shows the hash of
+//    the code it runs, and **Upgrade** becomes available. A new incident
+//    starts with the new rule. Upgrade moves a running incident to the new
+//    code: the state so far (plain data) stays, and the stage that was
+//    running is shown again by the new code.
+//
+// A live workflow `name` is a definition `wf_name x = Live.Workflow initial stage migrate`:
+// `stage state` is the task for a state, and its stable value is the next
+// state. `migrate` converts the state of the previous version. The console
+// only calls functions named `wf_...`. Typing the name of another function
+// does nothing, because calling it with the wrong argument would crash the
+// session. (This is a naming convention, not yet a type check.)
+//%%
+import "lib/text.spp" as T
+import "lib/task.spp" as K
+import "lib/task_live.spp" as Live
+//%% [markdown]
+// ## The console
+//
+// **Add** a launcher, type `incident`, **Start**. Enter the number of
+// casualties and press **Ok**: the priority comes from `prio`.
+//
+// The cell runs on the JMVM (`// @jmvm`): code by hash needs the VM's code
+// metadata (`lookup "@meta:..."`, `funcAddr`), which the Wasm engine (r2w)
+// does not have.
+//%%
+// @jmvm
+K.cell Live.console
+//%% [markdown]
+// ## An incident
+//
+// The state is plain data: reported (with the number of casualties),
+// triaged, dispatched.
+//%%
+::Inc = Report !cas | Triaged !cas | Dispatched !cas !prio
+
+incStage s =
+  case s
+    (Report c -> K.transform Triaged (K.withOk (K.edit "Casualties" c)))
+    (Triaged c -> K.transform (Dispatched c) (K.withOk (K.edit "Priority" (prio c))))
+    (Dispatched c p -> K.view "Dispatched" (T.concat ["casualties ", T.showInt c, ", priority ", T.showInt p]))
+
+wf_incident x = Live.Workflow (Report 0) incStage (\s -> s)
+//%% [markdown]
+// ## The priority rule
+//
+// Start an incident first. Then change the rule, for example to
+// `if (n >= 10) 1 (if (n >= 3) 2 3)`, and run this cell again.
+//%%
+prio n = if (n >= 5) 1 2
+//%% [markdown]
+// ## A workflow written later
+//
+// This workflow does not exist yet: try `evacuation` in a launcher, and
+// Start stays disabled. Now write it while the console runs: remove the
+// `// ` in front of the two definitions below and run the cell. Then Start
+// works, and the incidents keep running.
+//%%
+// wf_evacuation x = Live.Workflow 0 evacStage (\s -> s)
+//
+// evacStage n = if (n == 0) (K.withOk (K.edit "People to move" 0)) (K.view "Buses needed" ((n + 49) / 50))

@@ -1,0 +1,136 @@
+// lib/task_live.spp -- live code in running tasks: a first experiment (9 December 2026).
+// Design note: docs/2026-12-09_live_code_applications.md (§4).
+//
+// Two things the kernel (lib/task.spp) did not have:
+//
+// 1. Start a workflow by name, with the code as it is *now*. A running
+//    pool of launchers (`console`) can start a workflow whose definition
+//    was written after the pool started (in a later notebook cell, a later
+//    REPL line): the name is only bound when Start is pressed.
+// 2. A running workflow keeps the code it started with (the function value
+//    it holds, and after pack/unpack the version with the same code hash,
+//    lib/codehash.spp), until someone presses Upgrade: then the newest
+//    definition continues from the current state, through its migration.
+//
+// A live workflow `name` is a definition
+//   wf_name x = Live.Workflow initial stage migrate
+// x is not used: it makes the definition a function, so that it can be
+// found by name (a definition without arguments cannot be). The prefix wf_
+// stands in for a type check: the console calls only functions named wf_...,
+// so typing the name of some other function (`prio`) does not run it with an
+// argument of the wrong type, which would crash the whole session. A wf_
+// function that is not a workflow still does; checking the type is open
+// (docs/2026-12-09_live_code_applications.md §4.4).
+//   initial :: s              the state at the start
+//   stage   :: s -> Task s    the task for a state; its stable value is the
+//                             next state (a final stage is never stable)
+//   migrate :: s -> s         from the state of the previous version
+//
+// The state between stages is plain data, so moving to new code is moving
+// that data: the stage that was running is started again on the new code
+// (input typed in it is lost).
+//
+// Laziness and live code: a name must be bound when the workflow starts or
+// upgrades, not when something later happens to evaluate it. `launch` and
+// `upgrade` therefore bind the function and its hash with strict lets.
+//
+//   import "lib/task_live.spp" as Live
+//   Live.console                -- a pool of launchers
+//   Live.launch "incident"      -- one workflow, newest code
+module Live
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+import "lib/codehash.spp" as CH
+
+::list = Nil | Cons !x xs
+
+::Workflow = Workflow initial stage migrate
+
+// What ends a round of `running`: the stage finished with the next state,
+// or Upgrade was pressed.
+::Round = Next s | Upgrade
+
+// == Code by name ===============================================================
+
+// The function that defines the workflow `name`.
+defName name = T.append "wf_" name
+
+// The entries of that function, in load order (the newest last); empty when
+// there is none.
+versions name = lookup (T.append "@meta:faddrs:" (defName name))
+
+exists name = strlen (versions name) > 0
+
+newestAddr name = let c = versions name in CH.chU (get (strlen c - 1) c)
+
+// The hash of the newest code with this name (16 hex, lib/codehash.spp).
+codeHash name = CH.hashAt (newestAddr name)
+
+// The newest function with this name (unpack binds a bare name to the newest
+// version).
+newest name = unpack (T.concat ["P ", defName name, " S 0"])
+
+// Is the code with this name now different from f, the version a workflow
+// runs (hash h)? Comparing addresses first (cheap; a hash walks all the code
+// the function reaches): running an unchanged cell again gives a new address
+// with the same hash. funcAddr f is the address in this process, also after
+// pack/unpack in another one.
+changed name f h = if (newestAddr name == funcAddr f) False (T.equal h (codeHash name) == False)
+
+// == Running a workflow =========================================================
+
+// A workflow by name, with the newest code, from its initial state.
+launch name =
+  let !h = codeHash name,
+      !f = newest name in
+  case (f 0) (Workflow s0 st mig -> running name f h st s0)
+
+// The newest code, from state s of an older version (through its migration).
+upgrade name s =
+  let !h = codeHash name,
+      !f = newest name in
+  case (f 0) (Workflow s0 st mig -> running name f h st (mig s))
+
+// One round: the stage for s next to the code line with its Upgrade button.
+// f is the workflow function this instance runs (it stays bound to that
+// version), h the hash of its code.
+running name f h st s =
+  K.stepWith (K.anyOf [K.transform Next (st s), codeLine name f h])
+             [K.OnValue K.isStable (after name f h st s)]
+
+after name f h st s r =
+  case r
+    (Next s2 -> running name f h st s2)
+    (Upgrade -> upgrade name s)
+
+upgradeLabel = "Upgrade"
+
+// Which code runs, and the button to move to newer code (enabled only when
+// there is newer code).
+codeLine name f h =
+  K.stepWith (K.view "Code" (codeText name h))
+             [K.OnAction upgradeLabel (\w -> changed name f h) (\x -> K.done Upgrade)]
+
+codeText name h = T.concat [name, " @ ", T.take 8 h]
+
+// == The console: start workflows by name ======================================
+
+startLabel = "Start"
+
+// A launcher: type the name of a workflow, then Start (enabled when wf_<name>
+// exists). The continuation does not launch yet: the kernel evaluates a
+// button's continuation to see whether it fails (K3) on every render, and
+// launch computes a code hash and runs the first stage. The step below
+// launches as soon as it is numbered, so only when Start is pressed.
+launcher =
+  K.stepWith (K.editAs "Workflow" Sh.TStr "")
+             [K.OnAction startLabel canStart starting]
+
+starting name = K.stepWith (K.done name) [K.OnValue K.hasValue launch]
+
+canStart w = K.hasValue w /\ exists (K.valueGet w)
+
+// A pool of launchers: Add gives a new one.
+console = K.pool launcher
