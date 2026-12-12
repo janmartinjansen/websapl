@@ -3521,7 +3521,7 @@ window.WEBSAPL_TREE = [
         "path": "lib/task_live.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 5815,
+        "size": 8260,
         "isBinary": false
       },
       {
@@ -3838,7 +3838,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/live_code.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 4470,
+            "size": 4852,
             "isBinary": false
           },
           {
@@ -4483,7 +4483,7 @@ window.WEBSAPL_TREE = [
                 "path": "repl_sapl/build/modules/mhaskelllitehpreludespp.jvb",
                 "type": "file",
                 "ext": ".jvb",
-                "size": 223580,
+                "size": 223548,
                 "isBinary": true
               },
               {
@@ -4974,7 +4974,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jmvm",
             "type": "file",
             "ext": ".jmvm",
-            "size": 3238328,
+            "size": 3256800,
             "isBinary": false
           },
           {
@@ -4982,7 +4982,7 @@ window.WEBSAPL_TREE = [
             "path": "repl_sapl/build/mini_repl.jvb",
             "type": "file",
             "ext": ".jvb",
-            "size": 2721448,
+            "size": 2737008,
             "isBinary": true
           }
         ],

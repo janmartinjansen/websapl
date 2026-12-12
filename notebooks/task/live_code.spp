@@ -18,12 +18,14 @@
 //    code: the state so far (plain data) stays, and the stage that was
 //    running is shown again by the new code.
 //
-// A live workflow `name` is a definition `wf_name x = Live.Workflow initial stage migrate`:
+// A live workflow is a definition `name x = Live.Workflow initial stage migrate`:
 // `stage state` is the task for a state, and its stable value is the next
-// state. `migrate` converts the state of the previous version. The console
-// only calls functions named `wf_...`. Typing the name of another function
-// does nothing, because calling it with the wrong argument would crash the
-// session. (This is a naming convention, not yet a type check.)
+// state. `migrate` converts the state of the previous version.
+//
+// **Types at the boundary.** The console asks the session for the type of a
+// name: Start is only enabled for `t -> Live__Workflow`. Typing `prio`
+// gives no Start. Upgrade is only enabled when the newer code is still a
+// workflow with the same state type; the *Code* line says why not.
 //%% [markdown]
 // ## Try it
 //
@@ -41,6 +43,10 @@
 // 5. **New workflow**: **Add**, type `evacuation` → Start stays disabled.
 //    In the last cell remove the `// ` before both definitions, **Shift+Enter**.
 //    Now **Start** works: people `120`, **Ok** → **3** buses. The incidents keep running.
+// 6. **Types**: **Add**, type `prio` → no Start (its type is `Num -> Num`, not a workflow).
+//    Change the state type: add `| Closed` to `::Inc` and run that cell → the
+//    *Code* line of a running incident says the newer code has another state type,
+//    and Upgrade stays disabled. A new incident starts on the new type.
 //
 // Run single cells, not ▶ Run all: Run all restarts the console.
 // If the console doesn't show a change yet, click in it once to redraw.
@@ -74,7 +80,7 @@ incStage s =
     (Triaged c -> K.transform (Dispatched c) (K.withOk (K.edit "Priority" (prio c))))
     (Dispatched c p -> K.view "Dispatched" (T.concat ["casualties ", T.showInt c, ", priority ", T.showInt p]))
 
-wf_incident x = Live.Workflow (Report 0) incStage (\s -> s)
+incident x = Live.Workflow (Report 0) incStage (\s -> s)
 //%% [markdown]
 // ## The priority rule
 //
@@ -90,6 +96,6 @@ prio n = if (n >= 5) 1 2
 // `// ` in front of the two definitions below and run the cell. Then Start
 // works, and the incidents keep running.
 //%%
-// wf_evacuation x = Live.Workflow 0 evacStage (\s -> s)
+// evacuation x = Live.Workflow 0 evacStage (\s -> s)
 //
 // evacStage n = if (n == 0) (K.withOk (K.edit "People to move" 0)) (K.view "Buses needed" ((n + 49) / 50))
