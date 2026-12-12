@@ -195,6 +195,7 @@ const ENTRIES = [
   { src: "notebooks/task/users.spp", dst: "notebooks/task/users.spp" },
   { src: "notebooks/task/pool_reflect.spp", dst: "notebooks/task/pool_reflect.spp" },
   { src: "notebooks/task/live_code.spp", dst: "notebooks/task/live_code.spp" },
+  { src: "notebooks/task/battlefield.spp", dst: "notebooks/task/battlefield.spp" },
   { src: "notebooks/task/location.spp", dst: "notebooks/task/location.spp" },
   { src: "notebooks/task/itasks_basics.spp", dst: "notebooks/task/itasks_basics.spp" },
   { src: "notebooks/task/itasks_multiuser.spp", dst: "notebooks/task/itasks_multiuser.spp" },

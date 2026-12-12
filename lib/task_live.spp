@@ -150,6 +150,26 @@ isWorkflow name = exists name /\ isWorkflowType (typeOf name)
 // The same check at run time, after the call: is it a Workflow value?
 isWorkflowValue v = typeId v == typeId (Workflow 0 0 0)
 
+// == A function bound late, by name and type ===================================
+//
+// (12 December 2026, docs/2026-12-09_live_code_applications.md §6.) Not only
+// workflows: any function can be looked up by name when it is needed, if the
+// session gives it the expected type (as printed, e.g. "Track -> Bool").
+// A monitor binds its rule this way at every new version of its share, so
+// the rule can be changed while the monitor runs, and every action can
+// record the hash of the rule that caused it.
+::Bound = Bound f !hash | Unbound !reason
+
+bind name ty =
+  if (exists name == False) (Unbound (T.append name " is not defined"))
+  (if (T.equal (typeOf name) ty) (bindNow name)
+  (Unbound (T.concat [name, " :: ", typeOf name, ", expected ", ty])))
+
+bindNow name =
+  let !h = codeHash name,
+      !f = newest name in
+  Bound f h
+
 // Does the newest version of this workflow take state s (the same type)?
 sameState name s = case (applyTo (newest name) 0) (Workflow s0 st mig -> typeId s0 == typeId s)
 

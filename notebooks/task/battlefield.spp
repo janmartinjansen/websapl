@@ -1,0 +1,117 @@
+//%% [markdown]
+// # A shared situation: sensors, a monitor, and a rule that changes while it runs
+//
+// The command-and-control pattern of
+// [the live-code note](../../docs/2026-12-09_live_code_applications.md) §6:
+// one shared situation (tracks), a **sensor** that reports to it, and a
+// **monitor** that keeps one intercept task per threatening track.
+//
+// - The situation is a share with events (`K.shareWithEvents`): a sensor
+//   sends a report, not the whole picture, so sensors do not conflict.
+// - The monitor is a keyed pool over the share (`K.poolOver`): one task per
+//   threat, matched by track id. A task keeps what you typed while its track
+//   moves; a new threat gets a new task; a track that is no longer a threat
+//   ends its task. Reporting the same thing again starts nothing new.
+// - The rule that decides what a threat is, `threat`, is looked up **by
+//   name** at every report (`Live.bind`, with its type checked against the
+//   session). Change it while everything runs: the monitor cell is not run
+//   again, its tasks stay, and each task shows the hash of the rule that
+//   started it.
+//%% [markdown]
+// ## Try it
+//
+// Run the notebook (**Run all**), then scroll to **The operations room**
+// below. It has a *Report* form (the sensor), a *Rule* line, and below them
+// the intercept tasks (none yet). The rule cell is under **The rule**.
+//
+// 1. In *Report*: track `1`, distance `50`, press **Report**. No threat,
+//    no task.
+// 2. Report track `2` at `5` km: a task *Orders for track 2* appears, with
+//    the hash of the rule that started it. Type orders, e.g. `fighter 7`.
+// 3. Report track `2` at `4` km: the same task; your orders stay.
+// 4. Go to **The rule**, change `d < 10` to `d < 60`, and run that cell.
+//    The operations room keeps running (it is not run again); its *Rule*
+//    line now shows the new hash.
+// 5. Report track `1` at `50` km again: now it is a threat, with a task
+//    showing the *new* hash. Track 2's task keeps the old one: the old rule
+//    started it.
+// 6. Report track `2` at `70` km: no longer a threat, its task ends.
+// 7. Break the rule: `d < 60` becomes `d` (a number, not a Bool), run it.
+//    The *Rule* line says the type is wrong and the standing rule (`d < 5`)
+//    is used; the next report is judged by that.
+//
+// The operations room runs on the JMVM (`// @jmvm`); it needs the VM's code
+// metadata to find the rule by name.
+//%%
+import "lib/text.spp" as T
+import "lib/list.spp" as L
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+import "lib/task_live.spp" as Live
+//%% [markdown]
+// ## The situation
+//
+// A report gives a track and its distance to the base (km); distance 0
+// means the track is lost.
+//%%
+::Report = { !track : Int, !distance : Int }
+
+::Track = Track !id !distance
+
+tracks =: K.shareWithEvents "tracks" (Sh.ofValue [Track 0 0]) Nil report
+
+report ev ts = case ev (Report t d -> K.Applied (moveTrack t d ts))
+
+moveTrack t d ts = if (d == 0) (L.filter (otherThan t) ts) (L.append (L.filter (otherThan t) ts) [Track t d])
+
+otherThan t tr = case tr (Track i d -> (i == t) == False)
+
+sensor =: K.forever (K.onAction "Report" (K.enter "Report" (Sh.ofCon Report)) (\r -> K.send tracks r))
+//%% [markdown]
+// ## The rule
+//
+// What is a threat? Change this cell while the monitor runs (for example
+// `d < 20`) and run it.
+//%%
+threat tr = case tr (Track i d -> d < 10)
+//%% [markdown]
+// ## The monitor
+//
+// `threats` binds the newest `threat` when a report arrives. If `threat`
+// does not have type `Track -> Bool` (a half-written rule), the monitor
+// uses the standing rule `standing` instead, so that a typing error does
+// not end every task.
+//%%
+::Threat = Threat !rule track
+
+standing tr = case tr (Track i d -> d < 5)
+
+threats ts =
+  case (Live.bind "threat" "Track -> Bool")
+    (Live.Bound f h -> L.map (Threat (T.take 8 h)) (L.filter f ts))
+    (Live.Unbound m -> L.map (Threat "standing") (L.filter standing ts))
+
+threatKey th = case th (Threat r tr -> case tr (Track i d -> T.showInt i))
+
+intercept th =
+  case th (Threat r tr -> case tr (Track i d ->
+    K.both (K.view "Threat" (T.concat ["track ", T.showInt i, " at ", T.showInt d, " km (rule ", r, ")"]))
+           (K.edit (T.append "Orders for track " (T.showInt i)) "")))
+
+monitor =: K.poolOver tracks threats threatKey intercept
+
+// The rule in use now, on every render.
+ruleText x =
+  case (Live.bind "threat" "Track -> Bool")
+    (Live.Bound f h -> T.append "threat @ " (T.take 8 h))
+    (Live.Unbound m -> T.append "standing rule; " m)
+
+ruleLine =: K.viewWith "Rule" ruleText 0
+//%% [markdown]
+// ## The operations room
+//
+// Runs on the JMVM (`// @jmvm`): binding by name needs the VM's code
+// metadata, which the Wasm engine (r2w) does not have.
+//%%
+// @jmvm
+K.cell (K.both (K.both sensor ruleLine) monitor)

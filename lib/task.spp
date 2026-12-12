@@ -102,6 +102,15 @@ import "lib/ui.spp" as U
 //   each); count makes the next id (p/1, p/2, ...: never reused, so an event
 //   for a removed task cannot reach a new one). Value Unstable (the values
 //   of the tasks that have one): never stable, a pool can always grow (K5).
+// Follow id share version pick key make keyed count: a keyed pool over a
+//   share (poolOver). pick gives the elements of the share's value, key
+//   (a Text) identifies an element, make starts the task for an element.
+//   On a new version: a child whose key is still there keeps its state, a
+//   new key gets a new child (ids p/1, p/2, ... from count, never reused),
+//   a key that is gone ends its child. make runs once, when the key
+//   appears: a child that needs the element's later values watches the
+//   share itself. Value Unstable (the values of the children that have
+//   one), like Pool.
 // Reflect id share version task: runs task and writes its value (a Value,
 //   so also whether it has one) to share whenever it changes; tasks elsewhere
 //   watch the share (withShared). A write that comes too late is written
@@ -156,6 +165,10 @@ import "lib/ui.spp" as U
        | Reflect !id share !version task
        | Remote !id share !version task !message
        | Movable !id share !version !free !moving task !message
+       | Follow !id share !version pick key make keyed !count
+
+// A child of Follow: its key and its task.
+::Keyed = Keyed !key task
 
 // OnAction label guard next: a button, enabled when guard (the value of the
 //   task) holds. OnValue guard next: continue as soon as guard holds.
@@ -219,6 +232,13 @@ chooseManyWith label f xs = Choose "" label xs (L.map f xs) Nil True
 
 // A pool (K5): starts empty, or with these tasks.
 pool template = Pool "" template Nil 0
+
+// A keyed pool over a share (Follow): one task per element of pick x
+// (x the share's value), matched by key :: element -> Text, started by make
+// when its key appears and ended when it disappears. Nothing to add or
+// remove by hand: the share decides. A monitor is its pick, e.g. the
+// tracks in a zone; firing on a change, not on a state, comes from the keys.
+poolOver sh pick key make = Follow "" sh (0 - 1) pick key make Nil 0
 
 poolWith template ts = Pool "" template ts 0
 
@@ -415,6 +435,9 @@ number p t =
     (Reflect i sh v u -> Reflect p sh v (number (child p 1) u))
     (Remote i sh v u m -> Remote p sh v u m)
     (Movable i sh v fr mv u m -> Movable p sh v fr mv (number (child p 1) u) m)
+    (Follow i sh v sel k mk ks n -> Follow p sh v sel k mk (numberKeyed p 1 ks) (L.length ks))
+
+numberKeyed p !n ks = case ks (Nil -> Nil) (Cons c rest -> case c (Keyed k u -> Cons (Keyed k (number (child p n) u)) (numberKeyed p (n + 1) rest)))
 
 numberFrom p !n ts = case ts (Nil -> Nil) (Cons t rest -> Cons (number (child p n) t) (numberFrom p (n + 1) rest))
 
@@ -450,6 +473,7 @@ taskId t =
     (Reflect i sh v u -> i)
     (Remote i sh v u m -> i)
     (Movable i sh v fr mv u m -> i)
+    (Follow i sh v sel k mk ks n -> i)
 
 // The tasks directly below a task.
 children t =
@@ -473,6 +497,7 @@ children t =
     (Reflect i sh v u -> [u])
     (Remote i sh v u m -> [u])
     (Movable i sh v fr mv u m -> [u])
+    (Follow i sh v sel k mk ks n -> keyedTasks ks)
 
 // The ids of all editors, in order.
 editIds t = case t (Edit i l s src m -> [i]) (Choose i l xs ls ks m -> [i]) (_ -> L.concatMap editIds (children t))
@@ -500,6 +525,7 @@ valueOf t =
     (Reflect i sh v u -> valueOf u)
     (Remote i sh v u m -> if (v >= 0) (valueOf u) NoValue)
     (Movable i sh v fr mv u m -> valueOf u)
+    (Follow i sh v sel k mk ks n -> Unstable (L.map valueGet (L.filter hasValue (L.map valueOf (keyedTasks ks)))))
 
 sourceValue src = case src (Local w -> w) (Shared sh v x -> if (v >= 0) (Unstable x) NoValue)
 
@@ -595,6 +621,7 @@ stepNode ev t =
     (Fail -> t)
     (Choose i l xs ls ks m -> stepChoose ev i l xs ls ks m t)
     (Pool i tm ts n -> stepPool ev i tm ts n)
+    (Follow i sh v sel k mk ks n -> stepFollow ev i sh v sel k mk ks n)
     (Reflect i sh v u -> stepReflect ev i sh v u)
     (Remote i sh v u m -> stepRemote ev i sh v u m t)
     (Movable i sh v fr mv u m -> stepMovable ev i sh v fr mv u m)
@@ -799,6 +826,7 @@ withoutOutgoing t =
     (Reflect i sh v u -> Reflect i sh v (withoutOutgoing u))
     (Remote i sh v u m -> t)
     (Movable i sh v fr mv u m -> Movable i sh v fr mv (withoutOutgoing u) m)
+    (Follow i sh v sel k mk ks n -> Follow i sh v sel k mk (L.map keyedWithoutOutgoing ks) n)
     (_ -> t)
 
 // Which shares the task wants to see, with the version it knows (-1:
@@ -822,6 +850,52 @@ stepPool ev i tm ts !n =
 isRemoveOf j c = T.equal (removeId c) j
 
 notRemoveOf j c = isRemoveOf j c == False
+
+// == poolOver (Follow) ==========================================================
+
+keyedTasks ks = L.map keyedTask ks
+
+keyedTask c = case c (Keyed k u -> u)
+
+keyedKey c = case c (Keyed k u -> k)
+
+keyedWithoutOutgoing c = case c (Keyed k u -> Keyed k (withoutOutgoing u))
+
+// A new version of the share: reconcile the children with the elements by
+// key, then step them all (a child may watch the same share). The effects of
+// a child that ends still go out, as with Watch.
+stepFollow ev i sh !v sel k mk ks !n =
+  if (forShare (shareName sh) v ev)
+    (followNew ev i sh (eventVersion ev) sel k mk ks (reconcile i k mk ks n (sel (eventValue ev))))
+    (Follow i sh v sel k mk (L.map (stepKeyed ev) ks) n)
+
+followNew ev i sh !v sel k mk ks r =
+  case r (Reconciled ks2 n2 ->
+    withOut (L.concatMap outgoing (keyedTasks (L.filter (isGone ks2) ks)))
+            (Follow i sh v sel k mk (L.map (stepKeyed ev) ks2) n2))
+
+stepKeyed ev c = case c (Keyed k u -> Keyed k (step ev u))
+
+::Reconciled = Reconciled keyed !count
+
+// The children for the elements xs, in their order: the old child for a key
+// that exists, a new one (the next id) for a new key. Keys compare with
+// T.equal: == on texts compares pointers.
+reconcile i k mk old !n xs =
+  case xs
+    (Nil -> Reconciled Nil n)
+    (Cons x rest -> reconcileOne i k mk old n x rest (k x) (L.filter (hasKey (k x)) old))
+
+reconcileOne i k mk old !n x rest key found =
+  case found
+    (Cons c more -> consReconciled c (reconcile i k mk old n rest))
+    (Nil -> consReconciled (Keyed key (number (child i (n + 1)) (mk x))) (reconcile i k mk old (n + 1) rest))
+
+consReconciled c r = case r (Reconciled ks n -> Reconciled (Cons c ks) n)
+
+hasKey key c = T.equal key (keyedKey c)
+
+isGone ks2 c = L.any (hasKey (keyedKey c)) ks2 == False
 
 // A task in a pool, with its Remove button (a step of its own, see removeId).
 poolItemUi sub c = U.UiStep (removeId c) (sub c) [U.UiAction removeLabel True]
@@ -924,6 +998,7 @@ needsNode t =
     (Reflect i sh v u -> Cons (Need sh v) (needs u))
     (Remote i sh v u m -> [Need sh v])
     (Movable i sh v fr mv u m -> Cons (Need sh v) (needs u))
+    (Follow i sh v sel k mk ks n -> Cons (Need sh v) (L.concatMap needs (keyedTasks ks)))
     (ViewText i l f src -> sourceNeeds src)
     (_ -> L.concatMap needs (children t))
 
@@ -1055,6 +1130,7 @@ uiWith sub t =
     (Fail -> U.UiEmpty)
     (Choose i l xs ls ks m -> U.UiEdit i l (if m (U.FChoices ks ls) (U.FChoice (firstOr ks (0 - 1)) ls)) "")
     (Pool i tm ts n -> U.UiStep i (U.UiGroup i "pool" (L.map (poolItemUi sub) ts)) [U.UiAction addLabel True])
+    (Follow i sh v sel k mk ks n -> if (v >= 0) (U.UiGroup i "pool" (L.map sub (keyedTasks ks))) (waitingUi i ""))
     (Reflect i sh v u -> sub u)
     (Remote i sh v u m -> withRefusal i m (if (fails u) (U.UiView (T.append i "/slot") "" (U.FText "(nothing has moved here yet)")) (sub u)))
     (Movable i sh v fr mv u m -> withRefusal i m (U.UiStep i (sub u) [U.UiAction moveLabel (canMove v fr mv)]))
