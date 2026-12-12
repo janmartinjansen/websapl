@@ -71,7 +71,41 @@ exists name = strlen (versions name) > 0
 newestAddr name = let c = versions name in CH.chU (get (strlen c - 1) c)
 
 // The hash of the newest code with this name (16 hex, lib/codehash.spp).
-codeHash name = CH.hashAt (newestAddr name)
+codeHash name = hashAt (newestAddr name)
+
+// == A cache of code hashes =====================================================
+//
+// (12 December 2026.) A hash walks all the code a function reaches (under
+// 10 ms natively), and once newer code exists every outdated instance needs
+// the newest hash on every render, several times (the kernel evaluates
+// button guards in `actions`, `fails` and `actionFor`). The code at an
+// address never changes (a redefinition is loaded at a new address, and the
+// old code keeps calling the old versions), so a hash per address can be
+// kept for the whole process. The cache is a CAF whose one field is changed
+// in place with setField; it holds one entry per address that was hashed
+// (a few per redefinition).
+::HashCache = HashCache entries
+
+::HashEntries = HENil | HECons !addr hash rest
+
+hashCache =: HashCache HENil
+
+hashAt !a = cacheFind a (cacheEntries hashCache)
+
+cacheEntries c = case c (HashCache es -> es)
+
+cacheFind !a es =
+  case es
+    (HENil -> cacheAdd a)
+    (HECons b h rest -> if (a == b) h (cacheFind a rest))
+
+// The old list is read (strictly) before the field changes: a lazy
+// `cacheEntries hashCache` in the new entry would be evaluated after
+// setField and see the new list, a cycle.
+cacheAdd !a =
+  let !es = cacheEntries hashCache,
+      !h = CH.hashAt a in
+  setField hashCache 0 (HECons a h es) <#> h
 
 // The newest function with this name (unpack binds a bare name to the newest
 // version).
