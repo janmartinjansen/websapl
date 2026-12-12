@@ -1,0 +1,1058 @@
+// Lowering & desugaring pipeline (type-directed ==/!=, lambda lift, ZF
+// comprehension CPS, pattern & guard compilation, nested/cyclic let lift, and
+// O(n) Buf .cfp emission) for Toolchain v2.
+module TcSppDesugar
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+// == Operator name mangling (matches emit.cfp) ===============================
+
+mangleOpWord !c
+  | eqnum c '+' = ['_plus']
+  | eqnum c '-' = ['_minus']
+  | eqnum c '*' = ['_star']
+  | eqnum c '/' = ['_slash']
+  | eqnum c '%' = ['_pct']
+  | eqnum c '<' = ['_lt']
+  | eqnum c '>' = ['_gt']
+  | eqnum c '&' = ['_amp']
+  | eqnum c '~' = ['_tilde']
+  | eqnum c '^' = ['_caret']
+  | eqnum c '$' = ['_dollar']
+  | eqnum c ':' = ['_colon']
+  | eqnum c '=' = ['_eq']
+  | eqnum c '!' = ['_bang']
+  | otherwise   = ['_x']
+
+isOpStart (Cons c _) = boolNot (T.isAlpha c \/ T.isDigit c \/ eqnum c '_')
+isOpStart Nil = False
+
+mangleIfOp n =
+  if (isOpStart n)
+    (C.append ['__op'] (C.concatMap mangleOpWord n))
+    n
+
+prefixWithTag tag base =
+  if (C.isNil tag) base (C.append ['__'] (C.append tag (C.append ['_'] base)))
+
+// == Pass 1: Type-directed == / != lowering ==================================
+
+unCharLit (A.SChar c) = A.SNum c
+unCharLit e = e
+
+isNumOpName o =
+  T.charsEq o ['+'] \/ T.charsEq o ['-'] \/ T.charsEq o ['*'] \/
+  T.charsEq o ['/'] \/ T.charsEq o ['%'] \/
+  T.charsEq o ['<'] \/ T.charsEq o ['<='] \/ T.charsEq o ['>'] \/ T.charsEq o ['>=']
+
+// Conservative fallback numeric check for expressions inside functions whose HM
+// inference failed (so eqClassMap has no entry).
+isSimpleNumExpr (A.SNum _) = True
+isSimpleNumExpr (A.SChar _) = True
+isSimpleNumExpr (A.SBool _) = True
+isSimpleNumExpr (A.SFloatLit _) = True
+isSimpleNumExpr (A.SPrim o _) = isNumOpName o
+isSimpleNumExpr (A.SIf _ t e) = isSimpleNumExpr t /\ isSimpleNumExpr e
+isSimpleNumExpr (A.SLet _ b) = isSimpleNumExpr b
+isSimpleNumExpr _ = False
+
+eqLowerProgram eqClassMap (A.SProgram gs adts cafs) =
+  let !(gs2, usedDeep) = eqLowerGroups eqClassMap gs False in
+  A.SProgram (if usedDeep (C.append gs2 deepEqHelperGroups) gs2) adts cafs
+
+eqLowerGroups _ Nil !used = (Nil, used)
+eqLowerGroups eqMap (Cons (A.SFuncGroup n cs isCfp) rest) !used =
+  let !(cs2, u1) = eqLowerClauses eqMap isCfp cs used,
+      !(rest2, u2) = eqLowerGroups eqMap rest u1 in
+  (Cons (A.SFuncGroup n cs2 isCfp) rest2, u2)
+
+eqLowerClauses _ _ Nil !used = (Nil, used)
+eqLowerClauses eqMap !isCfp (Cons (A.SClause n ps rhs) rest) !used =
+  let !(rhs2, u1) = eqLowerRhs eqMap isCfp rhs used,
+      !(rest2, u2) = eqLowerClauses eqMap isCfp rest u1 in
+  (Cons (A.SClause n ps rhs2) rest2, u2)
+
+eqLowerRhs eqMap !isCfp (A.SPlain b) !used =
+  let !(b2, u1) = eqLowerExpr eqMap isCfp b used in (A.SPlain b2, u1)
+eqLowerRhs eqMap !isCfp (A.SGuardedClosed gs eb) !used =
+  let !(gs2, u1) = eqLowerGuards eqMap isCfp gs used,
+      !(eb2, u2) = eqLowerExpr eqMap isCfp eb u1 in
+  (A.SGuardedClosed gs2 eb2, u2)
+eqLowerRhs eqMap !isCfp (A.SGuardedOpen gs) !used =
+  let !(gs2, u1) = eqLowerGuards eqMap isCfp gs used in (A.SGuardedOpen gs2, u1)
+
+eqLowerGuards _ _ Nil !used = (Nil, used)
+eqLowerGuards eqMap !isCfp (Cons (A.SGuard c b) rest) !used =
+  let !(c2, u1) = eqLowerExpr eqMap isCfp c used,
+      !(b2, u2) = eqLowerExpr eqMap isCfp b u1,
+      !(r2, u3) = eqLowerGuards eqMap isCfp rest u2 in
+  (Cons (A.SGuard c2 b2) r2, u3)
+
+eqLowerExpr eqMap !isCfp (A.SEq isNeq !eqId a b) !used =
+  let !(a2, u1) = eqLowerExpr eqMap isCfp a used,
+      !(b2, u2) = eqLowerExpr eqMap isCfp b u1,
+      op = if isNeq A.neqOp A.eqOp in
+  if isCfp
+    (A.SPrim op (Cons a2 (Cons b2 Nil)), u2)
+    (let !cls = case (if (eqId > 0) (C.imGet eqId eqMap) C.None)
+                  (C.Some k -> k)
+                  (C.None   -> if (isSimpleNumExpr a2 /\ isSimpleNumExpr b2) 0 2) in
+     if (eqnum cls 0)
+       (A.SPrim op (Cons (unCharLit a2) (Cons (unCharLit b2) Nil)), u2)
+       (if (eqnum cls 1)
+         (A.SPrim op (Cons (A.SApp ['strcmp'] (Cons a2 (Cons b2 Nil))) (Cons (A.SNum 0) Nil)), u2)
+         (A.SApp (if isNeq ['__deepNeq'] ['__deepEq']) (Cons a2 (Cons b2 Nil)), True)))
+eqLowerExpr eqMap !isCfp (A.SApp n as) !used =
+  let !(as2, u1) = eqLowerList eqMap isCfp as used in
+  if ((T.charsEq n ['eqnum'] \/ T.charsEq n ['neqnum']) /\ eqnum (C.length as2) 2)
+    (A.SPrim (if (T.charsEq n ['eqnum']) A.eqOp A.neqOp) as2, u1)
+    (A.SApp n as2, u1)
+eqLowerExpr eqMap !isCfp (A.SIf c t e) !used =
+  let !(c2, u1) = eqLowerExpr eqMap isCfp c used,
+      !(t2, u2) = eqLowerExpr eqMap isCfp t u1,
+      !(e2, u3) = eqLowerExpr eqMap isCfp e u2 in
+  (A.SIf c2 t2 e2, u3)
+eqLowerExpr eqMap !isCfp (A.SPrim o as) !used =
+  let !(as2, u1) = eqLowerList eqMap isCfp as used in (A.SPrim o as2, u1)
+eqLowerExpr eqMap !isCfp (A.SCt n as) !used =
+  let !(as2, u1) = eqLowerList eqMap isCfp as used in (A.SCt n as2, u1)
+eqLowerExpr eqMap !isCfp (A.SCase sc bs) !used =
+  let !(sc2, u1) = eqLowerExpr eqMap isCfp sc used,
+      !(bs2, u2) = eqLowerBranches eqMap isCfp bs u1 in
+  (A.SCase sc2 bs2, u2)
+eqLowerExpr eqMap !isCfp (A.SLet lbs b) !used =
+  let !(lbs2, u1) = eqLowerBinds eqMap isCfp lbs used,
+      !(b2, u2) = eqLowerExpr eqMap isCfp b u1 in
+  (A.SLet lbs2 b2, u2)
+eqLowerExpr eqMap !isCfp (A.STry b h) !used =
+  let !(b2, u1) = eqLowerExpr eqMap isCfp b used,
+      !(h2, u2) = eqLowerExpr eqMap isCfp h u1 in
+  (A.STry b2 h2, u2)
+eqLowerExpr eqMap !isCfp (A.SThrow nr p) !used =
+  let !(nr2, u1) = eqLowerExpr eqMap isCfp nr used,
+      !(p2, u2) = eqLowerExpr eqMap isCfp p u1 in
+  (A.SThrow nr2 p2, u2)
+eqLowerExpr eqMap !isCfp (A.SLambda ps b) !used =
+  let !(b2, u1) = eqLowerExpr eqMap isCfp b used in (A.SLambda ps b2, u1)
+eqLowerExpr eqMap !isCfp (A.SListComp hd qs) !used =
+  let !(hd2, u1) = eqLowerExpr eqMap isCfp hd used,
+      !(qs2, u2) = eqLowerQuals eqMap isCfp qs u1 in
+  (A.SListComp hd2 qs2, u2)
+eqLowerExpr _ _ e !used = (e, used)
+
+eqLowerList _ _ Nil !used = (Nil, used)
+eqLowerList eqMap !isCfp (Cons e r) !used =
+  let !(e2, u1) = eqLowerExpr eqMap isCfp e used,
+      !(r2, u2) = eqLowerList eqMap isCfp r u1 in
+  (Cons e2 r2, u2)
+
+eqLowerBranches _ _ Nil !used = (Nil, used)
+eqLowerBranches eqMap !isCfp (Cons (A.SCaseBranch c vs b) r) !used =
+  let !(b2, u1) = eqLowerExpr eqMap isCfp b used,
+      !(r2, u2) = eqLowerBranches eqMap isCfp r u1 in
+  (Cons (A.SCaseBranch c vs b2) r2, u2)
+
+eqLowerBinds _ _ Nil !used = (Nil, used)
+eqLowerBinds eqMap !isCfp (Cons (A.SLetBinding n s rhs) r) !used =
+  let !(rhs2, u1) = eqLowerExpr eqMap isCfp rhs used,
+      !(r2, u2) = eqLowerBinds eqMap isCfp r u1 in
+  (Cons (A.SLetBinding n s rhs2) r2, u2)
+
+eqLowerQuals _ _ Nil !used = (Nil, used)
+eqLowerQuals eqMap !isCfp (Cons (A.SGen p e) r) !used =
+  let !(e2, u1) = eqLowerExpr eqMap isCfp e used,
+      !(r2, u2) = eqLowerQuals eqMap isCfp r u1 in
+  (Cons (A.SGen p e2) r2, u2)
+eqLowerQuals eqMap !isCfp (Cons (A.SFilter e) r) !used =
+  let !(e2, u1) = eqLowerExpr eqMap isCfp e used,
+      !(r2, u2) = eqLowerQuals eqMap isCfp r u1 in
+  (Cons (A.SFilter e2) r2, u2)
+
+// Compact structural equality runtime helpers (only appended if __deepEq used).
+mkHelperFn n ps body = A.SFuncGroup n (Cons (A.SClause n (A.mkVarPats ps) (A.SPlain body)) Nil) False
+
+deqEqN a b = A.SPrim A.eqOp (Cons a (Cons b Nil))
+deqNeqN a b = A.SPrim A.neqOp (Cons a (Cons b Nil))
+deqRaw a b = A.SIf (deqEqN a b) (A.SNum 1) (A.SNum 0)
+
+deepEqHelperGroups =:
+  let vx = A.SVar ['x'], vy = A.SVar ['y'],
+      vtx = A.SVar ['tx'], vty = A.SVar ['ty'],
+      vcx = A.SVar ['cx'], vcy = A.SVar ['cy'],
+      vi = A.SVar ['i'], vn = A.SVar ['n'],
+      fnDeepEq = mkHelperFn ['__deepEq'] (Cons ['x'] (Cons ['y'] Nil))
+        (A.SApp ['__deepEqDispatch'] (Cons (A.SApp ['typeId'] (Cons vx Nil))
+          (Cons (A.SApp ['typeId'] (Cons vy Nil)) (Cons vx (Cons vy Nil))))),
+      fnDisp = mkHelperFn ['__deepEqDispatch'] (Cons ['tx'] (Cons ['ty'] (Cons ['x'] (Cons ['y'] Nil))))
+        (A.SIf (deqNeqN vtx vty)
+          (A.SApp ['__deepEqMixed'] (Cons vtx (Cons vty (Cons vx (Cons vy Nil)))))
+          (A.SIf (deqEqN vtx (A.SNum 1)) (deqRaw vx vy)
+          (A.SIf (deqEqN vtx (A.SNum 2)) (deqRaw vx vy)
+          (A.SIf (deqEqN vtx (A.SNum 3)) (A.SApp ['__deepEqStr'] (Cons vx (Cons vy Nil)))
+          (A.SIf (A.SPrim ['>'] (Cons vtx (Cons (A.SNum 4) Nil))) (A.SApp ['__deepEqConstr'] (Cons vx (Cons vy Nil)))
+            (deqRaw vx vy)))))),
+      fnMixed = mkHelperFn ['__deepEqMixed'] (Cons ['tx'] (Cons ['ty'] (Cons ['x'] (Cons ['y'] Nil))))
+        (A.SIf (deqEqN (A.SPrim ['+'] (Cons vtx (Cons vty Nil))) (A.SNum 0))
+          (A.SIf (deqEqN (A.SPrim ['*'] (Cons vtx (Cons vty Nil))) (A.SNum (0 - 1))) (deqRaw vx vy) (A.SNum 0))
+          (A.SNum 0)),
+      fnStr = mkHelperFn ['__deepEqStr'] (Cons ['x'] (Cons ['y'] Nil))
+        (A.SIf (deqEqN (A.SApp ['strcmp'] (Cons vx (Cons vy Nil))) (A.SNum 0)) (A.SNum 1) (A.SNum 0)),
+      fnCon = mkHelperFn ['__deepEqConstr'] (Cons ['x'] (Cons ['y'] Nil))
+        (A.SApp ['__deepEqConstrCheck'] (Cons (A.SApp ['constrName'] (Cons vx Nil))
+          (Cons (A.SApp ['constrName'] (Cons vy Nil)) (Cons vx (Cons vy Nil))))),
+      fnConChk = mkHelperFn ['__deepEqConstrCheck'] (Cons ['cx'] (Cons ['cy'] (Cons ['x'] (Cons ['y'] Nil))))
+        (A.SIf (deqEqN (A.SApp ['__deepEqStr'] (Cons vcx (Cons vcy Nil))) (A.SNum 0))
+          (A.SNum 0)
+          (A.SApp ['__deepEqConstrFields'] (Cons vx (Cons vy (Cons (A.SNum 0)
+            (Cons (A.SApp ['funcArity'] (Cons (A.SApp ['lookup'] (Cons vcx Nil)) Nil)) Nil)))))),
+      fnFields = mkHelperFn ['__deepEqConstrFields'] (Cons ['x'] (Cons ['y'] (Cons ['i'] (Cons ['n'] Nil))))
+        (A.SIf (deqEqN vi vn)
+          (A.SNum 1)
+          (A.SApp ['__deepEqConstrFieldsStep'] (Cons vx (Cons vy (Cons vi (Cons vn Nil)))))),
+      fnStep = mkHelperFn ['__deepEqConstrFieldsStep'] (Cons ['x'] (Cons ['y'] (Cons ['i'] (Cons ['n'] Nil))))
+        (A.SIf (deqEqN (A.SApp ['__deepEq'] (Cons (A.SApp ['getField'] (Cons vx (Cons vi Nil)))
+                                               (Cons (A.SApp ['getField'] (Cons vy (Cons vi Nil))) Nil))) (A.SNum 0))
+          (A.SNum 0)
+          (A.SApp ['__deepEqConstrFields'] (Cons vx (Cons vy (Cons (A.SPrim ['+'] (Cons vi (Cons (A.SNum 1) Nil))) (Cons vn Nil)))))),
+      fnNeq = mkHelperFn ['__deepNeq'] (Cons ['x'] (Cons ['y'] Nil))
+        (A.SIf (deqEqN (A.SApp ['__deepEq'] (Cons vx (Cons vy Nil))) (A.SNum 1)) (A.SNum 0) (A.SNum 1)) in
+  Cons fnDeepEq (Cons fnDisp (Cons fnMixed (Cons fnStr (Cons fnCon (Cons fnConChk (Cons fnFields (Cons fnStep (Cons fnNeq Nil))))))))
+
+// == Fresh generator state for lifting passes ================================
+
+::LiftSt = LiftSt !cnt !emitted
+
+lsFresh pfx (LiftSt cnt em) = (C.append pfx (T.intToChars cnt), LiftSt (cnt + 1) em)
+lsEmit g (LiftSt cnt em) = LiftSt cnt (Cons g em)
+lsEmitted (LiftSt _ em) = em
+
+// == Pass 2: Lambda lifting ==================================================
+
+liftProgram tag (A.SProgram gs adts cafs) =
+  let !(gs2, stFin) = liftGroups tag gs (LiftSt 0 Nil) in
+  A.SProgram (C.append gs2 (C.reverse (lsEmitted stFin))) adts cafs
+
+liftGroups _ Nil st = (Nil, st)
+liftGroups tag (Cons (A.SFuncGroup n cs isCfp) rest) st =
+  let pfx = if (C.isNil tag) ['__lam_'] (C.append ['__lam_'] (C.append tag ['_'])),
+      !(cs2, st1) = liftClauses pfx cs st,
+      !(rest2, st2) = liftGroups tag rest st1 in
+  (Cons (A.SFuncGroup n cs2 isCfp) rest2, st2)
+
+liftClauses _ Nil st = (Nil, st)
+liftClauses pfx (Cons (A.SClause n ps rhs) rest) st =
+  let scope = C.cmSetAll (A.patVarsList ps) C.cmEmpty,
+      !(rhs2, st1) = liftRhs pfx scope rhs st,
+      !(rest2, st2) = liftClauses pfx rest st1 in
+  (Cons (A.SClause n ps rhs2) rest2, st2)
+
+liftRhs pfx scope (A.SPlain b) st =
+  let !(b2, st1) = liftExpr pfx scope b st in (A.SPlain b2, st1)
+liftRhs pfx scope (A.SGuardedClosed gs eb) st =
+  let !(gs2, st1) = liftGuards pfx scope gs st,
+      !(eb2, st2) = liftExpr pfx scope eb st1 in
+  (A.SGuardedClosed gs2 eb2, st2)
+liftRhs pfx scope (A.SGuardedOpen gs) st =
+  let !(gs2, st1) = liftGuards pfx scope gs st in (A.SGuardedOpen gs2, st1)
+
+liftGuards _ _ Nil st = (Nil, st)
+liftGuards pfx scope (Cons (A.SGuard c b) rest) st =
+  let !(c2, st1) = liftExpr pfx scope c st,
+      !(b2, st2) = liftExpr pfx scope b st1,
+      !(r2, st3) = liftGuards pfx scope rest st2 in
+  (Cons (A.SGuard c2 b2) r2, st3)
+
+liftExpr pfx scope (A.SLambda ps body) st =
+  let scope2 = C.cmSetAll ps scope,
+      !(body2, st1) = liftExpr pfx scope2 body st,
+      fvs = A.freeLocalVars scope (A.SLambda ps body2),
+      !(fnm, st2) = lsFresh pfx st1,
+      newG = A.SFuncGroup fnm (Cons (A.SClause fnm (A.mkVarPats (C.append fvs ps)) (A.SPlain body2)) Nil) False,
+      st3 = lsEmit newG st2 in
+  (A.SApp fnm (A.mkVarExprs fvs), st3)
+liftExpr pfx scope (A.SIf c t e) st =
+  let !(c2, st1) = liftExpr pfx scope c st,
+      !(t2, st2) = liftExpr pfx scope t st1,
+      !(e2, st3) = liftExpr pfx scope e st2 in
+  (A.SIf c2 t2 e2, st3)
+liftExpr pfx scope (A.SApp n as) st =
+  let !(as2, st1) = liftList pfx scope as st in (A.SApp n as2, st1)
+liftExpr pfx scope (A.SPrim o as) st =
+  let !(as2, st1) = liftList pfx scope as st in (A.SPrim o as2, st1)
+liftExpr pfx scope (A.SCt n as) st =
+  let !(as2, st1) = liftList pfx scope as st in (A.SCt n as2, st1)
+liftExpr pfx scope (A.SCase sc bs) st =
+  let !(sc2, st1) = liftExpr pfx scope sc st,
+      !(bs2, st2) = liftBranches pfx scope bs st1 in
+  (A.SCase sc2 bs2, st2)
+liftExpr pfx scope (A.SLet lbs b) st =
+  let scope2 = C.cmSetAll (C.map A.slbName lbs) scope,
+      !(lbs2, st1) = liftBinds pfx scope2 lbs st,
+      !(b2, st2) = liftExpr pfx scope2 b st1 in
+  (A.SLet lbs2 b2, st2)
+liftExpr pfx scope (A.STry b h) st =
+  let !(b2, st1) = liftExpr pfx scope b st,
+      !(h2, st2) = liftExpr pfx scope h st1 in
+  (A.STry b2 h2, st2)
+liftExpr pfx scope (A.SThrow nr p) st =
+  let !(nr2, st1) = liftExpr pfx scope nr st,
+      !(p2, st2) = liftExpr pfx scope p st1 in
+  (A.SThrow nr2 p2, st2)
+liftExpr pfx scope (A.SListComp hd qs) st =
+  let !(qs2, scopeAfter, st1) = liftQuals pfx scope qs st,
+      !(hd2, st2) = liftExpr pfx scopeAfter hd st1 in
+  (A.SListComp hd2 qs2, st2)
+liftExpr _ _ e st = (e, st)
+
+liftList _ _ Nil st = (Nil, st)
+liftList pfx scope (Cons e r) st =
+  let !(e2, st1) = liftExpr pfx scope e st,
+      !(r2, st2) = liftList pfx scope r st1 in
+  (Cons e2 r2, st2)
+
+liftBranches _ _ Nil st = (Nil, st)
+liftBranches pfx scope (Cons (A.SCaseBranch c vs b) r) st =
+  let !(b2, st1) = liftExpr pfx (C.cmSetAll vs scope) b st,
+      !(r2, st2) = liftBranches pfx scope r st1 in
+  (Cons (A.SCaseBranch c vs b2) r2, st2)
+
+liftBinds _ _ Nil st = (Nil, st)
+liftBinds pfx scope (Cons (A.SLetBinding n s r) rest) st =
+  let !(r2, st1) = liftExpr pfx scope r st,
+      !(rest2, st2) = liftBinds pfx scope rest st1 in
+  (Cons (A.SLetBinding n s r2) rest2, st2)
+
+liftQuals _ scope Nil st = (Nil, scope, st)
+liftQuals pfx scope (Cons (A.SGen p e) rest) st =
+  let !(e2, st1) = liftExpr pfx scope e st,
+      !(r2, scopeAfter, st2) = liftQuals pfx (C.cmSetAll (A.patVars p) scope) rest st1 in
+  (Cons (A.SGen p e2) r2, scopeAfter, st2)
+liftQuals pfx scope (Cons (A.SFilter e) rest) st =
+  let !(e2, st1) = liftExpr pfx scope e st,
+      !(r2, scopeAfter, st2) = liftQuals pfx scope rest st1 in
+  (Cons (A.SFilter e2) r2, scopeAfter, st2)
+
+// == Pass 3: ZF comprehension CPS desugaring =================================
+
+desugarZFProgram tag (A.SProgram gs adts cafs) =
+  let !(gs2, stFin) = zfGroups tag gs (LiftSt 0 Nil) in
+  A.SProgram (C.append gs2 (C.reverse (lsEmitted stFin))) adts cafs
+
+zfGroups _ Nil st = (Nil, st)
+zfGroups tag (Cons (A.SFuncGroup n cs isCfp) rest) st =
+  let pfx = prefixWithTag tag (C.append (mangleIfOp n) ['__zf']),
+      !(cs2, st1) = zfClauses pfx cs st,
+      !(rest2, st2) = zfGroups tag rest st1 in
+  (Cons (A.SFuncGroup n cs2 isCfp) rest2, st2)
+
+zfClauses _ Nil st = (Nil, st)
+zfClauses pfx (Cons (A.SClause n ps rhs) rest) st =
+  let scope = C.cmSetAll (A.patVarsList ps) C.cmEmpty,
+      !(rhs2, st1) = zfRhs pfx scope rhs st,
+      !(rest2, st2) = zfClauses pfx rest st1 in
+  (Cons (A.SClause n ps rhs2) rest2, st2)
+
+zfRhs pfx scope (A.SPlain b) st =
+  let !(b2, st1) = zfExpr pfx scope b st in (A.SPlain b2, st1)
+zfRhs pfx scope (A.SGuardedClosed gs eb) st =
+  let !(gs2, st1) = zfGuards pfx scope gs st,
+      !(eb2, st2) = zfExpr pfx scope eb st1 in
+  (A.SGuardedClosed gs2 eb2, st2)
+zfRhs pfx scope (A.SGuardedOpen gs) st =
+  let !(gs2, st1) = zfGuards pfx scope gs st in (A.SGuardedOpen gs2, st1)
+
+zfGuards _ _ Nil st = (Nil, st)
+zfGuards pfx scope (Cons (A.SGuard c b) rest) st =
+  let !(c2, st1) = zfExpr pfx scope c st,
+      !(b2, st2) = zfExpr pfx scope b st1,
+      !(r2, st3) = zfGuards pfx scope rest st2 in
+  (Cons (A.SGuard c2 b2) r2, st3)
+
+zfExpr pfx scope (A.SListComp hd qs) st =
+  let !(qs2, scopeAfter, st1) = zfQuals pfx scope qs st,
+      !(hd2, st2) = zfExpr pfx scopeAfter hd st1 in
+  desugarQuals pfx scope hd2 qs2 (A.SCt A.nilConName Nil) st2
+zfExpr pfx scope (A.SIf c t e) st =
+  let !(c2, st1) = zfExpr pfx scope c st,
+      !(t2, st2) = zfExpr pfx scope t st1,
+      !(e2, st3) = zfExpr pfx scope e st2 in
+  (A.SIf c2 t2 e2, st3)
+zfExpr pfx scope (A.SApp n as) st =
+  let !(as2, st1) = zfList pfx scope as st in (A.SApp n as2, st1)
+zfExpr pfx scope (A.SPrim o as) st =
+  let !(as2, st1) = zfList pfx scope as st in (A.SPrim o as2, st1)
+zfExpr pfx scope (A.SCt n as) st =
+  let !(as2, st1) = zfList pfx scope as st in (A.SCt n as2, st1)
+zfExpr pfx scope (A.SCase sc bs) st =
+  let !(sc2, st1) = zfExpr pfx scope sc st,
+      !(bs2, st2) = zfBranches pfx scope bs st1 in
+  (A.SCase sc2 bs2, st2)
+zfExpr pfx scope (A.SLet lbs b) st =
+  let scope2 = C.cmSetAll (C.map A.slbName lbs) scope,
+      !(lbs2, st1) = zfBinds pfx scope2 lbs st,
+      !(b2, st2) = zfExpr pfx scope2 b st1 in
+  (A.SLet lbs2 b2, st2)
+zfExpr pfx scope (A.STry b h) st =
+  let !(b2, st1) = zfExpr pfx scope b st,
+      !(h2, st2) = zfExpr pfx scope h st1 in
+  (A.STry b2 h2, st2)
+zfExpr pfx scope (A.SThrow nr p) st =
+  let !(nr2, st1) = zfExpr pfx scope nr st,
+      !(p2, st2) = zfExpr pfx scope p st1 in
+  (A.SThrow nr2 p2, st2)
+zfExpr _ _ e st = (e, st)
+
+zfList _ _ Nil st = (Nil, st)
+zfList pfx scope (Cons e r) st =
+  let !(e2, st1) = zfExpr pfx scope e st,
+      !(r2, st2) = zfList pfx scope r st1 in
+  (Cons e2 r2, st2)
+
+zfBranches _ _ Nil st = (Nil, st)
+zfBranches pfx scope (Cons (A.SCaseBranch c vs b) r) st =
+  let !(b2, st1) = zfExpr pfx (C.cmSetAll vs scope) b st,
+      !(r2, st2) = zfBranches pfx scope r st1 in
+  (Cons (A.SCaseBranch c vs b2) r2, st2)
+
+zfBinds _ _ Nil st = (Nil, st)
+zfBinds pfx scope (Cons (A.SLetBinding n s r) rest) st =
+  let !(r2, st1) = zfExpr pfx scope r st,
+      !(rest2, st2) = zfBinds pfx scope rest st1 in
+  (Cons (A.SLetBinding n s r2) rest2, st2)
+
+zfQuals _ scope Nil st = (Nil, scope, st)
+zfQuals pfx scope (Cons (A.SGen p e) rest) st =
+  let !(e2, st1) = zfExpr pfx scope e st,
+      !(r2, scopeAfter, st2) = zfQuals pfx (C.cmSetAll (A.patVars p) scope) rest st1 in
+  (Cons (A.SGen p e2) r2, scopeAfter, st2)
+zfQuals pfx scope (Cons (A.SFilter e) rest) st =
+  let !(e2, st1) = zfExpr pfx scope e st,
+      !(r2, scopeAfter, st2) = zfQuals pfx scope rest st1 in
+  (Cons (A.SFilter e2) r2, scopeAfter, st2)
+
+desugarQuals _ _ hd Nil tailE st =
+  (A.SCt A.consConName (Cons hd (Cons tailE Nil)), st)
+desugarQuals pfx scope hd (Cons (A.SFilter cond) rest) tailE st =
+  let !(thenE, st1) = desugarQuals pfx scope hd rest tailE st in
+  (A.SIf cond thenE tailE, st1)
+desugarQuals pfx scope hd (Cons (A.SGen pat genExpr) rest) tailE st =
+  let !(fnm, st1) = lsFresh pfx st,
+      !(contN, st2) = lsFresh pfx st1,
+      !(lstN, st3) = lsFresh pfx st2,
+      !(tailN, st4) = lsFresh pfx st3,
+      !(elN, st5) = case pat
+                      (A.PVar n _ -> (n, st4))
+                      (_ -> lsFresh pfx st4),
+      fvs = A.freeLocalVars scope (A.SListComp hd (Cons (A.SGen pat (A.SCt A.nilConName Nil)) rest)),
+      selfCall = A.SApp fnm (C.append (A.mkVarExprs fvs) (Cons (A.SVar contN) (Cons (A.SVar tailN) Nil))),
+      scopeNext = C.cmSetAll (A.patVars pat) scope,
+      !(onMatch, st6) = desugarQuals pfx scopeNext hd rest selfCall st5,
+      !(matchE, st7) = bindGenPat pfx pat (A.SVar elN) onMatch selfCall st6,
+      bNil = A.SCaseBranch A.nilConName Nil (A.SVar contN),
+      bCons = A.SCaseBranch A.consConName (Cons elN (Cons tailN Nil)) matchE,
+      loopBody = A.SCase (A.SVar lstN) (Cons bNil (Cons bCons Nil)),
+      loopPs = C.append fvs (Cons contN (Cons lstN Nil)),
+      loopG = A.SFuncGroup fnm (Cons (A.SClause fnm (A.mkVarPats loopPs) (A.SPlain loopBody)) Nil) False,
+      st8 = lsEmit loopG st7 in
+  (A.SApp fnm (C.append (A.mkVarExprs fvs) (Cons tailE (Cons genExpr Nil))), st8)
+
+bindGenPat _ (A.PVar _ _) _ onMatch _ st = (onMatch, st)
+bindGenPat _ A.PWild _ onMatch _ st = (onMatch, st)
+bindGenPat _ (A.PLit v) scrut onMatch elseVal st =
+  (A.SIf (A.SPrim A.eqOp (Cons scrut (Cons (A.SNum v) Nil))) onMatch elseVal, st)
+bindGenPat pfx (A.PCon con args) scrut onMatch elseVal st =
+  let !(fieldNames, binds, st1) = genPatFields pfx args st,
+      !(body, st2) = bindGenNested pfx binds onMatch elseVal st1,
+      brMatch = A.SCaseBranch con fieldNames body,
+      brWild = A.SCaseBranch A.wildConTag Nil elseVal in
+  (A.SCase scrut (Cons brMatch (Cons brWild Nil)), st2)
+
+genPatFields _ Nil st = (Nil, Nil, st)
+genPatFields pfx (Cons (A.PVar n _) rest) st =
+  let !(frest, binds, st1) = genPatFields pfx rest st in
+  (Cons n frest, binds, st1)
+genPatFields pfx (Cons p rest) st =
+  let !(fnm, st1) = lsFresh pfx st,
+      !(frest, binds, st2) = genPatFields pfx rest st1 in
+  (Cons fnm frest, Cons (fnm, p) binds, st2)
+
+bindGenNested _ Nil onMatch _ st = (onMatch, st)
+bindGenNested pfx (Cons (fnm, subPat) rest) onMatch elseVal st =
+  let !(inner, st1) = bindGenNested pfx rest onMatch elseVal st in
+  bindGenPat pfx subPat (A.SVar fnm) inner elseVal st1
+
+// == Pass 4: Pattern & Guard Compilation =====================================
+
+::MRow = MRow !pats !rhs
+
+compileProgram tag (A.SProgram gs adts cafs) =
+  let topSet = C.cmSetAll (A.topNamesOf (A.SProgram gs adts cafs)) C.cmEmpty,
+      !(gs2, stFin) = compileGroups tag topSet gs (LiftSt 0 Nil) in
+  A.SProgram (C.append gs2 (C.reverse (lsEmitted stFin))) adts cafs
+
+compileGroups _ _ Nil st = (Nil, st)
+compileGroups tag topSet (Cons (A.SFuncGroup n cs isCfp) rest) st =
+  let !(g2, st1) = compileGroup tag topSet n cs isCfp st,
+      !(rest2, st2) = compileGroups tag topSet rest st1 in
+  (Cons g2 rest2, st2)
+
+compileGroup _ _ n Nil isCfp st = (A.SFuncGroup n Nil isCfp, st)
+compileGroup tag topSet n cs isCfp st =
+  let !ar = case cs (Cons (A.SClause _ ps _) _ -> C.length ps),
+      !sameAr = C.all (\(A.SClause _ ps _) -> eqnum (C.length ps) ar) cs in
+  if (boolNot sameAr)
+    (error (T.charsToStr (C.append ['compileGroup: '] (C.append n [' clauses differ in arity\n']))))
+    (let pfx = prefixWithTag tag (C.append (mangleIfOp n) ['__pat']),
+         strictFlags = strictFlagsFrom 0 ar cs,
+         // Fast path for single-clause plain var parameters
+         allPlain = C.isNil (C.drop 1 cs) /\ C.all isVarPat (case cs (Cons (A.SClause _ ps _) _ -> ps)) in
+     if allPlain
+       (let ps0 = case cs (Cons (A.SClause _ ps _) _ -> ps),
+            scope0 = C.cmSetAll (A.patVarsList ps0) C.cmEmpty,
+            !(rhs2, st1) = compileSinglePlain scope0 pfx (case cs (Cons (A.SClause _ _ r) _ -> r)) st in
+        (A.SFuncGroup n (Cons (A.SClause n ps0 rhs2) Nil) isCfp, st1))
+       (let !(paramNames, st1) = chooseParamNames pfx topSet 0 ar cs C.cmEmpty st,
+            params = mkParamsWithStrict strictFlags paramNames,
+            scope0 = C.cmSetAll paramNames C.cmEmpty,
+            rows = C.map (\(A.SClause _ ps r) -> MRow ps r) cs,
+            !(body, st2) = compileMatrix pfx scope0 n paramNames rows st1 in
+        (A.SFuncGroup n (Cons (A.SClause n params (A.SPlain body)) Nil) isCfp, st2)))
+
+isVarPat (A.PVar _ _) = True
+isVarPat _ = False
+
+strictFlagsFrom !i !ar cs =
+  if (i >= ar)
+    Nil
+    (Cons (C.all (\(A.SClause _ ps _) -> patAtStrict i ps) cs) (strictFlagsFrom (i + 1) ar cs))
+
+patAtStrict !i ps =
+  case (C.drop i ps)
+    (Cons (A.PVar _ s) _ -> s)
+    (_ -> False)
+
+mkParamsWithStrict Nil _ = Nil
+mkParamsWithStrict (Cons s ss) (Cons n ns) = Cons (A.PVar n s) (mkParamsWithStrict ss ns)
+mkParamsWithStrict _ _ = Nil
+
+// Prefer clause-0 variable name when valid and non-colliding.
+chooseParamNames pfx topSet !i !ar cs used st =
+  if (i >= ar)
+    (Nil, st)
+    (let cand = case cs
+                  (Cons (A.SClause _ ps _) _ ->
+                    case (C.drop i ps)
+                      (Cons (A.PVar nm _) _ -> nm)
+                      (_ -> Nil))
+                  (_ -> Nil),
+         canUse = boolNot (C.isNil cand) /\ boolNot (C.cmHas cand topSet) /\
+                  boolNot (C.cmHas cand A.primNameSet) /\ boolNot (C.cmHas cand used) /\
+                  C.all (\(A.SClause _ ps _) ->
+                    case (C.drop i ps)
+                      (Cons (A.PVar nm _) _ -> T.charsEq nm cand)
+                      (_ -> False)) cs in
+     if canUse
+       (let !(rest, st1) = chooseParamNames pfx topSet (i + 1) ar cs (C.cmPut cand True used) st in
+        (Cons cand rest, st1))
+       (let !(fnm, st1) = lsFresh pfx st,
+            !(rest, st2) = chooseParamNames pfx topSet (i + 1) ar cs (C.cmPut fnm True used) st1 in
+        (Cons fnm rest, st2)))
+
+compileSinglePlain scope pfx (A.SPlain b) st =
+  let !(b2, st1) = liftLeafIfNeeded pfx scope b st in (A.SPlain b2, st1)
+compileSinglePlain scope pfx (A.SGuardedClosed gs eb) st =
+  let !(b2, st1) = liftLeafIfNeeded pfx scope (buildGuardChain gs eb) st in (A.SPlain b2, st1)
+compileSinglePlain scope pfx (A.SGuardedOpen gs) st =
+  let !(b2, st1) = liftLeafIfNeeded pfx scope (buildGuardChainOpen gs (A.SApp ['error'] (Cons (A.SStr ['no match']) Nil))) st in
+  (A.SPlain b2, st1)
+
+buildGuardChain Nil eb = eb
+buildGuardChain (Cons (A.SGuard c b) rest) eb = A.SIf c b (buildGuardChain rest eb)
+
+buildGuardChainOpen Nil fb = fb
+buildGuardChainOpen (Cons (A.SGuard c b) rest) fb = A.SIf c b (buildGuardChainOpen rest fb)
+
+liftLeafIfNeeded pfx scope (A.SLet lbs b) st =
+  let expr = A.SLet lbs b,
+      fvs = A.freeLocalVars scope expr,
+      !(fnm, st1) = lsFresh pfx st,
+      newG = A.SFuncGroup fnm (Cons (A.SClause fnm (A.mkVarPats fvs) (A.SPlain expr)) Nil) False,
+      st2 = lsEmit newG st1 in
+  (A.SApp fnm (A.mkVarExprs fvs), st2)
+liftLeafIfNeeded _ _ e st = (e, st)
+
+noMatchErr fnName = A.SApp ['error'] (Cons (A.SStr (C.append ['no match in '] fnName)) Nil)
+
+compileMatrix _ _ fnName _ Nil st = (noMatchErr fnName, st)
+compileMatrix pfx scope fnName Nil rows st = compileLeafList pfx scope fnName rows st
+compileMatrix pfx scope fnName (Cons s0 srest) rows st =
+  if (C.all (\(MRow ps _) -> isVarOrWild (C.take 1 ps)) rows)
+    (let rows2 = C.map (\(MRow ps rhs) ->
+                   case ps
+                     (Cons (A.PVar vn _) prest -> MRow prest (substRhs vn s0 rhs))
+                     (Cons _ prest -> MRow prest rhs)
+                     (Nil -> MRow Nil rhs)) rows in
+     compileMatrix pfx scope fnName srest rows2 st)
+    (let ck = colKind rows 0 in
+     if (eqnum ck 3)
+       (error (T.charsToStr (C.append ['compileMatrix: mixed literal and constructor patterns in '] (C.append fnName ['\n']))))
+       (if (eqnum ck 1)
+         (compileLitCol pfx scope fnName s0 srest rows st)
+         (compileConCol pfx scope fnName s0 srest rows st)))
+
+isVarOrWild (Cons (A.PVar _ _) _) = True
+isVarOrWild (Cons A.PWild _) = True
+isVarOrWild _ = False
+
+// 0=none, 1=lit, 2=con, 3=mixed
+colKind Nil !acc = acc
+colKind (Cons (MRow (Cons (A.PLit _) _) _) rest) !acc =
+  if (eqnum acc 2) 3 (colKind rest 1)
+colKind (Cons (MRow (Cons (A.PCon _ _) _) _) rest) !acc =
+  if (eqnum acc 1) 3 (colKind rest 2)
+colKind (Cons _ rest) !acc = colKind rest acc
+
+compileLeafList _ _ fnName Nil st = (noMatchErr fnName, st)
+compileLeafList pfx scope fnName (Cons (MRow _ rhs) rest) st =
+  case rhs
+    (A.SPlain b -> liftLeafIfNeeded pfx scope b st)
+    (A.SGuardedClosed gs eb -> liftLeafIfNeeded pfx scope (buildGuardChain gs eb) st)
+    (A.SGuardedOpen gs ->
+      let !(fb, st1) = compileLeafList pfx scope fnName rest st in
+      liftLeafIfNeeded pfx scope (buildGuardChainOpen gs fb) st1)
+
+// Literal column compilation
+distinctLits Nil seen acc = C.reverse acc
+distinctLits (Cons (MRow (Cons (A.PLit n) _) _) rest) seen acc =
+  if (C.imHas n seen) (distinctLits rest seen acc) (distinctLits rest (C.imPut n True seen) (Cons n acc))
+distinctLits (Cons _ rest) seen acc = distinctLits rest seen acc
+
+rowsForLit _ _ Nil = Nil
+rowsForLit !v s0 (Cons (MRow (Cons p prest) rhs) rest) =
+  case p
+    (A.PLit n -> if (eqnum n v) (Cons (MRow prest rhs) (rowsForLit v s0 rest)) (rowsForLit v s0 rest))
+    (A.PVar vn _ -> Cons (MRow prest (substRhs vn s0 rhs)) (rowsForLit v s0 rest))
+    (A.PWild -> Cons (MRow prest rhs) (rowsForLit v s0 rest))
+    (_ -> rowsForLit v s0 rest)
+rowsForLit v s0 (Cons _ rest) = rowsForLit v s0 rest
+
+varOnlyRows _ Nil = Nil
+varOnlyRows s0 (Cons (MRow (Cons p prest) rhs) rest) =
+  case p
+    (A.PVar vn _ -> Cons (MRow prest (substRhs vn s0 rhs)) (varOnlyRows s0 rest))
+    (A.PWild -> Cons (MRow prest rhs) (varOnlyRows s0 rest))
+    (_ -> varOnlyRows s0 rest)
+varOnlyRows s0 (Cons _ rest) = varOnlyRows s0 rest
+
+compileLitCol pfx scope fnName s0 srest rows st =
+  let lits = distinctLits rows C.imEmpty Nil in
+  compileLitBranches pfx scope fnName s0 srest rows lits st
+
+compileLitBranches pfx scope fnName s0 srest rows Nil st =
+  let vrows = varOnlyRows s0 rows in
+  if (C.isNil vrows) (noMatchErr fnName, st) (compileMatrix pfx scope fnName srest vrows st)
+compileLitBranches pfx scope fnName s0 srest rows (Cons v vs) st =
+  let !(thenE, st1) = compileMatrix pfx scope fnName srest (rowsForLit v s0 rows) st,
+      !(elseE, st2) = compileLitBranches pfx scope fnName s0 srest rows vs st1 in
+  (A.SIf (A.SPrim A.eqOp (Cons (A.SVar s0) (Cons (A.SNum v) Nil))) thenE elseE, st2)
+
+// Constructor column compilation
+distinctCons Nil seen acc = C.reverse acc
+distinctCons (Cons (MRow (Cons (A.PCon c args) _) _) rest) seen acc =
+  if (C.cmHas c seen)
+    (distinctCons rest seen acc)
+    (distinctCons rest (C.cmPut c True seen) (Cons (c, C.length args) acc))
+distinctCons (Cons _ rest) seen acc = distinctCons rest seen acc
+
+freshFieldNames _ 0 st = (Nil, st)
+freshFieldNames pfx !k st =
+  let !(fnm, st1) = lsFresh pfx st,
+      !(frest, st2) = freshFieldNames pfx (k - 1) st1 in
+  (Cons fnm frest, st2)
+
+rowsForCon _ _ _ _ Nil = Nil
+rowsForCon c !ar s0 fns (Cons (MRow (Cons p prest) rhs) rest) =
+  case p
+    (A.PCon c2 args ->
+      if (T.charsEq c c2)
+        (if (neqnum (C.length args) ar)
+          (error (T.charsToStr (C.append ['compileMatrix: arity mismatch on constructor '] (C.append c ['\n']))))
+          (Cons (MRow (C.append args prest) rhs) (rowsForCon c ar s0 fns rest)))
+        (rowsForCon c ar s0 fns rest))
+    (A.PVar vn _ ->
+      Cons (MRow (C.append (C.map (\_ -> A.PWild) fns) prest) (substRhs vn s0 rhs)) (rowsForCon c ar s0 fns rest))
+    (A.PWild ->
+      Cons (MRow (C.append (C.map (\_ -> A.PWild) fns) prest) rhs) (rowsForCon c ar s0 fns rest))
+    (_ -> rowsForCon c ar s0 fns rest)
+rowsForCon c ar s0 fns (Cons _ rest) = rowsForCon c ar s0 fns rest
+
+compileConCol pfx scope fnName s0 srest rows st =
+  let cons = distinctCons rows C.cmEmpty Nil,
+      !(bs, st1) = compileConBranches pfx scope fnName s0 srest rows cons st,
+      vrows = varOnlyRows s0 rows in
+  if (C.isNil vrows)
+    (A.SCase (A.SVar s0) bs, st1)
+    (let !(wBody, st2) = compileMatrix pfx scope fnName srest vrows st1 in
+     (A.SCase (A.SVar s0) (C.append bs (Cons (A.SCaseBranch A.wildConTag Nil wBody) Nil)), st2))
+
+compileConBranches _ _ _ _ _ _ Nil st = (Nil, st)
+compileConBranches pfx scope fnName s0 srest rows (Cons (c, ar) rest) st =
+  let !(fnames, st1) = freshFieldNames pfx ar st,
+      subRows = rowsForCon c ar s0 fnames rows,
+      !(body, st2) = compileMatrix pfx (C.cmSetAll fnames scope) fnName (C.append fnames srest) subRows st1,
+      !(brest, st3) = compileConBranches pfx scope fnName s0 srest rows rest st2 in
+  (Cons (A.SCaseBranch c fnames body) brest, st3)
+
+// Shadow-aware substitution `vn -> scrut` in MRow rhs.
+substRhs vn scrut rhs =
+  if (T.charsEq vn scrut)
+    rhs
+    (case rhs
+      (A.SPlain b -> A.SPlain (substExpr vn scrut b))
+      (A.SGuardedClosed gs eb ->
+        A.SGuardedClosed (C.map (\(A.SGuard c b) -> A.SGuard (substExpr vn scrut c) (substExpr vn scrut b)) gs)
+                         (substExpr vn scrut eb))
+      (A.SGuardedOpen gs ->
+        A.SGuardedOpen (C.map (\(A.SGuard c b) -> A.SGuard (substExpr vn scrut c) (substExpr vn scrut b)) gs)))
+
+substExpr vn scrut (A.SVar v) = if (T.charsEq v vn) (A.SVar scrut) (A.SVar v)
+substExpr vn scrut (A.SApp n as) =
+  A.SApp (if (T.charsEq n vn) scrut n) (C.map (substExpr vn scrut) as)
+substExpr vn scrut (A.SPrim o as) = A.SPrim o (C.map (substExpr vn scrut) as)
+substExpr vn scrut (A.SCt n as) = A.SCt n (C.map (substExpr vn scrut) as)
+substExpr vn scrut (A.SIf c t e) =
+  A.SIf (substExpr vn scrut c) (substExpr vn scrut t) (substExpr vn scrut e)
+substExpr vn scrut (A.SCase sc bs) =
+  A.SCase (substExpr vn scrut sc)
+    (C.map (\(A.SCaseBranch c vs b) ->
+      if (A.memberName vn vs) (A.SCaseBranch c vs b) (A.SCaseBranch c vs (substExpr vn scrut b))) bs)
+substExpr vn scrut (A.SLet lbs b) =
+  if (C.any (\lb -> T.charsEq (A.slbName lb) vn) lbs)
+    (A.SLet lbs b)
+    (A.SLet (C.map (\(A.SLetBinding n s r) -> A.SLetBinding n s (substExpr vn scrut r)) lbs) (substExpr vn scrut b))
+substExpr vn scrut (A.STry b h) = A.STry (substExpr vn scrut b) (substExpr vn scrut h)
+substExpr vn scrut (A.SThrow nr p) = A.SThrow (substExpr vn scrut nr) (substExpr vn scrut p)
+substExpr _ _ e = e
+
+// == Pass 5: Nested & cyclic let lifting =====================================
+
+liftLetsProgram tag (A.SProgram gs adts cafs) =
+  let !(gs2, stFin) = llGroups tag gs (LiftSt 0 Nil) in
+  A.SProgram (C.append gs2 (C.reverse (lsEmitted stFin))) adts cafs
+
+llGroups _ Nil st = (Nil, st)
+llGroups tag (Cons (A.SFuncGroup n cs isCfp) rest) st =
+  let pfxLet = prefixWithTag tag (C.append (mangleIfOp n) ['__let']),
+      pfxCyc = prefixWithTag tag (C.append (mangleIfOp n) ['__cyc']),
+      !(cs2, st1) = llClauses pfxLet pfxCyc cs st,
+      !(rest2, st2) = llGroups tag rest st1 in
+  (Cons (A.SFuncGroup n cs2 isCfp) rest2, st2)
+
+llClauses _ _ Nil st = (Nil, st)
+llClauses pfxL pfxC (Cons (A.SClause n ps (A.SPlain body)) rest) st =
+  let scope = C.cmSetAll (A.patVarsList ps) C.cmEmpty,
+      !(body2, st1) = llBody pfxL pfxC scope body st,
+      !(rest2, st2) = llClauses pfxL pfxC rest st1 in
+  (Cons (A.SClause n ps (A.SPlain body2)) rest2, st2)
+llClauses pfxL pfxC (Cons c rest) st =
+  let !(rest2, st1) = llClauses pfxL pfxC rest st in (Cons c rest2, st1)
+
+llBody pfxL pfxC scope (A.SLet lbs body) st =
+  llLetExpr pfxL pfxC scope lbs body st
+llBody pfxL pfxC scope e st = llLift pfxL pfxC scope e st
+
+llLetExpr pfxL pfxC scope lbs body st =
+  let scope2 = C.cmSetAll (C.map A.slbName lbs) scope,
+      !(lbs1, st1) = llBinds pfxL pfxC scope2 lbs st,
+      !(lbs2, st2) = cycFloat pfxC lbs1 st1,
+      !(body2, st3) = llLift pfxL pfxC scope2 body st2 in
+  (A.SLet lbs2 body2, st3)
+
+llBinds _ _ _ Nil st = (Nil, st)
+llBinds pfxL pfxC scope (Cons (A.SLetBinding n s rhs) rest) st =
+  let !(rhs2, st1) = llLift pfxL pfxC scope rhs st,
+      !(rest2, st2) = llBinds pfxL pfxC scope rest st1 in
+  (Cons (A.SLetBinding n s rhs2) rest2, st2)
+
+llLift pfxL pfxC scope (A.SLet lbs body) st =
+  let !(lifted, st1) = llLetExpr pfxL pfxC scope lbs body st,
+      caps = A.freeLocalVars scope lifted,
+      !(fnm, st2) = lsFresh pfxL st1,
+      newG = A.SFuncGroup fnm (Cons (A.SClause fnm (A.mkVarPats caps) (A.SPlain lifted)) Nil) False,
+      st3 = lsEmit newG st2 in
+  (A.SApp fnm (A.mkVarExprs caps), st3)
+llLift pfxL pfxC scope (A.SIf c t e) st =
+  let !(c2, st1) = llLift pfxL pfxC scope c st,
+      !(t2, st2) = llLift pfxL pfxC scope t st1,
+      !(e2, st3) = llLift pfxL pfxC scope e st2 in
+  (A.SIf c2 t2 e2, st3)
+llLift pfxL pfxC scope (A.SApp n as) st =
+  let !(as2, st1) = llList pfxL pfxC scope as st in (A.SApp n as2, st1)
+llLift pfxL pfxC scope (A.SPrim o as) st =
+  let !(as2, st1) = llList pfxL pfxC scope as st in (A.SPrim o as2, st1)
+llLift pfxL pfxC scope (A.SCt n as) st =
+  let !(as2, st1) = llList pfxL pfxC scope as st in (A.SCt n as2, st1)
+llLift pfxL pfxC scope (A.SCase sc bs) st =
+  let !(sc2, st1) = llLift pfxL pfxC scope sc st,
+      !(bs2, st2) = llBranches pfxL pfxC scope bs st1 in
+  (A.SCase sc2 bs2, st2)
+llLift pfxL pfxC scope (A.STry b h) st =
+  let !(b2, st1) = llLift pfxL pfxC scope b st,
+      !(h2, st2) = llLift pfxL pfxC scope h st1 in
+  (A.STry b2 h2, st2)
+llLift pfxL pfxC scope (A.SThrow nr p) st =
+  let !(nr2, st1) = llLift pfxL pfxC scope nr st,
+      !(p2, st2) = llLift pfxL pfxC scope p st1 in
+  (A.SThrow nr2 p2, st2)
+llLift _ _ _ e st = (e, st)
+
+llList _ _ _ Nil st = (Nil, st)
+llList pfxL pfxC scope (Cons e r) st =
+  let !(e2, st1) = llLift pfxL pfxC scope e st,
+      !(r2, st2) = llList pfxL pfxC scope r st1 in
+  (Cons e2 r2, st2)
+
+llBranches _ _ _ Nil st = (Nil, st)
+llBranches pfxL pfxC scope (Cons (A.SCaseBranch c vs b) r) st =
+  let !(b2, st1) = llLift pfxL pfxC (C.cmSetAll vs scope) b st,
+      !(r2, st2) = llBranches pfxL pfxC scope r st1 in
+  (Cons (A.SCaseBranch c vs b2) r2, st2)
+
+// Cyclic let argument floating (cycFloat)
+cycFloat pfxC lbs st =
+  let nameSet = C.cmSetAll (C.map A.slbName lbs) C.cmEmpty,
+      rmap = C.foldl (\m (A.SLetBinding n _ rhs) -> C.cmPut n rhs m) C.cmEmpty lbs,
+      cycNames = C.filter (\n -> cycIsCyclic nameSet rmap n) (C.map A.slbName lbs) in
+  if (C.isNil cycNames)
+    (lbs, st)
+    (cycFloatBinds pfxC (C.cmSetAll cycNames C.cmEmpty) lbs st)
+
+cycIsCyclic nameSet rmap n =
+  C.cmHas n (cycReach nameSet rmap C.cmEmpty (cycNestedRefs nameSet rmap n))
+
+cycNestedRefs nameSet rmap n =
+  C.filter (\x -> C.cmHas x nameSet) (cycNonDirect nameSet (C.cmGetOr n (A.SNum 0) rmap))
+
+cycNonDirect nameSet (A.SCt _ as) = C.concatMap (cycNonDirectArg nameSet) as
+cycNonDirect nameSet (A.SApp f as) = Cons f (C.concatMap (cycNonDirectArg nameSet) as)
+cycNonDirect _ (A.SVar _) = Nil
+cycNonDirect nameSet rhs = A.freeLocalVars nameSet rhs
+
+cycNonDirectArg _ (A.SVar _) = Nil
+cycNonDirectArg nameSet a = A.freeLocalVars nameSet a
+
+cycReach _ _ seen Nil = seen
+cycReach nameSet rmap seen (Cons n rest) =
+  if (C.cmHas n seen)
+    (cycReach nameSet rmap seen rest)
+    (cycReach nameSet rmap (C.cmPut n True seen) (C.append (cycNestedRefs nameSet rmap n) rest))
+
+cycFloatBinds _ _ Nil st = (Nil, st)
+cycFloatBinds pfxC cycSet (Cons (A.SLetBinding n s rhs) rest) st =
+  let !(b1, st1) = if (C.cmHas n cycSet)
+                     (cycFloatRhs pfxC cycSet n s rhs st)
+                     (Cons (A.SLetBinding n s rhs) Nil, st),
+      !(b2, st2) = cycFloatBinds pfxC cycSet rest st1 in
+  (C.append b1 b2, st2)
+
+cycFloatRhs pfxC cycSet n !s (A.SCt c as) st =
+  let !(as2, extra, st1) = cycArgs pfxC cycSet as st in
+  (Cons (A.SLetBinding n s (A.SCt c as2)) extra, st1)
+cycFloatRhs pfxC cycSet n !s (A.SApp f as) st =
+  let !(as2, extra, st1) = cycArgs pfxC cycSet as st in
+  (Cons (A.SLetBinding n s (A.SApp f as2)) extra, st1)
+cycFloatRhs _ _ n !s rhs st = (Cons (A.SLetBinding n s rhs) Nil, st)
+
+cycArgs _ _ Nil st = (Nil, Nil, st)
+cycArgs pfxC cycSet (Cons a rest) st =
+  if (cycNeedsFloat cycSet a)
+    (let !(v, st1) = lsFresh pfxC st,
+         !(b1, st2) = cycFloatRhs pfxC cycSet v False a st1,
+         !(asR, extraR, st3) = cycArgs pfxC cycSet rest st2 in
+     (Cons (A.SVar v) asR, C.append b1 extraR, st3))
+    (let !(asR, extraR, st1) = cycArgs pfxC cycSet rest st in
+     (Cons a asR, extraR, st1))
+
+cycNeedsFloat _ (A.SVar _) = False
+cycNeedsFloat _ (A.SNum _) = False
+cycNeedsFloat _ (A.SChar _) = False
+cycNeedsFloat _ (A.SBool _) = False
+cycNeedsFloat _ (A.SStr _) = False
+cycNeedsFloat _ (A.SFloatLit _) = False
+cycNeedsFloat cycSet a = boolNot (C.isNil (A.freeLocalVars cycSet a))
+
+// == Pass 6: O(n) .cfp emission via T.Buf ==================================
+
+boolChainArgToIf (A.SPrim op (Cons a (Cons b _)))
+  | T.charsEq op A.slashBackslash = A.SIf a b (A.SNum 0)
+  | T.charsEq op A.backslashSlash = A.SIf a (A.SNum 1) b
+boolChainArgToIf e = e
+
+needsAppParen (A.SNum _) = False
+needsAppParen (A.SFloatLit _) = False
+needsAppParen (A.SStr _) = False
+needsAppParen (A.SChar _) = False
+needsAppParen (A.SBool _) = False
+needsAppParen (A.SVar _) = False
+needsAppParen A.SNoMatch = False
+needsAppParen (A.SApp _ Nil) = False
+needsAppParen (A.SCt _ Nil) = False
+needsAppParen _ = True
+
+needsPrimParen (A.SPrim _ _) = True
+needsPrimParen (A.SIf _ _ _) = True
+needsPrimParen (A.SCase _ _) = True
+needsPrimParen (A.SLet _ _) = True
+needsPrimParen (A.STry _ _) = True
+needsPrimParen (A.SThrow _ _) = True
+needsPrimParen _ = False
+
+emitCharLit b !c
+  | eqnum c 10 = T.bufAdd "'\\n'" b
+  | eqnum c 9  = T.bufAdd "'\\t'" b
+  | eqnum c 92 = T.bufAdd "'\\\\'" b
+  | eqnum c 39 = T.bufAdd "'\\''" b
+  | otherwise  = T.bufAdd "'" (T.bufAddChars (Cons c Nil) (T.bufAdd "'" b))
+
+escapeEmitStr Nil = Nil
+escapeEmitStr (Cons c rest)
+  | eqnum c 34 = Cons 92 (Cons 34 (escapeEmitStr rest))
+  | eqnum c 92 = Cons 92 (Cons 92 (escapeEmitStr rest))
+  | eqnum c 10 = Cons 92 (Cons 'n' (escapeEmitStr rest))
+  | eqnum c 9  = Cons 92 (Cons 't' (escapeEmitStr rest))
+  | otherwise  = Cons c (escapeEmitStr rest)
+
+emitExpr (A.SNum n) b =
+  if (n < 0) (T.bufAdd ")" (T.bufAddInt (0 - n) (T.bufAdd "(0 - " b))) (T.bufAddInt n b)
+emitExpr (A.SFloatLit s) b = T.bufAddChars s b
+emitExpr (A.SChar c) b = emitCharLit b c
+emitExpr (A.SBool v) b = T.bufAddInt v b
+emitExpr (A.SStr s) b = T.bufAdd "\"" (T.bufAddChars (escapeEmitStr s) (T.bufAdd "\"" b))
+emitExpr (A.SVar v) b = T.bufAddChars (mangleIfOp v) b
+emitExpr A.SNoMatch b = T.bufAdd "nomatch" b
+emitExpr (A.SIf c t e) b =
+  let b1 = emitAppArg c (T.bufAdd "if " b),
+      b2 = emitAppArg t (T.bufAdd " " b1) in
+  emitAppArg e (T.bufAdd " " b2)
+emitExpr (A.SApp n Nil) b = T.bufAddChars (mangleIfOp n) b
+emitExpr (A.SApp n as) b =
+  let b1 = T.bufAddChars (mangleIfOp n) b in
+  emitAppArgs as b1
+emitExpr (A.SCt n Nil) b = T.bufAddChars (mangleIfOp n) b
+emitExpr (A.SCt n as) b =
+  let b1 = T.bufAddChars (mangleIfOp n) b in
+  emitAppArgs as b1
+emitExpr (A.SPrim o (Cons x (Cons y _))) b =
+  let b1 = emitPrimOperand x b,
+      b2 = T.bufAddChars (Cons ' ' (C.append o (Cons ' ' Nil))) b1 in
+  emitPrimOperand y b2
+emitExpr (A.SCase sc bs) b =
+  let b1 = emitAppArg sc (T.bufAdd "case " b) in
+  emitBranches bs b1
+emitExpr (A.SLet lbs body) b =
+  let b1 = emitLetBinds lbs (T.bufAdd "let " b) in
+  emitExpr body (T.bufAdd " in " b1)
+emitExpr (A.STry body handler) b =
+  let b1 = emitAppArg body (T.bufAdd "try " b) in
+  emitAppArg handler (T.bufAdd " " b1)
+emitExpr (A.SThrow nr payload) b =
+  let b1 = emitAppArg nr (T.bufAdd "throw " b) in
+  emitAppArg payload (T.bufAdd " " b1)
+emitExpr (A.SLambda _ _) _ = error "emitProgram: remaining SLambda after lift\n"
+emitExpr (A.SListComp _ _) _ = error "emitProgram: remaining SListComp after desugar\n"
+emitExpr _ _ = error "emitProgram: unsupported expression\n"
+
+emitAppArg e b =
+  let e2 = boolChainArgToIf e in
+  if (needsAppParen e2) (T.bufAdd ")" (emitExpr e2 (T.bufAdd "(" b))) (emitExpr e2 b)
+
+emitPrimOperand e b =
+  if (needsPrimParen e) (T.bufAdd ")" (emitExpr e (T.bufAdd "(" b))) (emitExpr e b)
+
+emitAppArgs Nil b = b
+emitAppArgs (Cons a rest) b = emitAppArgs rest (emitAppArg a (T.bufAdd " " b))
+
+emitBranches Nil b = b
+emitBranches (Cons (A.SCaseBranch con vs body) rest) b =
+  let b1 = T.bufAddChars con (T.bufAdd " (" b),
+      b2 = emitVarsSpace vs b1,
+      b3 = T.bufAdd " -> " b2,
+      b4 = T.bufAdd ")" (emitExpr body b3) in
+  emitBranches rest b4
+
+emitVarsSpace Nil b = b
+emitVarsSpace (Cons v rest) b =
+  let uv = case v (Cons '%' r -> r) (_ -> v) in
+  emitVarsSpace rest (T.bufAddChars uv (T.bufAdd " " b))
+
+emitLetBinds Nil b = b
+emitLetBinds (Cons (A.SLetBinding n s rhs) rest) b =
+  let b1 = if s (T.bufAdd "!" b) b,
+      b2 = T.bufAddChars n b1,
+      b3 = emitExpr rhs (T.bufAdd " = " b2) in
+  case rest
+    (Nil -> b3)
+    (_   -> emitLetBinds rest (T.bufAdd ", " b3))
+
+emitAdts Nil b = b
+emitAdts (Cons (A.SAdt n _ cs) rest) b =
+  let b1 = T.bufAdd " = " (T.bufAddChars n (T.bufAdd "::" b)),
+      b2 = T.bufAdd "\n" (emitAdtCons cs b1) in
+  emitAdts rest b2
+
+emitAdtCons Nil b = b
+emitAdtCons (Cons (A.SAdtCon cn flags _) rest) b =
+  let b1 = emitAdtFields 0 flags (T.bufAddChars (mangleIfOp cn) b) in
+  case rest
+    (Nil -> b1)
+    (_   -> emitAdtCons rest (T.bufAdd " | " b1))
+
+emitAdtFields _ Nil b = b
+emitAdtFields !i (Cons s rest) b =
+  let b1 = T.bufAdd " " b,
+      b2 = if s (T.bufAdd "!" b1) b1,
+      b3 = T.bufAddInt i (T.bufAdd "x" b2) in
+  emitAdtFields (i + 1) rest b3
+
+emitGroups _ Nil b = b
+emitGroups cafSet (Cons (A.SFuncGroup n (Cons (A.SClause _ ps (A.SPlain body)) Nil) _) rest) b =
+  let mname = mangleIfOp n,
+      b1 = emitPatPats ps (T.bufAddChars mname b),
+      isCaf = C.cmHas n cafSet,
+      b2 = T.bufAdd (if isCaf " =: " " = ") b1,
+      b3 = T.bufAdd "\n" (emitExpr body b2) in
+  emitGroups cafSet rest b3
+emitGroups _ (Cons (A.SFuncGroup n _ _) _) _ =
+  error (T.charsToStr (C.append ['emitProgram: group not lowered to single plain clause: '] (C.append n ['\n'])))
+
+emitPatPats Nil b = b
+emitPatPats (Cons (A.PVar n s) rest) b =
+  let b1 = T.bufAdd " " b,
+      b2 = if s (T.bufAdd "!" b1) b1 in
+  emitPatPats rest (T.bufAddChars n b2)
+emitPatPats _ _ = error "emitProgram: non-PVar pattern reached emitter\n"
+
+emitProgram (A.SProgram gs adts cafs) =
+  let cafSet = C.cmSetAll cafs C.cmEmpty,
+      b1 = emitAdts adts T.bufEmpty,
+      b2 = emitGroups cafSet gs b1 in
+  T.bufFinish b2
+
+// == Full desugaring pipeline ================================================
+
+desugarAndEmit tag eqClassMap prog =
+  let p1 = eqLowerProgram eqClassMap prog,
+      p2 = liftProgram tag p1,
+      p3 = desugarZFProgram tag p2,
+      p4 = compileProgram tag p3,
+      p5 = liftLetsProgram tag p4 in
+  emitProgram p5

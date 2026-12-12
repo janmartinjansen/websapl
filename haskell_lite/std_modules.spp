@@ -1,0 +1,178 @@
+// haskell_lite/std_modules.spp -- Data.Map and Data.Set (7 November 2026;
+// docs/2026-11-04_haskell_lite_frontend_plan.md): the imports of those
+// modules, on the lexer's tokens, before the layout.
+//
+// The modules are in the Prelude (hprelude_types.hs) with internal names:
+// map_insert, set_member, the types Map_ and Set_. Here:
+// - a qualified name of such a module (M.insert after
+//   import qualified Data.Map as M, or Data.Map.insert) becomes the internal
+//   name; an operator (M.!, M.!?, M.\\) a name between backquotes
+//   (`map_bang`), or just the name between parentheses ((M.!));
+// - the type Map (or M.Map) becomes Map_, if it is imported;
+// - a name from an import list without qualified
+//   (import Data.Map (Map, fromList)) or, without a list, every name of the
+//   module the Prelude does not have, becomes an alias: aliases gives the
+//   pairs (name, internal name), hs2spp.spp makes definitions of them (with
+//   the signature from the Prelude), so that a local name simply hides them.
+// Other imports do nothing: everything from the Prelude is already there, a
+// qualification is ignored (as before).
+module StdModules
+
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/show_tokens.spp" as T
+
+::list = Nil | Cons !x xs
+::Maybe = Nothing | Just x
+
+// An import of Data.Map or Data.Set: Imp prefix type internal qualified
+// qualifications list (Nothing without a list, Just names).
+::Imp = Imp !prefix !tname !tint !qual !quals items
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+memS x [] = False
+memS x (y : ys) = x == y \/ memS x ys
+
+// The module of a name: (prefix, type, internal type).
+moduleInfo m
+  | m == "Data.Map" \/ m == "Data.Map.Strict" \/ m == "Data.Map.Lazy" = Just ("map_", "Map", "Map_")
+  | m == "Data.Set" = Just ("set_", "Set", "Set_")
+  | otherwise = Nothing
+
+// == Reading the imports ===============================================================
+
+imports [] = Nil
+imports ((Lx.TId q n l c) : ts) = if (q == "" /\ n == "import") (impAfter (dropLay ts)) (imports ts)
+imports (t : ts) = imports ts
+
+dropLay ((Lx.TIndent l c) : ts) = dropLay ts
+dropLay ((Lx.TBrace l c) : ts) = dropLay ts
+dropLay ts = ts
+
+impAfter ((Lx.TId q n l c) : ts) = if (q == "" /\ n == "qualified") (impMod 1 (dropLay ts)) (impMod 0 (Cons (Lx.TId q n l c) ts))
+impAfter ts = imports ts
+
+impMod qu ((Lx.TId q n l c) : ts) = case (moduleInfo (strappend q n))
+  (Nothing -> imports ts)
+  (Just (p, tn, ti) -> let !(al, ts1) = impAs (dropLay ts) in
+     let !(lst, ts2) = impList (dropLay ts1) in
+     Cons (Imp p tn ti qu (Cons (strappend (strappend q n) ".") al) lst) (imports ts2))
+impMod qu ts = imports ts
+
+impAs ((Lx.TId q n l c) : ts) = if (q == "" /\ n == "as") (asName (dropLay ts)) (Nil, Cons (Lx.TId q n l c) ts)
+impAs ts = (Nil, ts)
+asName ((Lx.TId q n l c) : ts) = (Cons (strappend (strappend q n) ".") Nil, ts)
+asName ts = (Nil, ts)
+
+// (a, b, (op), T(..)) -> Just [names]; hiding (...) counts as no list.
+impList ((Lx.TSpec ch l c) : ts) = if (eqnum ch '(') (listItems (dropLay ts) 0 Nil) (Nothing, Cons (Lx.TSpec ch l c) ts)
+impList ts = (Nothing, ts)
+
+listItems ((Lx.TSpec ch l c) : ts) d acc
+  | eqnum ch ')' = if (d == 0) (Just acc, ts) (listItems (dropLay ts) (d - 1) acc)
+  | eqnum ch '(' = listItems (dropLay ts) (d + 1) acc
+  | eqnum ch '!' = listItems (dropLay ts) d (Cons "!" acc)
+  | otherwise = listItems (dropLay ts) d acc
+listItems ((Lx.TId q n l c) : ts) d acc = listItems (dropLay ts) d (if (d <= 1 /\ n != "..") (Cons n acc) acc)
+listItems (t : ts) d acc = listItems (dropLay ts) d acc
+listItems [] d acc = (Just acc, Nil)
+
+// == Rewriting the tokens ==============================================================
+
+// The tokens with the qualified names replaced. exports: the internal names
+// from the Prelude (map_insert, ...), for a clear error.
+rewrite imps exports ts = if (isNilL imps) ts (rw imps exports ts)
+
+isNilL [] = True
+isNilL (x : xs) = False
+
+rw imps ex [] = Nil
+// (!) -> the operator ! (the lexer makes a bang of ! before a character
+// other than a space)
+rw imps ex ((Lx.TSpec a l1 c1) : (Lx.TSpec m l c) : (Lx.TSpec b l2 c2) : ts) =
+  if (eqnum a '(' /\ eqnum m '!' /\ eqnum b ')')
+    (Cons (Lx.TSpec a l1 c1) (Cons (Lx.TId "" "!" l c) (Cons (Lx.TSpec b l2 c2) (rw imps ex ts))))
+    (Cons (Lx.TSpec a l1 c1) (rw imps ex (Cons (Lx.TSpec m l c) (Cons (Lx.TSpec b l2 c2) ts))))
+// (M.!) -> (map_bang)
+rw imps ex ((Lx.TSpec a l1 c1) : (Lx.TId q n l c) : (Lx.TSpec b l2 c2) : ts) =
+  if (eqnum a '(' /\ eqnum b ')' /\ isOpName n /\ isQualImp q imps)
+    (Cons (Lx.TSpec a l1 c1) (Cons (Lx.TId "" (internal (impFor q imps) ex n l c) l c) (Cons (Lx.TSpec b l2 c2) (rw imps ex ts))))
+    (Cons (Lx.TSpec a l1 c1) (rw imps ex (Cons (Lx.TId q n l c) (Cons (Lx.TSpec b l2 c2) ts))))
+rw imps ex ((Lx.TId q n l c) : ts)
+  | q == "" /\ n == "import" = Cons (Lx.TId q n l c) (skipImport imps ex c ts)
+  | q != "" /\ isQualImp q imps = appendL (qualTok (impFor q imps) ex n l c) (rw imps ex ts)
+  | q == "" /\ isUnqualType n imps = Cons (Lx.TId "" (typeInt n imps) l c) (rw imps ex ts)
+  | otherwise = Cons (Lx.TId q n l c) (rw imps ex ts)
+rw imps ex (t : ts) = Cons t (rw imps ex ts)
+
+// Leave the import itself alone: up to the next line that is not indented
+// further than `import`.
+skipImport imps ex c0 [] = Nil
+skipImport imps ex c0 ((Lx.TIndent l c) : ts) = if (c <= c0) (rw imps ex (Cons (Lx.TIndent l c) ts)) (Cons (Lx.TIndent l c) (skipImport imps ex c0 ts))
+skipImport imps ex c0 (t : ts) = Cons t (skipImport imps ex c0 ts)
+
+qualTok (Imp p tn ti qu qs lst) ex n l c
+  | n == tn = Cons (Lx.TId "" ti l c) Nil
+  | isOpName n = Cons (Lx.TSpec '`' l c) (Cons (Lx.TId "" (internal (Imp p tn ti qu qs lst) ex n l c) l c) (Cons (Lx.TSpec '`' l c) Nil))
+  | isUpperC (strat 0 n) = error (strappend "not in Haskell lite: " (strappend n (strappend " from " (modName p))))
+  | otherwise = Cons (Lx.TId "" (internal (Imp p tn ti qu qs lst) ex n l c) l c) Nil
+
+internal (Imp p tn ti qu qs lst) ex n l c = let i = strappend p (opWord n) in
+  if (memS i ex) i (error (strappend "not in Haskell lite: " (strappend (modName p) (strappend "." (strappend n (strappend " (line " (strappend (T.itoa l) ")")))))))
+
+modName p = if (p == "map_") "Data.Map" "Data.Set"
+
+// An operator as a word: ! bang, !? bangq, \\ backslash.
+opWord n
+  | n == "!" = "bang"
+  | n == "!?" = "bangq"
+  | n == "\\\\" = "backslash"
+  | otherwise = n
+
+isOpName n = strlen n > 0 /\ not (isLetter (strat 0 n))
+isLetter ch = isUpperC ch \/ (ch >= 'a' /\ ch <= 'z') \/ eqnum ch '_'
+isUpperC ch = ch >= 'A' /\ ch <= 'Z'
+not b = if b False True
+
+isQualImp q [] = False
+isQualImp q ((Imp p tn ti qu qs lst) : is) = memS q qs \/ isQualImp q is
+impFor q ((Imp p tn ti qu qs lst) : is) = if (memS q qs) (Imp p tn ti qu qs lst) (impFor q is)
+
+// The type without qualification: when an import without qualified names it
+// (or has no list).
+isUnqualType n [] = False
+isUnqualType n ((Imp p tn ti qu qs lst) : is) = (n == tn /\ qu == 0 /\ inList n lst) \/ isUnqualType n is
+typeInt n ((Imp p tn ti qu qs lst) : is) = if (n == tn) ti (typeInt n is)
+
+inList n Nothing = True
+inList n (Just ns) = memS n ns
+
+// == Aliases ===========================================================================
+
+// [(name, internal name)] for the imports without qualified. preludeNs: all
+// names the Prelude defines (a name without a list that the Prelude also has,
+// like filter or map, stays the Prelude's).
+aliases imps ex preludeNs = concatA (mapA (impAliases ex preludeNs) imps)
+
+impAliases ex pn (Imp p tn ti qu qs lst) = if (qu == 1) Nil (case lst
+  (Nothing -> namesAll p ex pn)
+  (Just ns -> namesList p ex ns))
+
+namesAll p [] pn = Nil
+namesAll p (i : is) pn = if (hasPrefix p i /\ not (memS (plain p i) pn) /\ not (isOpWord (plain p i)))
+  (Cons (plain p i, i) (namesAll p is pn)) (namesAll p is pn)
+
+namesList p ex [] = Nil
+namesList p ex (n : ns) = if (isUpperC (strat 0 n)) (namesList p ex ns)
+  (let i = strappend p (opWord n) in
+   if (memS i ex) (Cons (n, i) (namesList p ex ns)) (error (strappend "not in Haskell lite: " (strappend (modName p) (strappend "." n)))))
+
+isOpWord w = w == "bang" \/ w == "bangq" \/ w == "backslash"
+
+hasPrefix p i = strlen i > strlen p /\ strslice i 0 (strlen p) == p
+plain p i = strslice i (strlen p) (strlen i)
+
+mapA f [] = Nil
+mapA f (x : xs) = Cons (f x) (mapA f xs)
+concatA [] = Nil
+concatA (x : xs) = appendL x (concatA xs)

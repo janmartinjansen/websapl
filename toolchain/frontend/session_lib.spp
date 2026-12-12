@@ -1,0 +1,134 @@
+// Session entry points of the Toolchain v2 frontend, for an in-process caller
+// that keeps state between units, such as the REPL in Sapl.
+//
+// The REPL compiles one cell (or one imported module) at a time. It keeps the
+// modules it has loaded (a list of ModInfo, the "cache"), so a cell that uses
+// `L.map` does not read and parse lib/list.spp again, and a module is compiled
+// once, without the code of the modules it imports (those are already in the
+// session as their own units). A prebuilt module (repl_sapl/build/modules/) is
+// loaded from its names file without parsing it.
+//
+// Not part of the four v2 programs (no seed change). Built on spp_modules,
+// spp_parse and spp_desugar, the same passes as `spp_frontend --mode=notypecheck`.
+module TcSessionLib
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_lex.spp" as L
+import "toolchain/frontend/spp_parse.spp" as P
+import "toolchain/frontend/spp_modules.spp" as M
+import "toolchain/frontend/spp_desugar.spp" as D
+
+boolNot True = False
+boolNot False = True
+
+// == Accessors for the caller ==================================================
+
+miPath m = M.miPath m
+miFuns m = M.miFuns m
+miCons m = M.miCons m
+miDirs m = M.miDirs m
+idPath d = M.idPath d
+
+charsEq a b = T.charsEq a b
+
+member xs c = C.any (\x -> T.charsEq x c) xs
+
+// The text of a file with its `#import` lines expanded (a char list).
+expandImports path = M.expandImports path
+
+// == Loading modules into a session ===========================================
+
+// The modules that the import lines of `text` load and that are not yet in
+// `cache` (with their own imports), in load order. `kf path` gives the names
+// file of a prebuilt module for that path (packed string), or "" to read and
+// parse the module.
+modulesNewK kf cache text = C.drop (C.length cache) (loadAllK kf (dirsOfText text) cache)
+
+dirsOfText text = case (M.splitDirectivesText text) (M.FileSplit _ d _ -> d)
+
+loadAllK kf Nil loaded = loaded
+loadAllK kf (Cons d rest) loaded = loadAllK kf rest (loadOneK kf (M.idPath d) loaded)
+
+loadOneK kf path loaded =
+  if (M.loadedHasPath path loaded)
+    loaded
+    (let names = T.strToChars (kf path) in
+     if (C.isNil names) (loadNewK kf path loaded) (loadKnown kf path loaded (A.linesOf names)))
+
+// As spp_modules.loadOne, with loadAllK for the module's own imports.
+loadNewK kf path loaded =
+  let rawStr = readFile (T.charsToStr path) in
+  if (eqnum (strlen rawStr) 0)
+    (error (T.charsToStr (C.append ['import: file not found or empty: '] (C.append path ['\n']))))
+    (let text = L.expandMultilineStrings (T.strToChars rawStr),
+         !chk1 = M.checkNoHashImport path (A.linesOf text),
+         fs = M.splitDirectivesText text,
+         canon = M.canonFor path (case fs (M.FileSplit mn _ _ -> mn)),
+         !chk2 = M.checkCanonFree canon path loaded,
+         prog = P.parseProgramText (case fs (M.FileSplit _ _ t -> t)),
+         funs = C.map A.sfgName (A.sprogFuncGroups prog),
+         fset = C.cmSetAll funs C.cmEmpty,
+         !chk3 = if (C.cmHas ['start'] fset)
+                   (error (T.charsToStr (C.append ['import: module '] (C.append canon [' cannot define start\n']))))
+                   True,
+         cons = M.consOfAdts (A.sprogAdts prog),
+         dirs = case fs (M.FileSplit _ ds _ -> ds),
+         info = M.ModInfo path canon funs cons (C.cmSetAll cons C.cmEmpty) fset prog dirs in
+     loadAllK kf dirs (C.append loaded (Cons info Nil)))
+
+// A prebuilt module from its names file (see namesText): no program. Its code
+// is never merged into a unit: a prebuilt module is loaded as a chunk.
+loadKnown kf path loaded ls =
+  let funs = wordsAfter2 (nth 0 ls),
+      cons = wordsAfter2 (nth 1 ls),
+      fs = M.splitDirectivesText (T.charsJoin (Cons 10 Nil) (C.drop 2 ls)),
+      canon = M.canonFor path (case fs (M.FileSplit mn _ _ -> mn)),
+      !chk = M.checkCanonFree canon path loaded,
+      dirs = case fs (M.FileSplit _ ds _ -> ds),
+      info = M.ModInfo path canon funs cons (C.cmSetAll cons C.cmEmpty) (C.cmSetAll funs C.cmEmpty) (A.SProgram Nil Nil Nil) dirs in
+  loadAllK kf dirs (C.append loaded (Cons info Nil))
+
+nth !k ls = case ls (Nil -> Nil) (Cons l rest -> if (k == 0) l (nth (k - 1) rest))
+
+wordsAfter2 l = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (C.drop 2 l))
+
+// The names file of module `m` with source `text` (a char list): "F <functions>",
+// "C <constructors>", then the module's `module` and `import` lines verbatim.
+namesText m text =
+  C.append ['F '] (C.append (T.charsJoin [' '] (M.miFuns m))
+  (Cons 10 (C.append ['C '] (C.append (T.charsJoin [' '] (M.miCons m))
+  (Cons 10 (T.charsJoin (Cons 10 Nil) (C.filter isDirLine (A.linesOf (L.expandMultilineStrings text)))))))))
+
+isDirLine l = let t = L.skipSpaces l in T.charsStartsWith ['import '] t \/ T.charsStartsWith ['module '] t
+
+// == Resolving and preprocessing a unit =======================================
+
+// As spp_modules.resolveSource for a .spp unit, against the session: the
+// modules in `cache` are not read again, and only modules that are not in
+// the cache (and imported without `extern`) have their code merged in.
+resolveSession cache text =
+  let fs = M.splitDirectivesText text,
+      dirs = case fs (M.FileSplit _ d _ -> d),
+      body = case fs (M.FileSplit _ _ t -> t) in
+  if (C.isNil dirs)
+    (M.ModResult (M.mdProgram M.emptyEnv (P.parseProgramText body)) Nil False)
+    (let loaded = M.loadAll dirs cache,
+         p0 = P.parseProgramText body,
+         mainFuns = C.map A.sfgName (A.sprogFuncGroups p0),
+         mainCons = M.consOfAdts (A.sprogAdts p0),
+         mainEnv = M.buildEnvClean Nil mainFuns mainCons dirs loaded,
+         mainProg = M.mdProgram mainEnv p0,
+         allExt = C.all M.idExt dirs,
+         modProgs = if allExt Nil (C.map (M.renameLoadedMod loaded) (C.drop (C.length cache) loaded)) in
+     M.ModResult (M.mergeProgs mainProg modProgs) (C.map M.miCanon loaded) False)
+
+// The .cfp text of a unit (packed string): resolved against the session,
+// desugared with `tag` (char list) as the prefix of its fresh names. `==` is
+// lowered without type information (as --mode=notypecheck: the same results,
+// through the generic deep equality).
+preprocessSession cache tag text =
+  let mr = resolveSession cache text,
+      !(progTagged, _) = P.tagEqIds (M.mrProg mr) in
+  D.desugarAndEmit tag C.imEmpty progTagged

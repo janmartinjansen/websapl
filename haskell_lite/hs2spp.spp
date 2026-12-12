@@ -1,0 +1,317 @@
+// haskell_lite/hs2spp.spp -- reads a path from stdin and prints the Sapl+
+// translation of that Haskell lite file: lexer, layout, parser, fixity,
+// types (a type error stops), specialize (a copy per type), to_spp, plus the
+// generated comparison and show functions. Without the Prelude: hlite.sh
+// puts that in front.
+//   ./compile-spp haskell_lite/hs2spp.spp
+//   echo X.hs | ./runfast haskell_lite/hs2spp.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/fixity.spp" as F
+import "haskell_lite/types.spp" as Ty
+import "haskell_lite/desugar.spp" as O
+import "haskell_lite/derive_ix.spp" as DI
+import "haskell_lite/specialize.spp" as TG
+import "haskell_lite/to_spp.spp" as N
+import "haskell_lite/std_modules.spp" as Mo
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/usermodules.spp" as UM
+
+::list = Nil | Cons !x xs
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+
+// The names with a signature and the defined names of the Prelude.
+sigNames [] = Nil
+sigNames ((P.DSig ns t) : ds) = appendL ns (sigNames ds)
+sigNames (d : ds) = sigNames ds
+defNames [] = Nil
+defNames ((P.DSig ns t) : ds) = appendL ns (defNames ds)
+defNames ((P.DClause n l c inf args rhs) : ds) = Cons n (defNames ds)
+defNames (d : ds) = defNames ds
+
+// An alias n = i with the signature of i from the Prelude. Each on its own
+// line from 2000000 on (the type checker keeps types per position).
+aliasDecls pre aliasList = aliasFrom pre aliasList 2000000
+aliasFrom pre [] l = Nil
+aliasFrom pre ((n, i) : rest) l = Cons (P.DSig (Cons n Nil) (sigOf i pre))
+  (Cons (P.DClause n l 1 0 Nil (P.Rhs (P.BExpr (P.EVar "" i l 1)) Nil 0)) (aliasFrom pre rest (l + 1)))
+sigOf i ((P.DSig ns t) : ds) = if (memS i ns) t (sigOf i ds)
+sigOf i (d : ds) = sigOf i ds
+memS x [] = False
+memS x (y : ys) = x == y \/ memS x ys
+
+// The program's tokens with the imports of Data.Map/Data.Set processed
+// (std_modules.spp), and the aliases [(name, internal name)].
+readModule path ex pn = let toks = DI.expandIx 1500000 (Lx.lexText (readFile path)), imps = Mo.imports toks in
+  (F.fixModule (P.parseModule (Ly.layout (Mo.rewrite imps ex toks))), Mo.aliases imps ex pn)
+// A program of several modules (usermodules.spp, 1 December 2026): each
+// module's tokens renamed, then per module what readModule does; one
+// program of all declarations (fixity over all of them), aliases once.
+readProgram mods pre ex pn = let !(dss, aliasList) = readMods mods pre ex pn (UM.renamedModules mods (UM.preludeNames pre)) in
+  (F.fixModule (P.Module "Main" (mainExps (headL dss)) (concatDs dss)), dedupAls aliasList Nil)
+
+readMods mods pre ex pn [] = (Nil, Nil)
+readMods mods pre ex pn (toks : rest) = let imps = Mo.imports toks in
+  let !(dss, aliasList) = readMods mods pre ex pn rest in
+  (Cons (P.parseModule (Ly.layout (Mo.rewrite imps ex toks))) dss, appendL (Mo.aliases imps ex pn) aliasList)
+
+mainExps (P.Module nm exps ds) = exps
+headL (x : xs) = x
+concatDs [] = Nil
+concatDs ((P.Module nm exps ds) : ms) = appendL ds (concatDs ms)
+dedupAls [] seen = Nil
+dedupAls ((n, i) : rest) seen = if (memS n seen) (dedupAls rest seen) (Cons (n, i) (dedupAls rest (Cons n seen)))
+
+// The Prelude counts its lines from 1000000 (other positions than the program's).
+readPrelude path = readPreludeText (readFile path)
+
+readPreludeText txt = F.fixModule (P.parseModule (Ly.layout (Lx.lexTextFrom txt 1000000)))
+
+// == The Prelude cache (30 November 2026) ==========================================
+// For a small program, parsing the typed Prelude is ~half of a run and
+// checking its bodies (Ty.tiPrelude) the other half; both depend only on
+// hprelude_types.hs. The cache (hprelude_types.pack, made with stdin line
+// `@cache`) holds, packed, the Prelude's text and its parsed declarations.
+// It is used when the text in it is the text of hprelude_types.hs; otherwise
+// the Prelude is parsed as before. Caching the typed part too (environment
+// and annotations, 2.1 MB packed) was slower: `unpack` of that took longer
+// than the type checking (docs/2026-11-10_haskell_notebook_via_nb_plan.md §13).
+preludePad = "haskell_lite/hprelude_types.hs"
+cachePath = "haskell_lite/hprelude_types.pack"
+
+// (pre, pre2, envP, stP)
+preludeParts = let src = readFile preludePad, c = readFile cachePath in
+  if (strlen c > 0) (fromCache src (unpack c)) (computeParts src)
+
+fromCache src (csrc, pre) = if (csrc == src) (partsFrom pre) (computeParts src)
+
+computeParts src = partsFrom (decls (readPreludeText src))
+
+// The desugared Prelude does not depend on the program (it uses only the
+// program's classes and records, which Prelude code cannot name).
+partsFrom pre = let !(pre2, nop, nor) = O.desugar pre Nil in
+  let !(envP, stP) = Ty.tiPrelude pre2 in (pre, pre2, envP, stP)
+
+writeCache = let src = readFile preludePad in
+  let pre = decls (readPreludeText src) in
+  let v = (src, pre) in
+  let !f = forceDeep v in writeFile cachePath (pack v) <#> printString "cache written: " <#> printString cachePath <#> printString "\n"
+
+// A value fully evaluated (via reflection), so `pack` stores no work.
+forceDeep x = forceTid x (typeId x)
+
+forceTid x !t = if (t > 4) (forceFields x 0 (conArity x)) 0
+
+conArity x = let c = lookup (constrName x) in if (typeId c == 4) (funcArity c) 0
+
+forceFields x !i !n = if (i >= n) 0 (let !a = forceDeep (getField x i) in forceFields x (i + 1) n)
+decls (P.Module nm exps ds) = ds
+modWith (P.Module nm exps ds) ds2 = P.Module nm exps ds2
+
+start = let !path = readLine in if (path == "@cache") writeCache (startPath path)
+
+startPath path = let marks = cellMarks (fileLines (readFile path)) in
+  if (UM.hasUserImports path) (if (isNilL marks) (startModules path) (startCellsMods path marks)) (if (isNilL marks) (startWhole path) (startCells path marks))
+
+// A program with own modules: as startWhole, with the modules merged; a
+// message names the module file (UM.mapLines); the paths go to hlite.sh.
+startModules path = try (startMods path (UM.loadAll path)) (modMsg (UM.pathMods path))
+
+modMsg mods msg = error (UM.mapLines mods msg)
+
+startMods path mods = let !(pre, pre2, envP, stP) = preludeParts in
+  let !(m, aliasList) = readProgram mods pre (sigNames pre) (defNames pre) in
+  let !(nop, prog2, recs) = O.desugar pre (appendL (decls m) (aliasDecls pre aliasList)) in
+  let !(env, st) = Ty.tiProgramFrom envP stP pre2 prog2 in
+  let !(m2, defs) = TG.specialiseer env st pre2 recs (modWith m prog2) in
+  printString (N.toSpp m2) <#> printString "\n" <#> printString defs <#> printString "\n// hlite-modules: " <#> printString (UM.pathsText mods) <#> printString "\n"
+
+startWhole path = let !(pre, pre2, envP, stP) = preludeParts in
+  let !(m, aliasList) = readModule path (sigNames pre) (defNames pre) in
+  let !(nop, prog2, recs) = O.desugar pre (appendL (decls m) (aliasDecls pre aliasList)) in
+  let !(env, st) = Ty.tiProgramFrom envP stP pre2 prog2 in
+  let !(m2, defs) = TG.specialiseer env st pre2 recs (modWith m prog2) in
+  printString (N.toSpp m2) <#> printString "\n" <#> printString defs
+
+// == Cell mode (notebook, 30 November 2026) ======================================
+// A program with lines `-- @@cel K def|expr|io` (column 0) is a notebook: the
+// lines after such a marker belong to cell K. The program is translated as a
+// whole (types and copies per type need everything), and printed per cell:
+//   @@hscel K def    the translated declarations of cell K
+//   @@hscel K expr   one Sapl+ expression: `hp_pack (...)`, the text of
+//                    `show e` for the cell's declaration `nbCelK = e`
+//   @@hscel K io     `hp_runMain (...)` for `nbCelK = action`
+//   @@hsgen          what belongs to no cell: copies per type (`f__K`), the
+//                    generated Eq/Ord/Show functions, Prelude bodies.
+// A data declaration has no line in the parser; its cell is found from the
+// `data Name` line in the text.
+startCells path marks = let !(pre, pre2, envP, stP) = preludeParts in
+  cellsFrom path marks pre pre2 envP stP (readModule path (sigNames pre) (defNames pre))
+
+// A notebook that imports modules (library modules from haskell_lite/lib,
+// or own ones next to it; 2 December 2026): read as a program of several
+// modules (as startModules); the modules' declarations have lines from 20000
+// on, belong to no cell and go to @@hsgen.
+startCellsMods path marks = try (startCellsMods2 path marks (UM.loadAll path)) (modMsg (UM.pathMods path))
+
+startCellsMods2 path marks mods = let !(pre, pre2, envP, stP) = preludeParts in
+  cellsFrom path marks pre pre2 envP stP (readProgram mods pre (sigNames pre) (defNames pre))
+
+cellsFrom path marks pre pre2 envP stP mals = let !(m, aliasList) = mals in
+  let dls = dataLines (fileLines (readFile path)) 1 in
+  let !(nop, prog2, recs) = O.desugar pre (appendL (withMain (wrapShows marks (decls m))) (aliasDecls pre aliasList)) in
+  let !(env, st) = Ty.tiProgramFrom envP stP pre2 prog2 in
+  let !(m2, defs) = TG.specialiseer env st pre2 recs (modWith m prog2) in
+  let inter = usesInteractive (readFile path) in
+  printCells inter (cellTypes env st marks dls (decls m)) marks marks dls (decls m2) <#> printString "@@hsgen\n" <#> printString (N.toSppDecls (filterL (isGen marks dls) (decls m2))) <#> printString "\n" <#> printString defs <#> printInter inter
+
+printCells inter tys marks [] dls ds = 0
+printCells inter tys marks ((l, k, kind) : rest) dls ds = printCell inter (tys k) k kind (N.toSppDecls (filterL (inCell marks k dls) ds)) <#> printCells inter tys marks rest dls ds
+
+printCell inter ty k kind txt = printString "@@hscel " <#> printString (T.itoa k) <#> printString " " <#> printString kind <#> printString "\n" <#> printDefTypes kind ty <#> printString (cellText inter kind txt) <#> printString "\n"
+
+// The definitions panel (1 December 2026): a definition cell starts with a
+// comment line `// @@hstype name :: type` per function, with the Haskell
+// type (the page shows them; the session reads a comment).
+cellTypes env st marks dls ds k = Ty.typeLines env st (filterL (inCell marks k dls) ds)
+
+printDefTypes kind ty = if (kind == "def") (printTypeLines (T.chars ty) Nil) 0
+
+printTypeLines [] acc = if (isNilL acc) 0 (printTypeLine (revL acc))
+printTypeLines (c : cs) acc = if (c == '\n') (printTypeLine (revL acc) <#> printTypeLines cs Nil) (printTypeLines cs (Cons c acc))
+
+printTypeLine cs = if (isNilL cs) 0 (printString "// @@hstype " <#> printString (T.bytes cs) <#> printString "\n")
+
+// Interactive cells (1 December 2026): a program that mentions `interactive`
+// or `animated` gets the converter hnb_display.spp in its generated block, and
+// its expression cells go through hnb_cellOut (a value the session shows as
+// a Sapl interactive cell, or else the packed text as before).
+interPath = "haskell_lite/hnb_display.spp"
+
+printInter inter = if inter (printString "\n" <#> printString (readFile interPath)) 0
+
+usesInteractive txt = hasText txt "interactive" \/ hasText txt "animated"
+
+hasText txt w = hasTextFrom txt w 0 (strlen txt - strlen w)
+
+hasTextFrom txt w !i n = if (i > n) False (if (strslice txt i (i + strlen w) == w) True (hasTextFrom txt w (i + 1) n))
+
+cellText inter kind txt
+  | kind == "expr" = strappend (if inter "hnb_cellOut (" "hp_pack (") (strappend (rhsText txt) ")")
+  | kind == "io" = strappend "hp_runMain (" (strappend (rhsText txt) ")")
+  | otherwise = txt
+
+// The right-hand side of the one translated declaration `h_nbCelK =: e`.
+rhsText txt = trimEnd (strslice txt (afterEq txt 0) (strlen txt))
+
+afterEq txt !i = if (i >= strlen txt) i (if (strat i txt == '=') (skipEq txt (i + 1)) (afterEq txt (i + 1)))
+
+skipEq txt !i = if (i < strlen txt /\ (strat i txt == ':' \/ strat i txt == ' ')) (skipEq txt (i + 1)) i
+
+trimEnd t = trimEndN t (strlen t)
+
+trimEndN t !n = if (n > 0 /\ (strat (n - 1) t == '\n' \/ strat (n - 1) t == ' ')) (trimEndN t (n - 1)) (strslice t 0 n)
+
+// The cell of a line: the last marker at or before it (-1: none). A line of
+// an imported module (from UM.linesPer on) belongs to no cell.
+cellOfLine marks !l = if (l >= UM.linesPer) (0 - 1) (cellOfLineAcc marks l (0 - 1))
+
+cellOfLineAcc [] !l k = k
+cellOfLineAcc ((ml, mk, kind) : rest) !l k = if (ml <= l) (cellOfLineAcc rest l mk) k
+
+kindOfCell [] k = ""
+kindOfCell ((ml, mk, kind) : rest) k = if (mk == k) kind (kindOfCell rest k)
+
+// A copy per type (`square__I`), a Prelude body (line from 1000000) or an
+// alias (from 2000000) belongs to no cell.
+isCopy n = hasDunder (T.chars n)
+
+hasDunder [] = False
+hasDunder (c : cs) = (c == '_' /\ startsUnder cs) \/ hasDunder cs
+
+startsUnder [] = False
+startsUnder (c : cs) = c == '_'
+
+cellOfDecl marks dls (P.DClause n l c inf args rhs) = if (isCopy n \/ l >= 1000000) (0 - 1) (cellOfLine marks l)
+cellOfDecl marks dls (P.DData n vs cs dr) = cellOfLine marks (lookupLine n dls)
+cellOfDecl marks dls d = 0 - 1
+
+inCell marks k dls d = cellOfDecl marks dls d == k
+
+isGen marks dls d = cellOfDecl marks dls d == (0 - 1)
+
+filterL p [] = Nil
+filterL p (x : xs) = if (p x) (Cons x (filterL p xs)) (filterL p xs)
+
+isNilL [] = True
+isNilL (x : xs) = False
+
+// A notebook has no `main`; the type checker wants one: `main = putStr ""`
+// (on a line outside the cells, so it goes to the generated block).
+withMain ds = if (hasMain ds) ds (appendL ds (Cons (P.DClause "main" 2999999 1 0 Nil (P.Rhs (P.BExpr (P.EApp (P.EVar "" "putStr" 2999999 1) (P.ELit (P.LStr Nil)))) Nil 0)) Nil))
+
+hasMain [] = False
+hasMain ((P.DClause n l c inf args rhs) : ds) = n == "main" \/ hasMain ds
+hasMain (d : ds) = hasMain ds
+
+// An expression cell: `nbCelK = e` becomes `nbCelK = show e`.
+wrapShows marks [] = Nil
+wrapShows marks (d : ds) = Cons (wrapShow marks d) (wrapShows marks ds)
+
+wrapShow marks (P.DClause n l c inf args (P.Rhs (P.BExpr e) wh hw)) =
+  if (kindOfCell marks (cellOfLine marks l) == "expr") (P.DClause n l c inf args (P.Rhs (P.BExpr (P.EApp (P.EVar "" "show" l c) e)) wh hw)) (P.DClause n l c inf args (P.Rhs (P.BExpr e) wh hw))
+wrapShow marks d = d
+
+// == Lines and markers ===============================================================
+
+fileLines txt = splitLines (T.chars txt) Nil
+
+splitLines [] acc = if (isNilL acc) Nil (Cons (revL acc) Nil)
+splitLines (c : cs) acc = if (c == '\n') (Cons (revL acc) (splitLines cs Nil)) (splitLines cs (Cons c acc))
+
+revL xs = revAcc xs Nil
+
+revAcc [] acc = acc
+revAcc (x : xs) acc = revAcc xs (Cons x acc)
+
+// [(line, cell, kind)] for the lines `-- @@cel K kind`.
+cellMarks ls = marksFrom ls 1
+
+marksFrom [] !n = Nil
+marksFrom (l : ls) !n = if (prefixL (T.chars "-- @@cel ") l) (Cons (parseMark (dropN 9 l) n) (marksFrom ls (n + 1))) (marksFrom ls (n + 1))
+
+parseMark cs !n = let !(k, rest) = readNat cs 0 in (n, k, T.bytes (takeWord (dropSp rest)))
+
+readNat [] !acc = (acc, Nil)
+readNat (c : cs) !acc = if (c >= '0' /\ c <= '9') (readNat cs (acc * 10 + (c - '0'))) (acc, Cons c cs)
+
+takeWord [] = Nil
+takeWord (c : cs) = if (c == ' ' \/ c == 13) Nil (Cons c (takeWord cs))
+
+dropSp [] = Nil
+dropSp (c : cs) = if (c == ' ') (dropSp cs) (Cons c cs)
+
+dropN !n xs = if (n <= 0) xs (dropN1 n xs)
+
+dropN1 !n [] = Nil
+dropN1 !n (x : xs) = dropN (n - 1) xs
+
+prefixL [] ys = True
+prefixL (x : xs) [] = False
+prefixL (x : xs) (y : ys) = x == y /\ prefixL xs ys
+
+// [(name, line)] for the lines `data Name ...` and `newtype Name ...` (column 0).
+dataLines [] !n = Nil
+dataLines (l : ls) !n
+  | prefixL (T.chars "data ") l = Cons (T.bytes (takeName (dropSp (dropN 5 l))), n) (dataLines ls (n + 1))
+  | prefixL (T.chars "newtype ") l = Cons (T.bytes (takeName (dropSp (dropN 8 l))), n) (dataLines ls (n + 1))
+  | otherwise = dataLines ls (n + 1)
+
+takeName [] = Nil
+takeName (c : cs) = if (c == ' ' \/ c == '=' \/ c == 13) Nil (Cons c (takeName cs))
+
+lookupLine n [] = 0 - 1
+lookupLine n ((m, l) : rest) = if (m == n) l (lookupLine n rest)

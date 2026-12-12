@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const saved = localStorage.getItem("websapl_theme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (_) {}
+  </script>
+  <title>WebSapl guides</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#f8fafc, #12151c);
+      --bg-card: light-dark(#ffffff, #1a1e27);
+      --border: light-dark(#e2e8f0, #2a303c);
+      --text: light-dark(#0f172a, #e6edf3);
+      --text-2: light-dark(#475569, #9aa4b2);
+      --link: light-dark(#2563eb, #60a5fa);
+      --code-bg: light-dark(#f1f5f9, #232834);
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    nav {
+      max-width: 860px; margin: 0 auto; padding: 18px 24px 0;
+      display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px;
+    }
+    nav a { color: var(--text-2); text-decoration: none; }
+    nav a:hover, nav a.current { color: var(--text); }
+    nav a.current { font-weight: 600; }
+    main {
+      max-width: 860px; margin: 16px auto 48px; padding: 8px 32px 24px;
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+    }
+    a { color: var(--link); }
+    h1 { font-size: 30px; margin-top: 24px; }
+    h2 { margin-top: 36px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+    pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; }
+    pre code { background: none; padding: 0; }
+    table { border-collapse: collapse; margin: 12px 0; }
+    th, td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; }
+    kbd { border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; font-size: 0.85em; }
+    hr { border: none; border-top: 1px solid var(--border); margin: 28px 0; }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="index.html">← WebSapl home</a>
+    <a href="guide.html" data-doc="index">Guides</a>
+    <a href="guide.html?doc=language" data-doc="language">Sapl+ language</a>
+    <a href="guide.html?doc=notebook" data-doc="notebook">Notebook</a>
+    <a href="guide.html?doc=workbench" data-doc="workbench">Workbench</a>
+    <a href="guide.html?doc=sapl2wasm" data-doc="sapl2wasm">Sapl → WebAssembly</a>
+    <a href="factsheets/haskell_lite.html">Haskell lite</a>
+  </nav>
+  <main id="doc">Loading…</main>
+  <script src="js/marked.min.js"></script>
+  <script>
+    // guide.html?doc=<name> shows one guide, written in Markdown. The
+    // Workbench guide is the file the Workbench itself opens (📖 Guide); its
+    // ?file=... links open the Workbench.
+    const DOCS = {
+      index: "guides/index.md",
+      language: "guides/language.md",
+      notebook: "guides/notebook.md",
+      workbench: "WORKBENCH_README.md",
+      sapl2wasm: "guides/sapl2wasm.md",
+    };
+    const name = new URLSearchParams(location.search).get("doc") || "index";
+    const doc = DOCS[name] ? name : "index";
+    const main = document.getElementById("doc");
+    for (const a of document.querySelectorAll("nav a[data-doc]")) {
+      if (a.dataset.doc === doc) a.classList.add("current");
+    }
+    fetch(DOCS[doc])
+      .then((r) => { if (!r.ok) throw new Error(r.status + " " + r.statusText); return r.text(); })
+      .then((md) => {
+        main.innerHTML = marked.parse(md);
+        const h = main.querySelector("h1, h2");
+        if (h) document.title = h.textContent + " · WebSapl";
+        for (const a of main.querySelectorAll('a[href^="?file="]')) {
+          a.setAttribute("href", "workbench.html" + a.getAttribute("href"));
+        }
+      })
+      .catch((e) => { main.textContent = "Could not load " + DOCS[doc] + ": " + e.message; });
+  </script>
+</body>
+</html>

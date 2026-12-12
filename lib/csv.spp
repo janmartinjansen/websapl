@@ -1,0 +1,238 @@
+// lib/csv.spp -- reading CSV (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 2.3.
+//
+// Use:  import "lib/csv.spp" as C
+//       rows = C.read "notebooks/data/fruit.csv"
+//       C.column "prijs" rows             -- ["1.20", "0.45", ...]
+//       C.floats (C.column "prijs" rows)  -- [1.2, 0.45, ...]
+//       C.table rows                      -- as a table in the notebook
+//
+// Typed (15 October 2026, docs/2026-10-15_notebook_integraal_plan.md phase B):
+//       ::Sale = { !week : Int, !fruit : String, !kilo : Int, !prijs : Float, !opmerking : String }
+//       sales = C.loadAs Sale "notebooks/data/fruit.csv"   -- [Sale]
+//       t = C.load "notebooks/data/fruit.csv"   -- a Table: a recognized type per column
+//       C.showTable t                           -- header with the types, e.g. "prijs : Float"
+//       C.floatsOf "prijs" t                    -- [1.2, 1.45, ...]
+//
+// A table is a list of rows, a row a list of fields (packed strings); the
+// first row is the header. Fields between quotes may contain the separator,
+// line ends and `""` (a quote). Line ends "\n" or "\r\n"; empty lines are
+// skipped.
+module Csv
+import "lib/text.spp" as T
+import "lib/display.spp" as D
+import "lib/shape.spp" as Sh
+
+::list = Nil | Cons !x xs
+
+// == Reading =================================================================
+
+read path = parse (readFile path)
+
+parse text = parseWith ',' text
+
+// With another separator, e.g. parseWith ';' text.
+parseWith sep s = rowsFrom sep s 0 (strlen s)
+
+rowsFrom sep s !i !n = if (i >= n) Nil (rowNext sep s n (fieldsFrom sep s i n))
+
+rowNext sep s n (fs, j) = if (isBlankRow fs) (rowsFrom sep s j n) (Cons fs (rowsFrom sep s j n))
+
+isBlankRow fs = case fs (Cons f rest -> case rest (Nil -> T.isEmpty f) (_ -> False)) (Nil -> True)
+
+// The fields of one row from i: (fields, position after the line end).
+fieldsFrom sep s !i !n =
+  if (i >= n) (Cons T.empty Nil, n)
+  (if (strat i s == 34) (quotedFrom sep s (i + 1) n Nil) (plainFrom sep s i i n))
+
+plainFrom sep s !a !k !n =
+  if (k >= n) (afterField sep s k n (T.slice a (k - a) s))
+  (if (isFieldEnd sep (strat k s)) (afterField sep s k n (T.slice a (k - a) s)) (plainFrom sep s a (k + 1) n))
+
+isFieldEnd sep c = (c == sep) \/ (c == 10) \/ (c == 13)
+
+// Inside quotes; `acc` is the reversed char list of the field.
+quotedFrom sep s !k !n acc =
+  if (k >= n) (afterField sep s k n (T.fromChars (revL acc Nil)))
+  (if (strat k s == 34) (quoteEnd sep s k n acc) (quotedFrom sep s (k + 1) n (Cons (strat k s) acc)))
+
+quoteEnd sep s !k !n acc =
+  if (k + 1 < n) (if (strat (k + 1) s == 34) (quotedFrom sep s (k + 2) n (Cons 34 acc)) (afterQuoted sep s (k + 1) n acc))
+  (afterQuoted sep s (k + 1) n acc)
+
+// After the closing quote: ignore any rubbish up to the separator.
+afterQuoted sep s !k !n acc =
+  if (k >= n) (afterField sep s k n (T.fromChars (revL acc Nil)))
+  (if (isFieldEnd sep (strat k s)) (afterField sep s k n (T.fromChars (revL acc Nil))) (afterQuoted sep s (k + 1) n acc))
+
+afterField sep s !j !n field =
+  if (j >= n) (Cons field Nil, n)
+  (if (strat j s == sep) (consField field (fieldsFrom sep s (j + 1) n))
+  (if (strat j s == 13) (Cons field Nil, skipLf s (j + 1) n) (Cons field Nil, j + 1)))
+
+skipLf s !j !n = if (j < n) (if (strat j s == 10) (j + 1) j) j
+
+consField field (fs, k) = (Cons field fs, k)
+
+revL xs acc = case xs (Nil -> acc) (Cons y ys -> revL ys (Cons y acc))
+
+// == Header and columns ======================================================
+
+header rows = case rows (Cons h rest -> h) (Nil -> Nil)
+
+body rows = case rows (Cons h rest -> rest) (Nil -> Nil)
+
+// The values of one column (without the header), by name.
+column name rows = columnAt (indexOfName name (header rows) 0) (body rows)
+
+columnAt i rows = if (i < 0) (error "Csv.column: unknown column") (mapL (\r -> nthOr i r) rows)
+
+indexOfName name hs !i = case hs (Nil -> 0 - 1) (Cons h rest -> if (T.equal (T.trim h) name) i (indexOfName name rest (i + 1)))
+
+nthOr i r = case r (Nil -> T.empty) (Cons f rest -> if (i == 0) f (nthOr (i - 1) rest))
+
+// Fields as numbers.
+floats xs = mapL T.readFloat xs
+
+ints xs = mapL T.readInt xs
+
+// Only the named columns, in that order (header plus rows).
+select names rows = selectIdx (mapL (\nm -> indexOfName nm (header rows) 0) names) rows
+
+selectIdx idxs rows = mapL (\r -> mapL (\i -> nthOr i r) idxs) rows
+
+// As a table in the notebook: the header on top, then the rows.
+table rows = D.table (header rows) (body rows)
+
+// == Typed: without a shape (exploring) ======================================
+
+// A field with a recognized type; VEmpty for an empty field.
+::Value = VInt !n | VFloat !x | VStr !s | VBool !b | VEmpty
+
+// names: the header; types: a Sh.Ty per column; rows: a list of Value per row.
+::Table = Table !names !types !rows
+
+load path = typed (read path)
+
+typed rows = typedWith (header rows) (body rows)
+
+typedWith hs rs = typedTypes hs rs (colTypes 0 (lenL hs) rs)
+
+typedTypes hs rs types = Table hs types (mapL (toValues types) rs)
+
+names t = case t (Table n ty r -> n)
+
+types t = case t (Table n ty r -> ty)
+
+rowsOf t = case t (Table n ty r -> r)
+
+typeNames t = mapL Sh.tyName (types t)
+
+// The type of a column: all whole numbers -> Int, else all numbers ->
+// Float, else all true/false -> Bool, else String. Empty fields do not
+// count; a column without values is String.
+colTypes !i n rs = if (i >= n) Nil (Cons (colType (nonEmpty (mapL (\r -> nthOr i r) rs))) (colTypes (i + 1) n rs))
+
+colType vs =
+  if (isNilL vs) Sh.TStr
+  (if (allL Sh.isIntText vs) Sh.TInt
+  (if (allL Sh.isNumText vs) Sh.TFloat
+  (if (allL Sh.isBoolText vs) Sh.TBool Sh.TStr)))
+
+nonEmpty vs = filterL (\v -> notB (T.isEmpty (T.trim v))) vs
+
+toValues types r = case types (Nil -> Nil) (Cons ty rest -> Cons (toValue ty (headOr r)) (toValues rest (tailL r)))
+
+toValue ty s =
+  if (T.isEmpty (T.trim s)) VEmpty
+  (case ty
+    (Sh.TInt -> VInt (T.readInt s))
+    (Sh.TFloat -> VFloat (T.readFloat s))
+    (Sh.TBool -> VBool (T.equal (T.toLower (T.trim s)) "true"))
+    (_ -> VStr s))
+
+// The values of one column, by name.
+values name t = valuesAt name (indexOfName name (names t) 0) t
+
+valuesAt name i t = if (i < 0) (error (T.concat ["Csv.values: unknown column \"", name, "\""])) (mapL (\r -> nthValue i r) (rowsOf t))
+
+nthValue i r = case r (Nil -> VEmpty) (Cons v rest -> if (i == 0) v (nthValue (i - 1) rest))
+
+asInt v = case v (VInt n -> n) (VFloat x -> ftoi x) (_ -> error (T.append "Csv.asInt: not a number: " (showValue v)))
+
+asFloat v = case v (VInt n -> itof n) (VFloat x -> x) (_ -> error (T.append "Csv.asFloat: not a number: " (showValue v)))
+
+asStr v = showValue v
+
+asBool v = case v (VBool b -> b) (_ -> error (T.append "Csv.asBool: not a Bool: " (showValue v)))
+
+isEmptyValue v = case v (VEmpty -> True) (_ -> False)
+
+intsOf name t = mapL asInt (values name t)
+
+floatsOf name t = mapL asFloat (values name t)
+
+strsOf name t = mapL asStr (values name t)
+
+showValue v =
+  case v
+    (VInt n -> T.showInt n)
+    (VFloat x -> ftoa x)
+    (VStr s -> s)
+    (VBool b -> if b "True" "False")
+    (VEmpty -> "")
+
+// As a table in the notebook, with the type in the header.
+showTable t = D.table (zipWithL (\n ty -> T.concat [n, " : ", Sh.tyName ty]) (names t) (types t)) (mapL (mapL showValue) (rowsOf t))
+
+// == Typed: with a shape (a record) ==========================================
+
+// loadAs Sale path: every row a Sale. The columns are found by field name
+// (the order in the file does not matter, extra columns are ignored) and
+// converted by the field type. A missing column or a field that does not
+// fit gives an error with the row and the column.
+loadAs con path = recordsFrom con (read path)
+
+recordsFrom con rows = recordsWith con (Sh.fields (Sh.ofCon con)) (header rows) (body rows)
+
+recordsWith con fs hs rs =
+  if (isNilL fs) (error (T.concat ["Csv.loadAs: ", funcName con, " is not a record"]))
+  (recordsIdx con fs (mapL (\f -> fieldColumn f hs) fs) rs 2)
+
+fieldColumn f hs = fieldColumnAt f (indexOfName (Sh.fieldName f) hs 0)
+
+fieldColumnAt f i = if (i < 0) (error (T.concat ["Csv.loadAs: no column \"", Sh.fieldName f, "\" in the file"])) i
+
+recordsIdx con fs idxs rs !nr = case rs (Nil -> Nil) (Cons r rest -> Cons (Sh.make con (fieldValues fs idxs r nr)) (recordsIdx con fs idxs rest (nr + 1)))
+
+fieldValues fs idxs r nr =
+  case fs
+    (Nil -> Nil)
+    (Cons f frest -> case idxs (Cons i irest -> Cons (fieldValue f (nthOr i r) nr) (fieldValues frest irest r nr)) (Nil -> Nil))
+
+fieldValue f s nr = try (Sh.fromText (Sh.fieldTy f) (fieldText (Sh.fieldTy f) s)) (cellError (Sh.fieldName f) nr)
+
+// A text field keeps its spaces; a number or Bool is trimmed first.
+fieldText ty s = case ty (Sh.TStr -> s) (_ -> T.trim s)
+
+cellError name nr msg = error (T.concat ["Csv.loadAs: row ", T.showInt nr, ", column ", name, ": ", msg])
+
+// == List helpers ============================================================
+
+mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (mapL f ys))
+
+lenL xs = case xs (Nil -> 0) (Cons y ys -> 1 + lenL ys)
+
+isNilL xs = case xs (Nil -> True) (_ -> False)
+
+headOr xs = case xs (Nil -> T.empty) (Cons y ys -> y)
+
+tailL xs = case xs (Nil -> Nil) (Cons y ys -> ys)
+
+allL p xs = case xs (Nil -> True) (Cons y ys -> if (p y) (allL p ys) False)
+
+filterL p xs = case xs (Nil -> Nil) (Cons y ys -> if (p y) (Cons y (filterL p ys)) (filterL p ys))
+
+zipWithL f xs ys = case xs (Nil -> Nil) (Cons a as -> case ys (Nil -> Nil) (Cons b bs -> Cons (f a b) (zipWithL f as bs)))
+
+notB b = if b False True

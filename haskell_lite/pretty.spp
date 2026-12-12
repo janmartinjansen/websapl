@@ -1,0 +1,231 @@
+// haskell_lite/pretty.spp -- the AST of parser.spp as Haskell source again
+// (for the parser test): blocks with explicit { ; }, parentheses only where
+// the AST asks for them (the parentheses of the source are
+// EParen/PParen/TParen). A wrongly grouped AST thus gives other parentheses,
+// and MicroHs another parse tree.
+//
+// Every function gets the tail k (a list of characters) and puts its text in
+// front of it.
+module Pretty
+
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/parser.spp" as P
+
+::list = Nil | Cons !x xs
+
+printModule m = T.bytes (dModule m Nil)
+
+s str k = T.appendL (T.chars str) k
+sp k = Cons ' ' k
+
+dModule (P.Module nm exps ds) k = if (nm == "") (dBlock dDecl ds k)
+  (s "module " (s nm (dToks exps (s " where " (dBlock dDecl ds k)))))
+
+// { x ; y ; ... }
+dBlock f xs k = s "{ " (dItems f xs (s " }" k))
+dItems f [] k = k
+dItems f (x : []) k = f x k
+dItems f (x : rest) k = f x (s " ; " (dItems f rest k))
+
+// Tokens with a space between them (import, export, deriving).
+dToks [] k = k
+dToks (t : ts) k = sp (T.appendL (T.tokText t) (dToks ts k))
+
+// == Names ========================================================================
+
+// A name as a value: a name of symbol characters between parentheses.
+dName q n k = if (P.isSymName n) (Cons '(' (s q (s n (Cons ')' k)))) (s q (s n k))
+// As an operator: an ordinary name between `.
+dOp (P.Op q n l c) k = if (P.isSymName n) (s q (s n k)) (Cons '`' (s q (s n (Cons '`' k))))
+
+dLit (P.LInt v l c) k = T.appendL (T.tokText (Lx.TInt v 0 0)) k
+dLit (P.LDbl t) k = s t k
+dLit (P.LRat a b l c) k = T.appendL (T.ratText a b) k
+dLit (P.LStr cs) k = T.appendL (T.tokText (Lx.TStr cs 0 0)) k
+dLit (P.LChr x) k = T.appendL (T.tokText (Lx.TChr x 0 0)) k
+
+// == Expressions ==================================================================
+
+dExp (P.EVar q n l c) k = dName q n k
+dExp (P.ECon q n l c) k = dName q n k
+dExp (P.ELit x) k = dLit x k
+dExp (P.EApp f a) k = dFun f (sp (dArg a k))
+dExp (P.EOps e rest) k = dOperand e (dOpsRest rest k)
+dExp (P.ENeg e) k = s "- " (dOperand e k)
+dExp (P.EParen e) k = Cons '(' (dExp e (Cons ')' k))
+dExp (P.ETuple es) k = Cons '(' (dCommas dExp es (Cons ')' k))
+dExp (P.EList es) k = Cons '[' (dCommas dExp es (Cons ']' k))
+dExp (P.EEnum a b c l kk) k = Cons '[' (dExp a (dEnumB b (s " .." (dEnumC c (Cons ']' k)))))
+dExp (P.EComp e qs) k = Cons '[' (dExp e (s " | " (dCommas dStmt qs (Cons ']' k))))
+dExp (P.ELam ps e) k = Cons '\\' (dPats ps (s " -> " (dExp e k)))
+dExp (P.ELet ds e) k = s "let " (dBlock dDecl ds (s " in " (dExp e k)))
+dExp (P.EIf c t e) k = s "if " (dExp c (s " then " (dExp t (s " else " (dExp e k)))))
+dExp (P.ECase e alts) k = s "case " (dExp e (s " of " (dBlock dAlt alts k)))
+dExp (P.EDo ss l c) k = s "do " (dBlock dStmt ss k)
+dExp (P.ESectL e o) k = Cons '(' (dExp e (sp (dOp o (Cons ')' k))))
+dExp (P.ESectR o e) k = Cons '(' (dOp o (sp (dExp e (Cons ')' k))))
+dExp (P.ETyped e t) k = dExp e (s " :: " (dType t k))
+dExp (P.EAs n l c e) k = s n (Cons '@' (dArg e k))
+dExp (P.ELazy e) k = Cons '~' (dArg e k)
+dExp (P.EBang e) k = Cons '!' (dArg e k)
+dExp P.ENone k = k
+dExp (P.ERec e fs) k = dArg e (s " { " (dCommas dFieldE fs (s " }" k)))
+dExp (P.EBin o l r) k = Cons '(' (dBinArg l (sp (dOp o (sp (dBinArg r (Cons ')' k))))))
+
+// An operand of EBin: a negation between parentheses.
+dBinArg (P.ENeg e) k = Cons '(' (dExp (P.ENeg e) (Cons ')' k))
+dBinArg e k = dExp e k
+dFieldE (f, e, l, c) k = s f (s " = " (dExp e k))
+dFieldP (f, p) k = s f (s " = " (dPat p k))
+
+dEnumB P.ENone k = k
+dEnumB b k = s ", " (dExp b k)
+dEnumC P.ENone k = k
+dEnumC c k = sp (dExp c k)
+
+dOpsRest [] k = k
+dOpsRest ((o, e) : rest) k = sp (dOp o (sp (dOperand e (dOpsRest rest k))))
+
+// An operand of an operator sequence: anything but another sequence.
+dOperand (P.EOps e rest) k = Cons '(' (dExp (P.EOps e rest) (Cons ')' k))
+dOperand e k = dExp e k
+
+// The function of an application: an application or an aexp.
+dFun (P.EApp f a) k = dExp (P.EApp f a) k
+dFun e k = dArg e k
+
+// An argument: an aexp, otherwise between parentheses (an error in the AST).
+dArg e k = if (isAExp e) (dExp e k) (Cons '(' (dExp e (Cons ')' k)))
+
+isAExp (P.EApp f a) = False
+isAExp (P.EOps e r) = False
+isAExp (P.ENeg e) = False
+isAExp (P.ELam p e) = False
+isAExp (P.ELet d e) = False
+isAExp (P.EIf c t e) = False
+isAExp (P.ECase e a) = False
+isAExp (P.EDo s l c) = False
+isAExp (P.ETyped e t) = False
+isAExp e = True
+
+dCommas f [] k = k
+dCommas f (x : []) k = f x k
+dCommas f (x : rest) k = f x (s ", " (dCommas f rest k))
+
+dStmt (P.SBind p e) k = dPat p (s " <- " (dExp e k))
+dStmt (P.SLet ds) k = s "let " (dBlock dDecl ds k)
+dStmt (P.SExpr e) k = dExp e k
+
+dAlt (P.Alt p rhs) k = dPat p (dRhs " -> " rhs k)
+
+// == Right-hand sides and declarations ============================================
+
+dRhs sep (P.Rhs b wh hw) k = dBody sep b (if (hw == 1) (s " where " (dBlock dDecl wh k)) k)
+
+dBody sep (P.BExpr e) k = s sep (dExp e k)
+dBody sep (P.BGuards gs) k = dGuards sep gs k
+
+dGuards sep [] k = k
+dGuards sep ((qs, e) : rest) k = s " | " (dCommas dStmt qs (s sep (dExp e (dGuards sep rest k))))
+
+dDecl (P.DSig ns t) k = dCommas dSigName ns (s " :: " (dType t k))
+dDecl (P.DClause n l c inf args rhs) k = if (inf == 1) (dInfixLhs n args (dRhs " = " rhs k)) (dName "" n (dPats args (dRhs " = " rhs k)))
+dDecl (P.DPatBind p rhs) k = dPat p (dRhs " = " rhs k)
+dDecl (P.DData n vs cs ds) k = s "data " (s n (dVars vs (dConsEq cs (dDeriving ds k))))
+dDecl (P.DType n vs t) k = s "type " (s n (dVars vs (s " = " (dType t k))))
+dDecl (P.DImport toks) k = s "import" (dToks toks k)
+dDecl (P.DNewtype n vs cs ds) k = s "newtype " (s n (dVars vs (dConsEq cs (dDeriving ds k))))
+dDecl (P.DFix a p ns) k = s (fixKw a) (Cons ' ' (Cons ('0' + p) (Cons ' ' (dCommas dFixOp ns k))))
+dDecl (P.DClass ctx c v ds) k = s "class " (dCtx ctx (s c (Cons ' ' (s v (dWhere ds k)))))
+dDecl (P.DInst ctx c t ds) k = s "instance " (dCtx ctx (s c (Cons ' ' (dTArg t (dWhere ds k)))))
+
+dCtx [] k = k
+dCtx (c : []) k = dType c (s " => " k)
+dCtx cs k = Cons '(' (dCommas dType cs (s ") => " k))
+dWhere [] k = k
+dWhere ds k = s " where " (dBlock dDecl ds k)
+
+dSigName n k = dName "" n k
+
+dInfixLhs n (a : b : []) k = dPatArg a (sp (dOp (P.Op "" n 0 0) (sp (dPatArg b k))))
+
+dVars [] k = k
+dVars (v : vs) k = sp (s v (dVars vs k))
+
+dConsEq [] k = k
+dConsEq cs k = s " = " (dConList cs k)
+dConList (c : []) k = dCon c k
+dConList (c : rest) k = dCon c (s " | " (dConList rest k))
+dCon (P.Con n ts) k = s n (dTArgs ts k)
+dCon (P.RCon n ts fs) k = s n (s " { " (dRecFields ts fs (s " }" k)))
+dRecFields (t : []) (f : []) k = dName "" f (s " :: " (dType t k))
+dRecFields (t : ts) (f : fs) k = dName "" f (s " :: " (dType t (s ", " (dRecFields ts fs k))))
+dTArgs [] k = k
+dTArgs (t : ts) k = sp (dTArg t (dTArgs ts k))
+
+dDeriving [] k = k
+dDeriving ds k = s " deriving" (dToks ds k)
+
+// == Patterns =====================================================================
+
+dPats [] k = k
+dPats (p : ps) k = sp (dPatArg p (dPats ps k))
+
+dPat (P.PVar n l c) k = dName "" n k
+dPat P.PWild k = Cons '_' k
+dPat (P.PCon q n ps) k = dName q n (dPats ps k)
+dPat (P.PLit x) k = dLit x k
+dPat (P.PNegLit x) k = Cons '-' (dLit x k)
+dPat (P.PAs n l c p) k = s n (Cons '@' (dPatArg p k))
+dPat (P.PLazy p) k = Cons '~' (dPatArg p k)
+dPat (P.PBang p) k = Cons '!' (dPatArg p k)
+dPat (P.PTuple ps) k = Cons '(' (dCommas dPat ps (Cons ')' k))
+dPat (P.PList ps) k = Cons '[' (dCommas dPat ps (Cons ']' k))
+dPat (P.PParen p) k = Cons '(' (dPat p (Cons ')' k))
+dPat (P.POps p rest) k = dPatOperand p (dPOpsRest rest k)
+dPat (P.PRec q n fps) k = dName q n (s " { " (dCommas dFieldP fps (s " }" k)))
+dPat (P.PBin o l r) k = Cons '(' (dPat l (sp (dOp o (sp (dPat r (Cons ')' k))))))
+
+dPOpsRest [] k = k
+dPOpsRest ((o, p) : rest) k = sp (dOp o (sp (dPatOperand p (dPOpsRest rest k))))
+
+dPatOperand (P.POps p r) k = Cons '(' (dPat (P.POps p r) (Cons ')' k))
+dPatOperand p k = dPat p k
+
+dPatArg p k = if (isAPat p) (dPat p k) (Cons '(' (dPat p (Cons ')' k)))
+
+isAPat (P.PCon q n (x : xs)) = False
+isAPat (P.PNegLit x) = False
+isAPat (P.POps p r) = False
+isAPat p = True
+
+// == Types ========================================================================
+
+dType (P.TCon q n) k = s q (s n k)
+dType (P.TVar n) k = s n k
+dType (P.TApp f a) k = dTFun f (sp (dTArg a k))
+dType (P.TFun a b) k = dTLeft a (s " -> " (dType b k))
+dType (P.TList t) k = Cons '[' (dType t (Cons ']' k))
+dType (P.TTuple ts) k = Cons '(' (dCommas dType ts (Cons ')' k))
+dType (P.TParen t) k = Cons '(' (dType t (Cons ')' k))
+dType (P.TQual c t) k = dType c (s " => " (dType t k))
+dType (P.TBangT t) k = Cons '!' (dTArg t k)
+
+dTFun (P.TApp f a) k = dType (P.TApp f a) k
+dTFun t k = dTArg t k
+
+dTLeft (P.TFun a b) k = Cons '(' (dType (P.TFun a b) (Cons ')' k))
+dTLeft (P.TQual c t) k = Cons '(' (dType (P.TQual c t) (Cons ')' k))
+dTLeft t k = dType t k
+
+dTArg t k = if (isAType t) (dType t k) (Cons '(' (dType t (Cons ')' k)))
+
+isAType (P.TApp f a) = False
+isAType (P.TFun a b) = False
+isAType (P.TQual c t) = False
+isAType t = True
+
+fixKw a = if (a == 0) "infixl" (if (a == 1) "infixr" "infix")
+
+dFixOp n k = if (P.isSymName n) (s n k) (Cons '`' (s n (Cons '`' k)))

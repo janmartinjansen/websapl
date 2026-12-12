@@ -1,0 +1,2292 @@
+// Minimal REPL in Sapl (7 October 2026, docs/2026-10-07_repl_in_sapl_plan.md
+// steps 3 and 4). One running Sapl program with the preprocessor (PP),
+// saplcomp_module (SM) and the typechecker (TC) as modules, and the REPL prelude
+// without a prefix (the compiled lines call printVal etc.).
+//
+// The session is a list of entries: a function, a CAF (`=:`), an ADT or a
+// `resN`. Each entry is compiled and loaded as a separate chunk (only in the
+// experimental build `make run-loadcode`); the loader binds names at load
+// time to the most recently loaded version, and gives each CAF of a chunk
+// its own slot in the CAF table.
+//
+//  - An expression line becomes `resN =: line` (`it` replaced by the previous
+//    `resN`) with `start = printVal resN`: a snapshot, because later loading
+//    does not change its slot.
+//  - A `:def` replaces an entry with the same name in its place; the entries
+//    that depend on it (transitively, by name in the text) are compiled
+//    again. First compile everything, only then load.
+//  - `:undo` restores the previous state and loads the chunks of that state
+//    again (in session order; `resN` not, those are snapshots).
+//  - An error in a line (`error`, a VM fault, an error in the compilers)
+//    goes to showErr; the session goes on.
+//
+//  - `:import "path" as X`: each file is compiled and loaded once, as a
+//    hidden module entry (first the files it imports itself); the import
+//    itself is an alias entry. Every later unit that uses `X.` gets
+//    `import extern "path" as X` (the preprocessor resolves the names
+//    without taking in the module again). See "Imports" below.
+//  - `:save path` writes the entries out (and the evaluated CAFs in
+//    `path.waarden`), `:load path` adds the definitions from a file
+//    (first compile everything, then load; then the values back, see "with
+//    values" at :load).
+//
+// Redefining an ADT with other constructors works (since 8 October
+// 2026): the loader makes a new version of the type, and the definitions
+// that use the constructors are compiled again.
+// Deliberately not yet: recompiling dependent entries after :load.
+import "toolchain/common/containers.spp" as CC
+import "toolchain/common/text.spp" as TT
+import "toolchain/compiler/chunk_lib.spp" as V2
+import "toolchain/frontend/session_lib.spp" as SL
+import "toolchain/frontend/session_tc.spp" as ST
+// The linker as a module (not #import): that way it stays plain Sapl, without
+// the preprocessor rewriting its == to __deepEq (10 October 2026).
+import "laadformaat/link.cfp" as LK
+// EXTENSION-IMPORTS (a variant of the REPL puts its imports here, see
+// "Extension" at the bottom)
+#import "repl/repl_prelude.cfp"
+
+// The interface of the REPL prelude (built by build_mini_repl.sh, committed
+// in repl_sapl/build/, also in WebSapl); the temporary files per line
+// go to repl_sapl/gen/.
+preludeDefs = "repl_sapl/build/prelude/prelude.defs.txt"
+preludeTypedefs = "repl_sapl/build/prelude/prelude.pp.cfp"
+preludePath = "repl_sapl/build/prelude/prelude.cfp"
+
+// kind: 0 function, 1 CAF, 2 ADT, 3 resN, 4 module (one per path, hidden:
+// the code of an imported file, see the imports below), 5
+// notebook cell (one or more cells with definitions as one chunk, see the
+// notebook mode at the bottom), 8 import (the alias: `import "path" as X`, without
+// code of its own). cafs: the CAF names that
+// the entry gives the session (space-separated); adts: the ADT declarations.
+// For an import these come lazily from the preprocessed text (pp), which only
+// exists after compiling.
+// extF/extA: the parsed interface (defs) and ADTs of the entry, lazy and so
+// parsed once per entry (8 October 2026: parsing the defs of six imports
+// again at every line cost ~40 ms per line).
+// modP/modT: for an import the loaded modules (with their imports), for the
+// preprocessor and the typechecker (each its own ModInfo type), lazy and
+// once per entry; a unit that uses the import then does not parse the module
+// again (8 October 2026: `L.sum [1, 2]` 11 ms, `1 + 1` 4 ms).
+// warn: the type errors of the entry ("name: message"), lazy; only filled
+// for notebook cells (the notebook mode shows them as a warning at the cell).
+::Entry = Entry name text !kind chunk defs pp cafs adts extF extA modP modT warn
+
+// n: counter for unique file names and tags (never goes back, not even at
+// :undo); r: next resN; prev: the state before the last change.
+// inter: the interactive cells of the notebook (phase E), per key the
+// stepper (see lib/notebook_glue.cfp, nbCellI, and :nbmsg below).
+::St = St !n !r entries schemes prev img inter | NoSt
+
+::CR = CR !es !m loads removed
+
+eName e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> nm)
+eText e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> t)
+eKind e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> k)
+eChunk e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> c)
+eDefs e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> d)
+ePp e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> p)
+eCafs e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> cf)
+eAdts e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> ad)
+eExtF e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> xf)
+eExtA e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> xa)
+eModP e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> mp)
+eModT e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> mt)
+eWarn e = case e (Entry nm t k c d p cf ad xf xa mp mt w -> w)
+
+withWarn e ws = case e (Entry nm t k c d p cf ad xf xa mp mt w -> Entry nm t k c d p cf ad xf xa mp mt ws)
+
+mkEntry name text !kind !m = mkEntryC name text kind m ""
+
+// With the bytes of the compiled chunk (since 10 October 2026 a value
+// in the entry, not a file in the work folder).
+mkEntryC name text !kind !m chunk = mkEntryBC name text kind (unitBase m) chunk
+
+// The files of an entry: <b>.defs.txt, .pp.cfp, .adts.cfp (the chunk itself
+// is a value in the entry; only a prebuilt chunk is a <b>.jvb); `b` is
+// a unit in the work folder (unitBase) or a prebuilt chunk.
+mkEntryB name text !kind b = mkEntryBC name text kind b (readFile (chunkB b))
+
+mkEntryBC name text !kind b chunk = Entry name text kind chunk (defsB b) (ppB b) (entryCafs name kind b) (entryAdts text kind b) (V2.readDefs (Cons (defsB b) Nil)) (entryExtAdts kind b) Nil Nil Nil
+
+// A module entry: modP/modT are the loaded modules the session did not
+// have yet (the module itself; what it imports is there already, see importModules).
+// `modp`: the module's ModInfo for the preprocessor (which importModules
+// had read already; until 10 October 2026 the entry read the module again).
+mkModEntry es name text b chunk modp = Entry name text 4 chunk (defsB b) (ppB b) (entryCafs name 4 b) (entryAdts text 4 b) (V2.readDefs (Cons (defsB b) Nil)) (entryExtAdts 4 b) modp Nil Nil
+
+// An import: only the alias, the code is in the module entries.
+aliasEntry alias text = Entry (strcat "import " alias) text 8 "" "" "" "" "" Nil Nil Nil Nil Nil
+
+entryExtAdts !kind b = if ((eqnum kind 2) \/ hasUnitFiles kind) (V2.readTypedefs (Cons (adtsB b) Nil)) Nil
+
+// An import (4) and a notebook cell (5) take their CAFs and ADTs from their
+// preprocessed text.
+hasUnitFiles !kind = (eqnum kind 4) \/ (eqnum kind 5)
+
+entryCafs name !kind b = if (isCafKind kind) name (entryCafsImp kind b)
+
+entryCafsImp !kind b = if (hasUnitFiles kind) (ppCafNames (ppB b)) ""
+
+entryAdts text !kind b = if (eqnum kind 2) text (entryAdtsImp kind b)
+
+entryAdtsImp !kind b = if (hasUnitFiles kind) (ppAdtLines (ppB b)) ""
+
+stN st = case st (St n r es sc pv im ia -> n) (NoSt -> 0)
+stR st = case st (St n r es sc pv im ia -> r) (NoSt -> 0)
+stEntries st = case st (St n r es sc pv im ia -> es) (NoSt -> Nil)
+stSchemes st = case st (St n r es sc pv im ia -> sc) (NoSt -> Nil)
+stPrev st = case st (St n r es sc pv im ia -> pv) (NoSt -> NoSt)
+
+stImg st = case st (St n r es sc pv im ia -> im) (NoSt -> imgInit)
+
+isNoSt st = case st (St n r es sc pv im ia -> False) (NoSt -> True)
+
+stInter st = case st (St n r es sc pv im ia -> ia) (NoSt -> Nil)
+
+notB b = if b False True
+
+numStr !i = list2str (TT.intToChars i)
+
+tagOf pre !i = str2list (strcat pre (numStr i))
+
+// The work folder of this session (the VM gives each native process its own
+// folder, so that two sessions at the same time do not overwrite each other's files).
+workDir =: lookup "@workdir"
+
+unitBase !n = strcat workDir (strcat "/mr_u" (numStr n))
+srcP !n = srcB (unitBase n)
+ppP !n = ppB (unitBase n)
+adtsP !n = adtsB (unitBase n)
+defsP !n = defsB (unitBase n)
+
+srcB b = strcat b ".cfp"
+ppB b = strcat b ".pp.cfp"
+adtsB b = strcat b ".adts.cfp"
+chunkB b = strcat b ".jvb"
+schemesB b = strcat b ".schemes.txt"
+namesB b = strcat b ".names.txt"
+defsB b = strcat b ".defs.txt"
+
+// == The session as input for the compilers =================================
+
+// The interface of the session, already parsed: the prelude once (a CAF), the
+// entries once each (extF/extA).
+preludeExt =: V2.readDefs (Cons preludeDefs Nil)
+preludeExtAdts =: V2.readTypedefs (Cons preludeTypedefs Nil)
+
+extOfEs es = CC.append preludeExt (extOfEntries es)
+
+// Only the external functions the unit mentions (the names in its
+// preprocessed text). Otherwise every chunk got two labels in its header for
+// every function of every import, and the compiler built name sets over
+// everything at every line (8 October 2026).
+usedNames path = nameSet (CC.map str2list (identsOf (str2list (readFile path))))
+
+compileUsed es b cafLine names = V2.chunkBytes (defsB b) (ppB b) (usedExtIn names (extOfEs es)) (extAdtsOfEs es) (usedCafs names cafLine)
+
+// The CAF line too: the prologue makes a thunk for every CAF mentioned, and
+// for that it must be known as an external function.
+usedCafs names cafLine = joinWith " " (usedCafsIn names (CC.map list2str (wordsSp (str2list cafLine))))
+
+usedCafsIn names ws = case ws (Nil -> Nil) (Cons w rest -> if (CC.cmHas (str2list w) names) (Cons w (usedCafsIn names rest)) (usedCafsIn names rest))
+
+usedExtIn names ext = case ext (Nil -> Nil) (Cons f rest -> usedExtStep names f (usedExtIn names rest))
+
+usedExtStep names f rest = if (CC.cmHas (V2.funcName f) names) (Cons f rest) rest
+
+extOfEntries es = case es (Nil -> Nil) (Cons e rest -> CC.append (eExtF e) (extOfEntries rest))
+
+extAdtsOfEs es = CC.append preludeExtAdts (extAdtsOfEntries es)
+
+extAdtsOfEntries es = case es (Nil -> Nil) (Cons e rest -> CC.append (eExtA e) (extAdtsOfEntries rest))
+
+allDefs es = strcat preludeDefs (defsOfEs es)
+
+defsOfEs es = case es (Nil -> "") (Cons e rest -> strcat " " (strcat (eDefs e) (defsOfEs rest)))
+
+typedefsOf es = strcat preludeTypedefs (ppOfAdts es)
+
+ppOfAdts es = case es (Nil -> "") (Cons e rest -> ppOfAdt e (ppOfAdts rest))
+
+// Only the unit's ADT lines (compileUnit writes them): the full
+// preprocessed file of an import would make the compiler parse it completely
+// at every line (measured 8 October 2026: with six imports ~145 ms per
+// line instead of ~10 ms).
+ppOfAdt e rest = if ((eqnum (eKind e) 2) \/ hasUnitFiles (eKind e)) (strcat " " (strcat (adtsFileOf e) rest)) rest
+
+adtsFileOf e = strcat (strslice (ePp e) 0 (strlen (ePp e) - 7)) ".adts.cfp"
+
+// The session's CAFs except those of entry `own` (the chunk defines
+// those itself).
+cafLineOf es own = case es (Nil -> "") (Cons e rest -> cafLineStep e own (cafLineOf rest own))
+
+cafLineStep e own rest = if (strEqual (eName e) own) rest (strcat (eCafs e) (strcat " " rest))
+
+isCafKind !k = (eqnum k 1) \/ (eqnum k 3)
+
+adtText es = case es (Nil -> "") (Cons e rest -> strcat (eAdts e) (strcat "\n" (adtText rest)))
+
+// `import extern` lines for the imports that `src` uses (`X.` in it).
+externLines es src = externLinesH es src (sessionNames es)
+
+externLinesH es src hidden = externLinesM es src hidden (modsOf eModP es)
+
+externLinesM es src hidden mods = case es (Nil -> "") (Cons e rest -> externStep e src hidden mods (externLinesM rest src hidden mods))
+
+// An import that opens names (`as X (..)`, `as X (f, g)`) is always included:
+// the source then uses those names without `X.`. It hides the names the
+// session defines itself (`hiding (...)`, preprocess/modules.cfp), so that a
+// session definition wins over an opened name, as a top-level definition
+// does over an imported one in Haskell. Only names the module has are
+// listed: the text then changes only on a real clash, not with every new
+// definition (a changed text makes the notebook recompile the unit).
+externStep e src hidden mods rest = if ((eqnum (eKind e) 8) /\ (usesAlias (importAlias e) src \/ opensNames e)) (strcat (externText e (clashesWith mods e hidden)) rest) rest
+
+clashesWith mods e hidden = if (opensNames e) (clashesIn (imModP mods (importPath (strslice (eText e) 7 (strlen (eText e))))) hidden) Nil
+
+clashesIn ms hidden = case ms (Nil -> Nil) (Cons m r -> CC.filter (inModule m) hidden)
+
+inModule m h = let cs = str2list h in SL.member (SL.miFuns m) cs \/ SL.member (SL.miCons m) cs
+
+opensNames e = hasSub ['('] (str2list (eText e))
+
+importAlias e = strslice (eName e) 7 (strlen (eName e))
+
+externText e hidden = strcat "import extern " (strcat (strslice (eText e) 7 (strlen (eText e))) (strcat (hidingText e hidden) "\n"))
+
+hidingText e hidden = case hidden (Nil -> "") (Cons h r -> strcat " hiding (" (strcat (joinWith ", " hidden) ")"))
+
+// The names the session defines: functions and CAFs (from the parsed
+// interface of each entry, computed once per entry), constructors (from
+// its own ADT declarations) and resN.
+sessionNames es = CC.append (sessionFuncNames es) (CC.append (sessionConNames es) (resNames es))
+
+// Only the entry's own ADT declarations (`eAdts`, a few lines): its parsed
+// ADT list (`eExtA`) also holds the types it sees, such as the core list
+// (`Nil`/`Cons`), and hiding those broke every list pattern.
+sessionConNames es = case es (Nil -> Nil) (Cons e r -> if ((eqnum (eKind e) 2) \/ (eqnum (eKind e) 5)) (CC.append (nbNames (linesOfCs (str2list (eAdts e)))) (sessionConNames r)) (sessionConNames r))
+
+resNames es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 3) (Cons (eName e) (resNames r)) (resNames r))
+
+usesAlias a src = hasSub (str2list (strcat a ".")) (str2list src)
+
+// From the preprocessed text of an import: the CAF names (`name =: ...`) and
+// the ADT declarations (without those of the prelude).
+ppCafNames path = joinWith " " (cafNamesIn (linesOfCs (str2list (readFile path))))
+
+cafNamesIn ls = case ls (Nil -> Nil) (Cons l r -> cafNameStep l (cafNamesIn r))
+
+cafNameStep l rest = if (isCafLine l) (Cons (list2str (takeId l)) rest) rest
+
+isCafLine l = case l (Nil -> False) (Cons c r -> if (isIdStart c) (prefixOf [' =:'] (dropId l)) False)
+
+ppAdtLines path = joinWith "\n" (adtLinesIn (linesOfCs (str2list (readFile path))))
+
+adtLinesIn ls = case ls (Nil -> Nil) (Cons l r -> adtLineStep l (adtLinesIn r))
+
+adtLineStep l rest = if (prefixOf ['::'] l /\ notB (memberS (adtNameOf l) preludeAdtNames)) (Cons (list2str l) rest) rest
+
+// An own list type in a module (grafisch/graphics.cfp has
+// `::List = Nil | Cons !x !xs`, with a strict tail) stays after
+// preprocessing. In a whole program that is then the only list type;
+// in the session the other chunks build lists with the prelude's
+// (lazy tail), and the module's code then read an unevaluated tail
+// as Nil: a list of graphical elements was cut off after the first one
+// (8 October 2026). So such a declaration is dropped from every chunk; all
+// chunks use the prelude's list type.
+// Only the ADT lines at the front (emitProgram puts them there), with
+// string operations: the preprocessed file of an import is large.
+dropListAdts text = dlFrom text 0
+
+dlFrom text !i = if (isAdtAt text i) (dlLine text i (lineEnd text i)) text
+
+isAdtAt text !i = if (i + 1 >= strlen text) False ((eqnum (strat i text) ':') /\ (eqnum (strat (i + 1) text) ':'))
+
+dlLine text !i !e = if (isListAdtLine (str2list (strslice text i e))) (dlFrom (strcat (strslice text 0 i) (strslice text (dlNext text e) (strlen text))) i) (dlFrom text (dlNext text e))
+
+dlNext text !e = if (e >= strlen text) e (e + 1)
+
+lineEnd text !i = if (i >= strlen text) i (if (eqnum (strat i text) '\n') i (lineEnd text (i + 1)))
+
+isListAdtLine l = isNilConsPair (nbConNames (afterC '=' l))
+
+isNilConsPair cs = case cs (Nil -> False) (Cons a r -> case r (Nil -> False) (Cons b r2 -> if (isNilE r2) ((strEqual a "Nil" /\ strEqual b "Cons") \/ (strEqual a "Cons" /\ strEqual b "Nil")) False))
+
+adtNameOf l = list2str (takeId (dropSpaces (CC.drop 2 l)))
+
+preludeAdtNames =: adtNamesIn (linesOfCs (str2list (readFile preludePath)))
+
+adtNamesIn ls = case ls (Nil -> Nil) (Cons l r -> if (prefixOf ['::'] l) (Cons (adtNameOf l) (adtNamesIn r)) (adtNamesIn r))
+
+linesOfCs cs = case cs (Nil -> Nil) (Cons c r -> Cons (takeLine cs) (linesOfCs (dropLine cs)))
+
+takeLine cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '\n') Nil (Cons c (takeLine r)))
+
+dropLine cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '\n') r (dropLine r))
+
+joinWith sep ss = case ss (Nil -> "") (Cons x r -> joinWithRest sep x r)
+
+joinWithRest sep x r = case r (Nil -> x) (Cons y r2 -> strcat x (strcat sep (joinWith sep r)))
+
+// Put e in the place of the entry with the same name, or at the end.
+putEntry es e = if (hasEntry es (eName e)) (replaceEntry es e) (append es (Cons e Nil))
+
+hasEntry es nm = case es (Nil -> False) (Cons e rest -> if (strEqual (eName e) nm) True (hasEntry rest nm))
+
+replaceEntry es e = case es (Nil -> Nil) (Cons x rest -> if (strEqual (eName x) (eName e)) (Cons e rest) (Cons x (replaceEntry rest e)))
+
+// == Compiling and loading =====================================================
+
+// The chunk itself: V2.chunkBytes (toolchain/compiler/chunk_lib.spp) returns
+// its .jvb bytes and writes its defs.
+
+// One chunk: write the source, preprocess, compile against the session `es`.
+// The tag from the chunk's text, not from the chunk number (23 October 2026,
+// phase F): that way the same definition has the same helper names in every
+// session, and a value saved with :save that refers to it can come back.
+compileUnit es !n src cafLine = compileUnitB es (unitBase n) (str2list (strcat "r" (numStr (nbHashS src)))) src cafLine
+
+// `tag`: the prefix of the chunk's fresh names (lifted lambdas
+// etc.); unique per unit (`u<n>`), but fixed for a module and the output layer
+// (modTag, "nbglue"), so that a prebuilt chunk (see :prebuild)
+// has the same names and never clashes with a unit of the session.
+compileUnitB es b tag src cafLine =
+  writeFile (srcB b) (strcat (externLines es src) src) <#>
+  writeFile (ppB b) (dropListAdts (SL.preprocessSession (modsOf eModP es) tag (SL.expandImports (srcB b)))) <#>
+  unitAdts b (compileUsed es b cafLine (usedNames (ppB b)))
+
+// Write the unit's ADT lines; returns the bytes of the chunk.
+unitAdts b !bytes = writeFile (adtsB b) (strcat (ppAdtLines (ppB b)) "\n") <#> bytes
+
+// The loaded modules of all imports of the session (see Entry).
+modsOf get es = case es (Nil -> Nil) (Cons e rest -> CC.append (get e) (modsOf get rest))
+
+// The session's Img (laadformaat/link.cfp, 10 October 2026): which names,
+// types and CAFs are loaded, as a value in St. At the start only the
+// prelude.
+imgInit =: LK.lkInitial (readFile preludeDefs)
+
+// Link a chunk (in Sapl), install it, run it; returns the Img after it.
+// Only after running, so if running fails inside a try, the old Img
+// stays (the limits in the VM do count on, though: see LK.lkLink).
+runChunkI img bytes =
+  let !r = LK.lkLink img bytes in
+  applyDynamic (lookup (strcat "@install:" (LK.lkLinked r))) Nil <#> LK.lkSeal (LK.lkNewImg r)
+
+// A chunk with the display tables as arguments (11 October 2026):
+// `start = __go<n>` gives a function of two arguments, which is applied here
+// to the aliases and the table `cur` (see curTable). Until then they were
+// string literals in the source of every expression cell, and went through
+// the lexer of the preprocessor, the typechecker and gen1 at every expression.
+runChunkT img bytes tbl cur =
+  let !r = LK.lkLink img bytes in
+  applyTbl (applyDynamic (lookup (strcat "@install:" (LK.lkLinked r))) Nil) tbl cur <#> LK.lkSeal (LK.lkNewImg r)
+
+applyTbl f tbl cur = f tbl cur
+
+// Like runChunkT, but with the chunk's value (the interactive cells of
+// a notebook run, phase E). The chunk's Img is not needed: the code always
+// comes after the existing code (@meta:codeend), so function values from it
+// stay valid.
+runChunkV img bytes tbl cur =
+  let !r = LK.lkLink img bytes in
+  applyTbl (applyDynamic (lookup (strcat "@install:" (LK.lkLinked r))) Nil) tbl cur
+
+// The name of the function behind `start` in chunk n.
+goName !n = strcat "__go" (numStr n)
+
+goHead !n = strcat "start = " (strcat (goName n) (strcat "\n" (strcat (goName n) " nbTbl nbCur = ")))
+
+::LR = LOk img | LErr msg
+
+// == Typing (incremental: the prelude once) ==================================
+
+// With the fixed schemes of a record's getters and setters (phase D1).
+schemesWith extra groups adts = ST.schemesWithBase Nil extra groups adts
+
+preludeProg =: ST.parseProgramTextCfp (str2list (readFile preludePath))
+
+// The prelude's ADTs: only the `::` lines need to be parsed.
+preludeAdts =: ST.sprogAdts (ST.parseProgramTextCfp (str2list (joinWith "\n" (plAdtLines (linesOfCs (str2list (readFile preludePath)))))))
+
+plAdtLines ls = case ls (Nil -> Nil) (Cons l r -> if (prefixOf ['::'] l) (Cons (list2str l) (plAdtLines r)) (plAdtLines r))
+
+// The prelude's schemes (11 October 2026): from the prebuilt file
+// (`@prelude` in the index of :prebuild, with the length and hash of the
+// prelude source) if it belongs to this prelude, otherwise computed (typing
+// the whole prelude: ~10% of the work at the first notebook run).
+preludeSchemes =: preludeSchemesB (prebuiltFor "@prelude" (readFile preludePath))
+
+preludeSchemesB b = if (strlen b > 0) (preludeSchemesT (readFile (schemesB b))) preludeSchemesComputed
+
+preludeSchemesT s = if (strlen s > 0) (ST.schemesFromText (str2list s)) preludeSchemesComputed
+
+preludeSchemesComputed =: ST.programSchemes (ST.sprogFuncGroups preludeProg) (ST.sprogAdts preludeProg)
+
+// `dirs`: import lines at the front; `text`: the definitions. Imports are
+// resolved by resolveModulesFull (with `import extern`, without taking in the module).
+schemesOf st dirs text = schemesOfEs (stEntries st) (stSchemes st) dirs text
+
+schemesOfEs es sch dirs text =
+  let full = strcat dirs (strcat (adtText es) text),
+      p = ST.mrProg (SL.resolveSession (modsOf eModP es) (str2list full)) in
+  schemesWith (CC.append sch preludeSchemes) (ST.sprogFuncGroups p) (CC.append preludeAdts (ST.sprogAdts p))
+
+// Typing may fail (then no schemes, and a display without a type); the
+// schemes are computed completely inside the try.
+safeSchemes st text = safeSchemesD st (externLines (stEntries st) text) text
+
+safeSchemesD st dirs text = try (forceSchemes (schemesOf st dirs text)) noSchemes
+
+forceSchemes sch = if (CC.length (ST.printSchemes sch) >= 0) sch sch
+
+noSchemes msg = Nil
+
+// The type of `nm` in the schemes, or "".
+typeOfIn nm sch = typeFrom (str2list (strcat nm " :: ")) (schemeLines (ST.printSchemes sch))
+
+typeFrom pre ls = case ls (Nil -> "") (Cons l r -> if (prefixOf pre l) (list2str (CC.drop (CC.length pre) l)) (typeFrom pre r))
+
+prefixOf p l = case p (Nil -> True) (Cons c pr -> case l (Nil -> False) (Cons d lr -> if (eqnum c d) (prefixOf pr lr) False))
+
+hasSub sub s = case s (Nil -> False) (Cons c r -> if (prefixOf sub s) True (hasSub sub r))
+
+// How a result is shown (prelude: printValX): with the type and the
+// aliases of the imports, so that a function shows as `<fn:L.map/2> :: ...`
+// (10 October 2026).
+showerFor ty = strcat "printValX nbTbl nbCur \"" (strcat ty "\"")
+
+// The addresses of all versions (from the Img) of the functions the session
+// defines itself. A function value that points to an older version gets
+// "(version i of k)" (prelude: pvOldMark; 11 October 2026, reflection plan
+// phase B).
+// The table is a string in the source code of every cell; so without the
+// internal functions of the output layer and without names with `__` (lifted
+// lambdas and the like). (`text`, the expression, is not used: a
+// function value can also come in through another name, such as `res8`.)
+curTable img es text = joinWith " " (curTriples img (sessionFuncNames es))
+
+// Per name: "name k s1 l1 ... sk lk" (k versions, oldest first; per version
+// the strict and the lazy address).
+curTriples img ns = case ns (Nil -> Nil) (Cons n r -> curTriple img n (LK.lkVersions img n) (curTriples img r))
+
+curTriple img n !k rest = if (k <= 0) rest (Cons (strcat n (strcat " " (strcat (numStr k) (strcat " " (LK.lkVersAddrs img n))))) rest)
+
+// The functions from definitions, CAFs and notebook cells (not from modules).
+sessionFuncNames es = case es (Nil -> Nil) (Cons e r -> if (isSessionEntry e) (CC.append (userNames (CC.map sessionFuncName (eExtF e))) (sessionFuncNames r)) (sessionFuncNames r))
+
+isSessionEntry e = isSessionKind (eKind e) /\ notB (strEqual (eName e) "cel nbCell")
+
+userNames ns = case ns (Nil -> Nil) (Cons n r -> if (startsWithS n "__") (userNames r) (Cons n (userNames r)))
+
+isSessionKind !k = (eqnum k 0) \/ (eqnum k 1) \/ (eqnum k 5)
+
+sessionFuncName f = list2str (V2.funcName f)
+
+// Per import the module prefix (the file name without extension: that is how
+// the module's functions are named, `list__map`) and the alias: "list L text T".
+aliasTable es = joinWith " " (aliasPairs es)
+
+aliasPairs es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 8) (Cons (modCanon (importPath (strslice (eText e) 7 (strlen (eText e))))) (Cons (importAlias e) (aliasPairs r))) (aliasPairs r))
+
+modCanon path = modCanonCut path (lastIndexOfC path '/' (strlen path - 1))
+
+modCanonCut path !slash = modCanonDot (strslice path (slash + 1) (strlen path))
+
+modCanonDot base = modCanonDotAt base (lastIndexOfC base '.' (strlen base - 1))
+
+modCanonDotAt base !dot = if (dot < 0) base (strslice base 0 dot)
+
+lastIndexOfC s c !i = if (i < 0) (0 - 1) (if (eqnum (strat i s) c) i (lastIndexOfC s c (i - 1)))
+
+// == `it` and names in text ====================================================
+
+// Replace `it` by the previous resN: only whole names, not in strings,
+// char literals or `//` comments, not after a dot (like repl_retag.py's
+// subst_it, vm.cpp's substItH and worker.js's replSubstIt).
+prevRes st = if (eqnum (stR st) 0) "" (strcat "res" (numStr (stR st - 1)))
+
+substIt prev text = if (eqnum (strlen prev) 0) text (list2str (sIt (str2list prev) (str2list text) ' '))
+
+sIt p cs pc =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> sItC p c rest pc)
+
+sItC p c rest pc =
+  if (eqnum c '"') (Cons c (sItQ p '"' rest))
+  (if ((eqnum c '\'') /\ notB (isIdChar pc)) (Cons c (sItQ p '\'' rest))
+  (if ((eqnum c '/') /\ startsSlash rest) (Cons c rest)
+  (if (isIdStart c) (sItWord p (takeId (Cons c rest)) (dropId (Cons c rest)) pc)
+  (Cons c (sIt p rest c)))))
+
+startsSlash cs = case cs (Nil -> False) (Cons d r -> eqnum d '/')
+
+sItQ p q cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> sItQC p q c rest)
+
+sItQC p q c rest =
+  if (eqnum c q) (Cons c (sIt p rest c))
+  (if (eqnum c '\\') (sItQEsc p q rest) (Cons c (sItQ p q rest)))
+
+sItQEsc p q cs = case cs (Nil -> Cons '\\' Nil) (Cons d r -> Cons '\\' (Cons d (sItQ p q r)))
+
+sItWord p w rest pc =
+  if (isItWord w /\ notB (eqnum pc '.')) (append p (sIt p rest 'x'))
+  (append w (sIt p rest 'x'))
+
+isItWord w = case w (Nil -> False) (Cons a r -> if (eqnum a 'i') (isItWord2 r) False)
+
+isItWord2 r = case r (Nil -> False) (Cons b r2 -> if (eqnum b 't') (isNilC r2) False)
+
+isNilC cs = case cs (Nil -> True) (Cons x r -> False)
+
+isIdStart c = isLetter c \/ (eqnum c '_')
+
+isIdChar c = isLetter c \/ isDigitC c \/ (eqnum c '_')
+
+isLetter c = ((c >= 'a') /\ (c <= 'z')) \/ ((c >= 'A') /\ (c <= 'Z'))
+
+isDigitC c = (c >= '0') /\ (c <= '9')
+
+takeId cs = case cs (Nil -> Nil) (Cons c r -> if (isIdChar c) (Cons c (takeId r)) Nil)
+
+dropId cs = case cs (Nil -> Nil) (Cons c r -> if (isIdChar c) (dropId r) cs)
+
+// The names in a text (without parsing strings: too many does no harm,
+// then a little too much is compiled again).
+identsOf cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c rest -> identsStep c rest cs)
+
+// Names in a string or char literal do not count (11 October 2026): the REPL
+// itself puts tables with names in strings (printValX/nbCellX), and those would
+// otherwise give every chunk all names of the session as external names. A
+// string stops at the end of the line at the latest, a char literal is
+// only 'x' or '\x' (a lone ' in a comment, as in "don't", does not count).
+identsStep c rest cs =
+  if (eqnum c '"') (identsOf (skipStrCs rest))
+  (if (eqnum c '\'') (identsOf (skipChrCs rest cs))
+  (if (isIdStart c) (Cons (list2str (takeId cs)) (identsOf (dropId cs))) (identsOf rest)))
+
+// After an escape (\n, \") the string goes on (30 November 2026; before, the
+// rest of the string was read as code, and its closing quote hid the names
+// after it).
+skipStrCs cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') r (if (eqnum c '\n') cs (if (eqnum c '\\') (skipStrCs (dropOneCs r)) (skipStrCs r))))
+
+dropOneCs cs = case cs (Nil -> Nil) (Cons c r -> r)
+
+// `rest` after the ', `all` from the ': 'x' or '\x', otherwise just go on after the '.
+skipChrCs rest all = case rest (Nil -> Nil) (Cons c r -> if (eqnum c '\\') (skipChrEsc r rest) (skipChrEnd r rest))
+
+skipChrEsc r rest = case r (Nil -> rest) (Cons e r2 -> skipChrEnd r2 rest)
+
+skipChrEnd r rest = case r (Nil -> rest) (Cons q r2 -> if (eqnum q '\'') r2 rest)
+
+memberS s ss = case ss (Nil -> False) (Cons x r -> if (strEqual s x) True (memberS s r))
+
+anyMember xs ss = case xs (Nil -> False) (Cons x r -> if (memberS x ss) True (anyMember r ss))
+
+// The name of a definition: `::Name` for an ADT, otherwise the first name.
+defName text = defNameCs (dropSpaces (str2list text))
+
+defNameCs cs = case cs (Nil -> "") (Cons c r -> if (eqnum c ':') (strcat "::" (list2str (takeId (dropSpaces (CC.drop 2 cs))))) (list2str (takeId cs)))
+
+dropSpaces cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c ' ') (dropSpaces r) cs)
+
+defKind text = if (strEqual (strslice text 0 2) "::") 2 (defKindF text)
+
+defKindF text = if (hasSub ['=:'] (str2list text)) 1 0
+
+// Entries that depend on `name` (functions and CAFs, transitively), in
+// session order, without `name` itself. For an ADT (`::Name`) the
+// constructors count too: whoever uses `Red` depends on `::Colour`.
+// `cons`: at a redefinition the constructors of the old and the new
+// version (whoever uses a dropped constructor must go again too, and
+// then gives an error).
+dependents es name = dependentsOf es name (adtConsOf es name)
+
+dependentsOf es name cons = selectDeps es (depNames es (Cons name cons)) name
+
+adtConsOf es name = if (strEqual (strslice name 0 2) "::") (adtConsIn es name) Nil
+
+adtConsIn es name = case es (Nil -> Nil) (Cons e r -> if (strEqual (eName e) name) (nbNames (linesOfCs (str2list (eText e)))) (adtConsIn r name))
+
+depNames es changed = depNamesMore es changed (newDeps es changed)
+
+depNamesMore es changed more = case more (Nil -> changed) (Cons m r -> depNames es (append changed more))
+
+newDeps es changed =
+  case es
+    (Nil -> Nil)
+    (Cons e rest -> newDepsStep e changed (newDeps rest changed))
+
+newDepsStep e changed rest = if (isDepCandidate e changed) (Cons (eName e) rest) rest
+
+// A loaded result (`res0 =: f 2` from :load is a CAF, kind 1) stays a
+// snapshot like any resN (kind 3): it is not recomputed after a redefinition.
+isDepCandidate e changed = (eKind e < 2) /\ notB (isResName (eName e)) /\ notB (memberS (eName e) changed) /\ anyMember (identsOf (str2list (eText e))) changed
+
+isResName nm = resIndex (str2list nm) >= 0
+
+selectDeps es names own =
+  case es
+    (Nil -> Nil)
+    (Cons e rest -> selectDepsStep e names own (selectDeps rest names own))
+
+selectDepsStep e names own rest = if (memberS (eName e) names /\ notB (strEqual (eName e) own)) (Cons e rest) rest
+
+// == The loop ===================================================================
+
+showErr msg = printString "fout: " <#> printString msg <#> printString "\n" <#> 0
+
+repl st = printString "repl> " <#> replRead st
+
+replRead st = let !line = readLine in step st line
+
+step st line =
+  if ((eqnum (strlen line) 0) \/ strEqual line "quit") (printString "\n")
+  (if (strEqual line ":undo") (doUndo st)
+  (if (strEqual line ":reset") (doReset st)
+  (if (startsWithS line ":def ") (doDef st (strslice line 5 (strlen line)))
+  (if (startsWithS line ":import ") (doImport st (trimS (strslice line 8 (strlen line))))
+  (if (startsWithS line ":load ") (doLoad st (trimS (strslice line 6 (strlen line))))
+  (if (startsWithS line ":save ") (doSave st (trimS (strslice line 6 (strlen line))))
+  (if (strEqual line ":history" \/ strEqual line ":list") (doHistory st)
+  (if (strEqual line ":funcs") (doFuncs st)
+  (if (startsWithS line ":type ") (doType st (trimS (strslice line 6 (strlen line))))
+  (if (startsWithS line ":info ") (doInfo st (trimS (strslice line 6 (strlen line))))
+  (if (startsWithS line ":sprint ") (doSprint st (trimS (strslice line 8 (strlen line))))
+  (if (startsWithS line ":nb ") (doNb st (trimS (strslice line 4 (strlen line))))
+  (if (startsWithS line ":nbmsg ") (doNbMsg st (strslice line 7 (strlen line)))
+  (if (startsWithS line ":prebuild ") (doPrebuild st (trimS (strslice line 10 (strlen line))))
+  (if (startsWithS line ":lang") (doLang st (trimS (strslice line 5 (strlen line))))
+  (if (strEqual line ":sapl") (doSapl st)
+  (if (startsWithS line ":prog ") (doProg st (trimS (strslice line 6 (strlen line))))
+  (if (taalAan (taalVan (stEntries st))) (doTaal st line False)
+  (stapExtra st line)))))))))))))))))))
+
+startsWithS s pre = if (strlen s < strlen pre) False (strEqual (strslice s 0 (strlen pre)) pre)
+
+trimS s = list2str (dropSpaces (str2list s))
+
+// -- Expression lines: resN =: line ------------------------------------------
+// The IO steps one after the other with <#> (a let with several strict
+// bindings did not run them in this order).
+doExpr st line =
+  let name = strcat "res" (numStr (stR st)),
+      text = substIt (prevRes st) line,
+      sch = safeSchemes st (strcat name (strcat " = " text)),
+      !res = exprTry st name text (showerFor (typeOfIn name sch)) in
+  repl (afterExpr st res name text sch)
+
+afterExpr st res name text sch =
+  case res
+    (LOk im -> St (stN st + 1) (stR st + 1) (append (stEntries st) (Cons (mkEntry name text 3 (stN st)) Nil)) (CC.append sch (stSchemes st)) st im (stInter st))
+    (LErr m -> St (stN st + 1) (stR st) (stEntries st) (stSchemes st) (stPrev st) (stImg st) (stInter st))
+
+exprTry st name text shower = try (exprTurn st name text shower) exprFailed
+
+exprFailed msg = showErr msg <#> LErr msg
+
+exprTurn st name text shower =
+  exprShown name (runChunkT (stImg st) (compileUnit (stEntries st) (stN st) (strcat name (strcat " =: " (strcat text (strcat "\n" (strcat (goHead (stN st)) (strcat shower (strcat " " (strcat name "\n")))))))) (cafLineOf (stEntries st) name)) (aliasTable (stEntries st)) (curTable (stImg st) (stEntries st) text))
+
+exprShown name !im = printString (strcat "\n  (" (strcat name ")\n")) <#> LOk im
+
+// -- :lang: a language of your own (taalproto/, 20 October 2026) --------------------
+// `:lang "path" name "template"`: the language in path (a .spp with a value
+// `name = Lang ...`, docs/2026-10-19_language_prototyping_guide.md) is
+// flattened with taalproto/repl_taal.spp (the #imports textually, like
+// repl_sapl/make_flat.sh) and loaded as module Taal. After that every line
+// that does not start with : is input in that language (`:sapl` back to Sapl, `:lang`
+// back to the language). Per line (doTaal):
+//   1. a chunk that calls Taal.replStap (the language translates the line, with
+//      the definitions so far, to Sapl+ with its own prefix j<n>_);
+//   2. if it is an expression: compile that Sapl+ as a chunk (SM), link it
+//      (LK.lkLink) and run it (@install): the JIT route, in memory.
+// The language's definitions are text in an entry "@taal" (kind 9):
+// that way :undo works for the language too. Every expression becomes the whole program
+// (the definitions plus the template with the expression in place of %), so
+// a new constructor or a new version of a function never clashes
+// with a chunk loaded earlier. `:prog path`: run a whole program in the language
+// (without a template).
+// path: the language's file (as given to :lang)
+::TS = TS path lname template !active acc | NoTS
+
+taalEntry ts = Entry "@taal" (taalTekst ts) 9 "" "" "" "" "" Nil Nil Nil Nil Nil
+
+taalTekst ts = case ts (TS a n sj active acc -> joinWith "\n" (Cons a (Cons n (Cons sj (Cons (if active "1" "0") (Cons acc Nil)))))) (NoTS -> "")
+
+taalVan es = case es (Nil -> NoTS) (Cons e r -> if (eqnum (eKind e) 9) (taalUit (linesOfCs (str2list (eText e)))) (taalVan r))
+
+// (a case matches one level deep: the rules through clauses)
+taalUit (Cons a (Cons n (Cons sj (Cons active acc)))) = TS (list2str a) (list2str n) (list2str sj) (strEqual (list2str active) "1") (joinWith "\n" (CC.map list2str acc))
+taalUit ls = NoTS
+
+taalAan ts = case ts (TS a n sj active acc -> active) (NoTS -> False)
+
+taalAcc ts = case ts (TS a n sj active acc -> acc) (NoTS -> "")
+
+taalZet es ts = putEntry es (taalEntry ts)
+
+doLang st arg = if (eqnum (strlen arg) 0) (langWeer st (taalVan (stEntries st))) (langNieuw st (importPath arg) (langNaamArg arg) (langSjabloonArg arg))
+
+langWeer st ts = case ts
+  (NoTS -> showErr "no language yet: :lang \"path\" name \"template\", e.g. :lang \"taalproto/tiny/tiny.spp\" tinyLang \"fun main() = %;\"" <#> repl st)
+  (TS a n sj active acc -> printString (strcat "language: " (strcat n " (:sapl for Sapl)\n")) <#> repl (St (stN st) (stR st) (taalZet (stEntries st) (TS a n sj True acc)) (stSchemes st) st (stImg st) (stInter st)))
+
+// the name after the path; the template in quotes after it
+langNaamArg arg = list2str (takeId (dropSpaces (afterC '"' (afterC '"' (str2list arg)))))
+
+langSjabloonArg arg = langSjabloonNa (dropSpaces (dropId (dropSpaces (afterC '"' (afterC '"' (str2list arg))))))
+
+langSjabloonNa cs = case cs (Cons c r -> if (eqnum c '"') (list2str (takeUntilC '"' r)) "") (Nil -> "")
+
+
+langNieuw st path lname sj =
+  if ((eqnum (strlen path) 0) \/ (eqnum (strlen lname) 0)) (showErr "expected: :lang \"path\" name \"template\" (the template may be left out; % is the place of the expression)" <#> repl st)
+  (langLaad st path (langPlat path) lname sj)
+
+// The language flattened: repl_taal.spp and the language, with their #imports (textually,
+// SL.expandImports), without `start`. Only the language file itself can have a start:
+// that first goes without start to a copy (the #import paths are
+// relative to the repo, so they stay right).
+// The module's name has a hash of the text: a changed language is
+// a new module (an import compiles each path only once).
+langPlat path =
+  let copyPath = strcat workDir "/taal_bron.spp",
+      stub = strcat workDir "/taal_stub.spp" in
+  writeFile copyPath (list2str (unlinesCs (zonderStart (linesOfCs (str2list (readFile path)))))) <#>
+  writeFile stub (strcat "#import \"taalproto/repl_taal.spp\"\n#import \"" (strcat copyPath "\"\n")) <#>
+  langPlatSchrijf path (list2str (SL.expandImports stub))
+
+langPlatSchrijf path !srcText =
+  let flatPath = strcat workDir (strcat "/taal_" (strcat (langSan (langBasis path)) (strcat "_" (strcat (numStr (nbHash srcText)) ".spp")))) in
+  writeFile flatPath srcText <#> flatPath
+
+// join as a char list (joinWith with strcat copies the whole text at every
+// line)
+unlinesCs ls = case ls (Nil -> Nil) (Cons l r -> CC.append l (Cons '\n' (unlinesCs r)))
+
+langSan path = list2str (CC.map langSanC (str2list path))
+
+// the file name without folder and extension (the module name comes from it: a long
+// path gave a name that was too long)
+langBasis path = list2str (takeUntilC '.' (CC.reverse (takeUntilC '/' (CC.reverse (str2list path)))))
+langSanC c = if (isIdChar c) c '_'
+
+zonderStart ls = case ls (Nil -> Nil) (Cons l r -> if (prefixOf ['start'] l /\ notB (isIdCharAt l 5)) (zonderStart (dropCont r)) (Cons l (zonderStart r)))
+
+isIdCharAt l !i = case (CC.drop i l) (Nil -> False) (Cons c r -> isIdChar c)
+
+langLaad st path flatPath lname sj =
+  let text = strcat "import \"" (strcat flatPath "\" as Taal"),
+      !res = try (langCommit st (importInto (IA (stEntries st) (stN st) Nil (stSchemes st)) "Taal" flatPath text) (TS path lname sj True "")) defFailed in
+  repl (afterDef st res)
+
+langCommit st !ia ts = case ia (IA es n l sch -> importDone st n (taalZet es ts) sch (strcat "language: " (strcat (taalNaam ts) " (every line is now input in that language; :sapl for Sapl)")) (loadListI (stImg st) l))
+
+taalNaam ts = case ts (TS a n sj active acc -> n) (NoTS -> "")
+
+doSapl st = case (taalVan (stEntries st))
+  (NoTS -> repl st)
+  (TS a n sj active acc -> printString "Sapl (:lang for the language)\n" <#> repl (St (stN st) (stR st) (taalZet (stEntries st) (TS a n sj False acc)) (stSchemes st) st (stImg st) (stInter st)))
+
+doProg st path = if (taalAan (taalVan (stEntries st)) \/ notB (isNoTS (taalVan (stEntries st)))) (doTaal st (readFile path) True) (showErr ":prog: load a language with :lang first" <#> repl st)
+
+isNoTS ts = case ts (NoTS -> True) (TS a n sj active acc -> False)
+
+// Step 1: the language translates the line (a chunk that calls Taal.replStap,
+// with the four strings as arguments, not as literals in the source).
+doTaal st inputText !whole =
+  let ts = taalVan (stEntries st),
+      !res = try (taalStap st ts inputText whole) taalFout in
+  repl (afterTaal st res)
+
+taalFout msg = showErr msg <#> NoSt
+
+afterTaal st res = if (isNoSt res) (St (stN st + 2) (stR st) (stEntries st) (stSchemes st) (stPrev st) (stImg st) (stInter st)) res
+
+taalStap st ts inputText !whole =
+  let n = stN st,
+      pre = strcat "j" (strcat (numStr n) "_"),
+      kop = strcat "start = __lt" (strcat (numStr n) (strcat "\n__lt" (strcat (numStr n) (strcat " a b c d = Taal.replStap Taal." (strcat (taalNaam ts) " a b c d\n"))))),
+      !bytes = compileUnit (stEntries st) n kop (cafLineOf (stEntries st) ""),
+      !r = LK.lkLink (stImg st) bytes,
+      f = applyDynamic (lookup (strcat "@install:" (LK.lkLinked r))) Nil,
+      !result = f (if whole "" (taalSjabloon ts)) pre (taalAcc ts) inputText in
+  taalNa st ts pre (LK.lkSeal (LK.lkNewImg r)) (strslice result 0 1) (strslice result 1 (strlen result))
+
+taalSjabloon ts = case ts (TS a n sj active acc -> sj) (NoTS -> "")
+
+taalNa st ts pre !im lineKind rest =
+  if (strEqual lineKind "D") (printString "defined\n" <#> St (stN st + 2) (stR st) (taalZet (stEntries st) (taalMetAcc ts rest)) (stSchemes st) st im (stInter st))
+  (if (strEqual lineKind "E") (taalDraai st pre im rest)
+  (showErr rest <#> St (stN st + 2) (stR st) (stEntries st) (stSchemes st) (stPrev st) im (stInter st)))
+
+taalMetAcc ts acc = case ts (TS a n sj active acc0 -> TS a n sj active acc) (NoTS -> NoTS)
+
+// Step 2: compile, link and run the written-out Sapl+ as a chunk.
+// `pre`start shows the value like the hybrid route (naar_sapl.spp).
+// (the Img strict: the run itself, with the output, happens in runChunkI)
+taalDraai st pre !im sapl =
+  let !bytes = compileUnit (stEntries st) (stN st + 1) (strcat sapl (strcat "\nstart = " (strcat pre "start\n"))) (cafLineOf (stEntries st) ""),
+      !im2 = runChunkI im bytes in
+  St (stN st + 2) (stR st) (stEntries st) (stSchemes st) (stPrev st) im2 (stInter st)
+
+// -- :def: compile (with the dependent entries), then load -------------
+doDef st text0 =
+  let text = substIt (prevRes st) text0 in
+  defineEntry st (defName text) text (defKind text) (safeSchemes st text) (strcat "defined: " (defName text))
+
+// `:import "path" as X`: an entry `import X` with text `import "path" as X`
+// (with an open list `(..)` or `(f, g)` if given).
+doImport st arg =
+  let path = importPath arg,
+      alias = importAliasOf arg,
+      text = strcat "import " arg in
+  if (validImport path alias) (importTurn st alias path text)
+  (showErr (strcat "expected: :import \"path\" as Name, e.g. :import \"lib/list.spp\" as L -- not: " arg) <#> repl st)
+
+importPath arg = list2str (takeUntilQ (dropOneQ (str2list arg)))
+
+importAliasOf arg = list2str (takeId (dropSpaces (afterAs (str2list arg))))
+
+dropOneQ cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') r Nil)
+
+takeUntilQ cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') Nil (Cons c (takeUntilQ r)))
+
+afterAs cs = case cs (Nil -> Nil) (Cons c r -> if (prefixOf [' as '] cs) (CC.drop 4 cs) (afterAs r))
+
+importTurn st alias path text =
+  let !res = try (importCommit st (importInto (IA (stEntries st) (stN st) Nil (stSchemes st)) alias path text) (strcat "imported: " alias)) defFailed in
+  repl (afterDef st res)
+
+importCommit st !ia msg = case ia (IA es n l sch -> importDone st n es sch msg (loadListI (stImg st) l))
+
+importDone st !n es sch msg !im = printString (strcat msg "\n") <#> St n (stR st) es sch st im (stInter st)
+
+// `ls`: the chunks (bytes), in order; returns the Img after them.
+loadListI !img ls = case ls (Nil -> img) (Cons k r -> loadListI (runChunkI img k) r)
+
+// == Imports ==================================================================
+// Each file (path) is compiled and loaded once, as a hidden
+// module entry (kind 4); after that an import is only an alias (kind 8).
+// For `import "lib/csv.spp" as C` first the modules csv imports that are
+// not there yet (text, display, graphics), in dependency order,
+// then csv itself; the preprocessor does not take in again the code of modules
+// already in the session (resolveModulesFullSession). Until 8
+// October 2026 every import compiled the whole chain along (graphics four
+// times for data_verkennen.spp). The caller does the loading (the list loads).
+::IA = IA es !n loads sch
+
+importInto !ia alias path text = case (importModules ia path) (IA es n l sch -> IA (putEntry es (aliasEntry alias text)) n l sch)
+
+importModules !ia path = case ia (IA es n l sch -> imCompileMods ia (SL.modulesNewK pbNamesOf (modsOf eModP es) (str2list (imText path "Imp"))))
+
+// The names of a prebuilt module (<b>.names.txt, see pbWriteMod),
+// if the source is still the same; otherwise "" (11 October 2026). The preprocessor
+// and the typechecker then do not read and parse such a module (PP/TC.modulesNewK).
+pbNamesOf p = pbNamesFor (list2str p)
+
+pbNamesFor path = pbNamesB (prebuiltFor path (readFile path))
+
+pbNamesB b = if (strlen b > 0) (readFile (namesB b)) ""
+
+imCompileMods !ia mods = imCompileAll ia mods (imTopo mods)
+
+imText path alias = strcat "import \"" (strcat path (strcat "\" as " alias))
+
+imCompileAll !ia mods ps = case ps (Nil -> ia) (Cons p r -> imCompileAll (imCompileOne ia mods (list2str p)) mods r)
+
+// The ModInfo of `path` from what importModules read, as a list (like
+// SL.modulesNew for just that module, because its imports are there already).
+imModP mods path = case mods (Nil -> Nil) (Cons m r -> if (strEqual (list2str (SL.miPath m)) path) (Cons m Nil) (imModP r path))
+
+imCompileOne !ia mods path = case ia (IA es n l sch -> imCompileAt es n l sch path (imText path (strcat "Mod" (numStr n))) (imModP mods path))
+
+// A prebuilt chunk (see :prebuild) if the source is still the same;
+// otherwise compile.
+imCompileAt es !n l sch path text modp = imCompileBase es n l sch path text modp (prebuiltFor path (readFile path))
+
+imCompileBase es !n l sch path text modp pb =
+  if (strlen pb > 0) (imAddModuleS es (n + 1) l sch path text pb (readFile (chunkB pb)) (pbSchemesOr es sch text (readFile (schemesB pb))) modp)
+  (imCompiled es n l sch path text modp (compileUnitB es (unitBase n) (modTag path) (strcat text "\nstart = 0\n") (cafLineOf es (strcat "module " path))))
+
+imCompiled es !n l sch path text modp !bytes = imAddModule es (n + 1) l sch path text (unitBase n) bytes modp
+
+imAddModule es !n l sch path text b chunk modp = imAddModuleS es n l sch path text b chunk (safeSchemesEs es sch text) modp
+
+// `msch`: the module's type schemes (from <b>.schemes.txt of a prebuilt
+// chunk, or computed).
+imAddModuleS es !n l sch path text b chunk msch modp = IA (append es (Cons (mkModEntry es (strcat "module " path) text b chunk modp) Nil)) n (append l (Cons chunk Nil)) (CC.append msch sch)
+
+pbSchemesOr es sch text s = if (strlen s > 0) (ST.schemesFromText (str2list s)) (safeSchemesEs es sch text)
+
+// The fixed tag of a module: `m` plus the letters and digits of the path.
+modTag path = Cons 'm' (pbSan (str2list path))
+
+pbSan cs = case cs (Nil -> Nil) (Cons c r -> if (isLetter c \/ isDigitC c) (Cons c (pbSan r)) (pbSan r))
+
+// == Prebuilt chunks (8 October 2026) ===================================
+// build_mini_repl.sh compiles the modules of the standard library and the
+// notebook's output layer in a session, and writes them out with `:prebuild
+// <folder>`: per chunk the four files, and an index with per line
+// `<key> <length> <hash> <base>` (key: the module's path, or
+// `@glue`; length and hash of the source). An import (and the output layer) loads
+// that chunk if the source is still the same, instead of compiling.
+pbIndexPath = "repl_sapl/build/modules/index.txt"
+
+::PB = PB key len hash base
+
+pbKey x = case x (PB k l h b -> k)
+pbLen x = case x (PB k l h b -> l)
+pbHashOf x = case x (PB k l h b -> h)
+pbBase x = case x (PB k l h b -> b)
+
+prebuiltIndex =: pbIndexFor (linesOfCs (str2list (readFile pbIndexPath)))
+
+// The compiler that built the prebuilt pieces is part of the key (5 December
+// 2026, Toolchain v2): an index without this line (built by the legacy
+// compilers) is not used at all, so its chunks and schemes are never mixed
+// with a session compiled by v2. Change the tag when the chunk or scheme
+// format changes.
+pbCompilerTag = "@compiler toolchain-v2"
+
+pbIndexFor ls = if (pbHasTag ls) (pbParse ls) Nil
+
+pbHasTag ls = case ls (Nil -> False) (Cons l r -> if (strEqual (list2str l) pbCompilerTag) True (pbHasTag r))
+
+pbParse ls = case ls (Nil -> Nil) (Cons l r -> pbParseLine (CC.map list2str (wordsSp l)) (pbParse r))
+
+pbParseLine ws rest = case ws (Nil -> rest) (Cons k r1 -> case r1 (Nil -> rest) (Cons ln r2 -> case r2 (Nil -> rest) (Cons h r3 -> case r3 (Nil -> rest) (Cons b r4 -> Cons (PB k ln h b) rest))))
+
+// The base of the prebuilt chunk for `key` with this source, or "".
+prebuiltFor key content = pbFind prebuiltIndex key content
+
+pbFind xs key content = case xs (Nil -> "") (Cons x r -> if (strEqual (pbKey x) key) (pbCheck x content) (pbFind r key content))
+
+pbCheck x content = if (strEqual (pbLen x) (numStr (strlen content)) /\ strEqual (pbHashOf x) (numStr (nbHash content))) (pbBase x) ""
+
+// `:prebuild <folder>`: write out the session's module entries and output layer
+// (see above).
+doPrebuild st dir =
+  let !ok = try (writeFile (strcat dir "/index.txt") (pbWriteAll dir (stEntries st)) <#> printString (strcat "prebuilt in " (strcat dir "\n")) <#> 1) showErr in
+  repl st
+
+// From left to right, as when importing: `before` are the entries
+// before it, `acc` the type schemes of the modules before it. Per module its
+// schemes also go into <b>.schemes.txt (10 October 2026), so that an import does
+// not have to compute them again (type the whole module).
+pbWriteAll dir es = strcat (strcat pbCompilerTag "\n") (strcat (pbWritePrelude dir) (pbWriteFrom dir Nil Nil es))
+
+// The prelude's schemes (see preludeSchemes): always computed, not
+// from an earlier file.
+pbWritePrelude dir =
+  let b = strcat dir "/prelude",
+      content = readFile preludePath in
+  writeFile (schemesB b) (pbSchemesText preludeSchemesComputed) <#>
+  strcat "@prelude " (strcat (numStr (strlen content)) (strcat " " (strcat (numStr (nbHash content)) (strcat " " (strcat b "\n")))))
+
+pbWriteFrom dir before acc es = case es (Nil -> "") (Cons e r -> pbWriteOne dir before acc e r)
+
+pbWriteOne dir before acc e r =
+  if (eqnum (eKind e) 4) (pbWriteMod dir before acc e r (safeSchemesEs before acc (eText e)) (strslice (eName e) 7 (strlen (eName e))))
+  (if ((eqnum (eKind e) 5) /\ strEqual (eName e) "cel nbCell") (pbCopy e "@glue" (eText e) (strcat dir "/nbglue") (pbWriteFrom dir (append before (Cons e Nil)) acc r))
+  (pbWriteFrom dir (append before (Cons e Nil)) acc r))
+
+pbWriteMod dir before acc e r sch path =
+  let b = strcat dir (strcat "/" (list2str (modTag path))) in
+  writeFile (schemesB b) (pbSchemesText sch) <#>
+  writeFile (namesB b) (pbNamesText (eModP e) path) <#>
+  pbCopy e path (readFile path) b (pbWriteFrom dir (append before (Cons e Nil)) (CC.append sch acc) r)
+
+// The module's names file (SL.namesText); empty without a ModInfo
+// (then an import reads the module as before).
+pbNamesText mods path = case mods (Nil -> "") (Cons m r -> list2str (SL.namesText m (str2list (readFile path))))
+
+// The schemes as text, only if they can be read back exactly (otherwise
+// empty: the import then computes them, as before).
+pbSchemesText sch = if (ST.schemesCacheable sch) (pbSchemesChecked sch (ST.schemesToText sch)) ""
+
+pbSchemesChecked sch txt = if (SL.charsEq (ST.printSchemes (ST.schemesFromText txt)) (ST.printSchemes sch)) (list2str txt) ""
+
+pbCopy e key content b rest =
+  writeFile (chunkB b) (eChunk e) <#>
+  writeFile (defsB b) (readFile (eDefs e)) <#>
+  writeFile (ppB b) (readFile (ePp e)) <#>
+  writeFile (adtsB b) (readFile (adtsFileOf e)) <#>
+  strcat key (strcat " " (strcat (numStr (strlen content)) (strcat " " (strcat (numStr (nbHash content)) (strcat " " (strcat b (strcat "\n" rest)))))))
+
+safeSchemesEs es sch text = try (forceSchemes (schemesOfEs es sch (externLines es text) text)) noSchemes
+
+// The new modules in dependency order (postorder: first what a
+// module imports), as paths.
+::IV = IV seen out
+
+imTopo mods = case (imVisitAll mods (CC.map SL.miPath mods) (IV Nil Nil)) (IV seen out -> out)
+
+imVisitAll mods ps !v = case ps (Nil -> v) (Cons p r -> imVisitAll mods r (imVisit mods p v))
+
+imVisit mods p !v = case v (IV seen out -> if (memberCs p seen \/ notB (imIsNew mods p)) v (imVisitDone p (imVisitAll mods (imDepsOf mods p) (IV (Cons p seen) out))))
+
+imVisitDone p !v = case v (IV seen out -> IV seen (append out (Cons p Nil)))
+
+imIsNew mods p = case mods (Nil -> False) (Cons m r -> if (SL.charsEq (SL.miPath m) p) True (imIsNew r p))
+
+imDepsOf mods p = case mods (Nil -> Nil) (Cons m r -> if (SL.charsEq (SL.miPath m) p) (CC.map SL.idPath (SL.miDirs m)) (imDepsOf r p))
+
+memberCs p ps = case ps (Nil -> False) (Cons q r -> if (SL.charsEq p q) True (memberCs p r))
+
+validImport path alias = (strlen path > 0) /\ (strlen alias > 0) /\ isUpperC (strat 0 alias)
+
+isUpperC c = (c >= 'A') /\ (c <= 'Z')
+
+defineEntry st name text !kind sch msg =
+  let !res = defTry st name text kind sch msg in
+  repl (afterDef st res)
+
+afterDef st res = if (isNoSt res) (St (stN st + 1) (stR st) (stEntries st) (stSchemes st) (stPrev st) (stImg st) (stInter st)) res
+
+defTry st name text !kind sch msg = try (defTurn st name text kind sch msg) defFailed
+
+defFailed msg = showErr msg <#> NoSt
+
+// Redefining an ADT with other constructors (8 October 2026): the
+// loader makes a new version of the type (old values keep the
+// old one), and the definitions that use the constructors are compiled
+// again (dependents). Until then the REPL refused that.
+defTurn st name text !kind sch msg = defTurnOk st name text kind sch msg
+
+defTurnOk st name text !kind sch msg =
+  let n = stN st,
+      es0 = putEntry (stEntries st) (mkEntry name text kind n),
+      deps = dependentsOf es0 name (append (adtConsOf (stEntries st) name) (adtConsOf es0 name)) in
+  defCompiled st name text kind sch msg n deps (compileUnit (dropEntry (stEntries st) name) n (strcat text "\nstart = 0\n") (cafLineOf (stEntries st) name))
+
+defCompiled st name text !kind sch msg !n deps !bytes =
+  defLoad st sch (compileDepsDrop (putEntry (stEntries st) (mkEntryC name text kind n bytes)) deps (n + 1) (Cons bytes Nil) Nil) msg
+
+// The session without the entry a redefinition replaces: otherwise the
+// new chunk saw the old version too (for an ADT two declarations with the same
+// name, which mixed up the metadata).
+dropEntry es nm = case es (Nil -> Nil) (Cons e r -> if (strEqual (eName e) nm) (dropEntry r nm) (Cons e (dropEntry r nm)))
+
+defLoad st sch cr msg =
+  case cr
+    (CR es m ls rm -> defLoadT st sch m es (strcat msg (removedMsg rm)) rm ls (typesChunk es m (dropSchemesOf rm (CC.append sch (stSchemes st)))))
+
+// With the session's types as one more chunk (see typesChunk).
+defLoadT st sch !m es msg rm ls !tb =
+  if (eqnum (strlen tb) 0) (defLoaded st sch m es msg rm (loadListI (stImg st) ls))
+  (defLoaded st sch (m + 1) es msg rm (loadListI (stImg st) (append ls (Cons tb Nil))))
+
+// == The session's types, readable by running code ==============================
+//
+// (9 December 2026, live code: lib/task_live.spp, docs/2026-12-09_live_code_applications.md.)
+// After every change of the session (a :def, a notebook run) one more chunk
+// is compiled and loaded: `sessionTypes_ x = "<name :: type>\n..."`, the
+// session's schemes with canonical names (`Live__Workflow`). Running code
+// finds the newest version by name (unpack "P sessionTypes_ S 0") and so
+// the type of the newest version of each definition. Not an entry: it does
+// not show in :funcs or in the notebook's definitions. Not after :undo,
+// :reset or :load (then the table is that of the last change). "" when
+// compiling it fails (then there is no table).
+typesName = "sessionTypes_"
+
+typesChunk es !n sch = try (compileUnit es n (typesUnitSrc sch) (cafLineOf es "")) depSkipped
+
+typesUnitSrc sch = strcat typesName (strcat " x = \"" (strcat (list2str (escLitCs (ST.printSchemes (CC.filter ownScheme sch)))) "\"\nstart = 0\n"))
+
+// Only the session's own definitions: not the imported modules' (their
+// names have a module prefix, `task__step`).
+ownScheme ns = notB (hasDunder (ST.nsName ns))
+
+hasDunder cs = case cs (Nil -> False) (Cons c r -> if (eqnum c '_') (case r (Cons d r2 -> if (eqnum d '_') True (hasDunder r)) (Nil -> False)) (hasDunder r))
+
+escLitCs cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c r -> if (eqnum c '"') (Cons '\\' (Cons '"' (escLitCs r)))
+                 (if (eqnum c '\\') (Cons '\\' (Cons '\\' (escLitCs r)))
+                 (if (eqnum c 10) (Cons '\\' (Cons 'n' (escLitCs r))) (Cons c (escLitCs r)))))
+
+// A removed dependent (`rm`) loses its scheme too: otherwise a later use of
+// the name would typecheck against the old type.
+defLoaded st sch !m es msg rm !im = printString (strcat msg "\n") <#> St m (stR st) es (dropSchemesOf rm (CC.append sch (stSchemes st))) st im (stInter st)
+
+dropSchemesOf rm sch = case rm (Nil -> sch) (Cons _ _ -> CC.filter (schemeKept rm) sch)
+
+schemeKept rm ns = notNamedIn (list2str (ST.nsName ns)) rm
+
+notNamedIn nm rm = case rm (Nil -> True) (Cons r rs -> if (strEqual r nm) False (notNamedIn nm rs))
+
+// `ls`: the chunks to load, in order.
+compileDeps es deps !m ls =
+  case deps
+    (Nil -> CR es m ls Nil)
+    (Cons d rest -> compileDep es d rest m ls)
+
+compileDep es d rest !m ls = compileDepDone es d rest m ls (try (compileUnit es m (strcat (eText d) "\nstart = 0\n") (cafLineOf es (eName d))) (depFailed (eName d)))
+
+compileDepDone es d rest !m ls !bytes = compileDeps (putEntry es (mkEntryC (eName d) (eText d) (eKind d) m bytes)) rest (m + 1) (append ls (Cons bytes Nil))
+
+// Which definition made compiling fail (e.g. a dependent
+// definition that uses a constructor that no longer exists after a redefinition
+// of the ADT: "mooi: findAdtByCon: unknown constructor").
+depFailed nm msg = error (strcat nm (strcat ": " msg))
+
+// After a redefinition (:def) a dependent that no longer compiles is removed
+// from the session instead of refusing the redefinition (5 December 2026):
+// otherwise changing the fields of a type that a function still matches on
+// could not be done at all (the old function does not fit the new type, the
+// new function not the old one). A later dependent that uses a removed one
+// then fails too and is removed as well. :undo brings everything back.
+compileDepsDrop es deps !m ls rm =
+  case deps
+    (Nil -> CR es m ls rm)
+    (Cons d rest -> compileDepDrop es d rest m ls rm (try (compileUnit es m (strcat (eText d) "\nstart = 0\n") (cafLineOf es (eName d))) depSkipped))
+
+compileDepDrop es d rest !m ls rm !bytes =
+  if (eqnum (strlen bytes) 0)
+    (compileDepsDrop (dropEntry es (eName d)) rest m ls (append rm (Cons (eName d) Nil)))
+    (compileDepsDrop (putEntry es (mkEntryC (eName d) (eText d) (eKind d) m bytes)) rest (m + 1) (append ls (Cons bytes Nil)) rm)
+
+// No chunk: compiling failed (a chunk is never empty).
+depSkipped msg = ""
+
+removedMsg rm = case rm (Nil -> "") (Cons nm r -> strcat "; removed " (strcat nm (strcat " (it no longer compiles against this definition; redefine it)" (removedMsg r))))
+
+
+// -- :undo and :reset ------------------------------------------------------------
+doUndo st = undoTo st (stPrev st)
+
+undoTo st prev = if (isNoSt prev) (showErr "nothing to undo" <#> repl st) (undoTry st prev)
+
+// The previous Img back: the names point to the code of that time again (it is
+// still there), without loading again. CAFs keep their slot from then, with the
+// value they already had there.
+undoTry st prev = printString "undone\n" <#> repl (undoSt st prev)
+
+undoSt st prev = St (stN st) (stR prev) (stEntries prev) (stSchemes prev) (stPrev prev) (stImg prev) (stInter st)
+
+doReset st = printString "session cleared\n" <#> repl (St (stN st) 0 Nil Nil st imgInit Nil)
+
+// -- :history, :funcs, :type (same output as repl-host) ---------------------
+// repl-host has an entry `it = resN` right after the first resN; the REPL in
+// Sapl replaces `it` textually, but shows it in the same place.
+doHistory st = printString (historyText st) <#> repl st
+
+historyText st = if (isNilE (stEntries st)) "  (empty session)\n" (historyLines (stEntries st) (prevRes st) True)
+
+// The module entries (kind 4) are hidden: the import is there as an alias.
+historyLines es lastRes !first = case es (Nil -> "") (Cons e rest -> if ((eqnum (eKind e) 4) \/ isTaalAlias e) (historyLines rest lastRes first) (if (eqnum (eKind e) 9) (strcat (taalHistory e) (historyLines rest lastRes first)) (historyLine e rest lastRes first)))
+
+// The language (:lang): the module Taal is an internal file of the session; the
+// entry @taal shows the language and its definitions.
+isTaalAlias e = (eqnum (eKind e) 8) /\ strEqual (eName e) "import Taal"
+
+taalHistory e = case (taalUit (linesOfCs (str2list (eText e))))
+  (TS p n tmpl act acc -> strcat (strcat "  language: " (strcat n (strcat " (\"" (strcat p (strcat "\", template \"" (strcat tmpl "\")\n")))))) (taalRegels "    " acc))
+  (NoTS -> "")
+
+taalRegels pre acc = list2str (unlinesCs (CC.map (CC.append (str2list pre)) (taalNietLeeg (linesOfCs (str2list acc)))))
+
+taalNietLeeg ls = case ls (Nil -> Nil) (Cons l r -> case l (Nil -> taalNietLeeg r) (Cons c cs -> Cons l (taalNietLeeg r)))
+
+historyLine e rest lastRes !first = strcat (strcat "  " (strcat (eName e) (strcat ": " (strcat (saveLine e) "\n")))) (itAfter e lastRes first (historyLines rest lastRes (stillFirst first e)))
+
+stillFirst !first e = if first (notB (eqnum (eKind e) 3)) False
+
+itAfter e lastRes !first rest = if (first /\ (eqnum (eKind e) 3)) (strcat "  it: it = " (strcat lastRes (strcat "\n" rest))) rest
+
+// Since 11 October 2026 without the expression lines (`resN`, `it`: values,
+// shown in :history) and without the filler bit at arity 0 (`big 0` instead of
+// `big 0 0`; the defs file has a `0` there because it has three fields).
+doFuncs st = printString (funcsShown (funcsText (stEntries st))) <#> repl st
+
+funcsShown s = if (eqnum (strlen s) 0) "  (no functions)\n" s
+
+funcsText es = case es (Nil -> "") (Cons e rest -> strcat (funcsOf e) (funcsText rest))
+
+// The entry's own line from its defs file (not its helper functions).
+funcsOf e = if (eKind e >= 2) "" (defsLineOf e)
+
+defsLineOf e = defsLineIn (eName e) (linesOfCs (str2list (readFile (eDefs e))))
+
+defsLineIn nm ls = case ls (Nil -> "") (Cons l r -> if (strEqual (list2str (takeId l)) nm) (strcat "  " (strcat (funcsNoPad (list2str l)) "\n")) (defsLineIn nm r))
+
+funcsNoPad s = funcsNoPadN s (strlen s)
+funcsNoPadN s !n = if (n < 5) s (if (strEqual (strslice s (n - 4) n) " 0 0") (strslice s 0 (n - 2)) s)
+
+// `:info name` (11 October 2026, reflection plan phase B): the current version
+// of a function from the session, looked up in Sapl in the Img (LK.lkLookupFn,
+// with `lookup "@fn:<address>"`), how many versions are loaded, and the name
+// back through funcAddr + LK.lkNameOf (the round trip must give `name` again).
+doInfo st name =
+  infoOutAs st (stImg st) name (infoInternal (pvWords (aliasTable (stEntries st))) name) <#> repl st
+
+// :sprint name (23 October 2026, docs/2026-10-23_waarden_bewaren_plan.md):
+// the CAF `name` as it is in memory now, without evaluating anything
+// (like :sprint in GHCi): the evaluated part, and a thunk as
+// ⟨f a b⟩. Also resN and a `=:` from a notebook cell. The CAF's number
+// is in the Img (laadformaat/link.cfp).
+doSprint st name = sprintSlot name (LK.lkGet (LK.lkImgCafsOf (stImg st)) (infoInternal (pvWords (aliasTable (stEntries st))) name) (0 - 1)) <#> repl st
+
+sprintSlot name !k =
+  if (k < 0) (printString (strcat "not a CAF: " (strcat name " (only a name =: ... or resN)\n")))
+  (printString (lookup (strcat "@meta:sprint:" (numStr k))) <#> printString "\n")
+
+infoOutAs st img shown internal = infoOut st img internal shown (LK.lkLookupFn img internal)
+
+// `L.map` -> `list__map` (the alias back to the module prefix).
+infoInternal ws name = case ws (Nil -> name) (Cons c r -> case r (Nil -> name) (Cons a r2 -> if (startsWithS name (strcat a ".")) (strcat c (strcat "__" (strslice name (strlen a + 1) (strlen name)))) (infoInternal r2 name)))
+
+infoOut st img name shown f = if (eqnum (typeId f) TYPE_FUNC) (infoShow st img name shown f) (showErr (strcat "not in the session: " shown))
+
+infoShow st img name shown f =
+  printString shown <#> printString ": version " <#> printString (numStr (LK.lkVersions img name)) <#>
+  printString (infoRoundTrip name (LK.lkFuncNameOf img f)) <#> printString ", " <#>
+  printString (showValX (aliasTable (stEntries st)) (curTable img (stEntries st) name) (typeOfIn name (stSchemes st)) f) <#> printString "\n"
+
+infoRoundTrip name back = if (strEqual name back) "" (strcat " (looked up back as " (strcat back ", WRONG)"))
+
+doType st expr =
+  let !ok = try (typeTurn st (substIt (prevRes st) expr) expr <#> 1) showErr in
+  repl st
+
+typeTurn st text shown =
+  let es = stEntries st,
+      res = SL.resolveSession (modsOf eModP es) (str2list (strcat (externLines es text) (strcat (adtText es) (strcat "__type = " text)))),
+      p = ST.mrProg res,
+      sch = schemesWith (CC.append (stSchemes st) preludeSchemes) (ST.sprogFuncGroups p) (CC.append preludeAdts (ST.sprogAdts p)),
+      out = schemeLines (ST.displayNames (ST.mrCanons res) (ST.printSchemes sch)) in
+  printString (typeLine shown out) <#> printString (typeNotes es (schemeLines (ST.printSchemes (stSchemes st))))
+
+typeLine shown ls = case ls (Nil -> "fout: the typechecker gave no output\n") (Cons l r -> typeLineOne shown l r)
+
+typeLineOne shown l r =
+  if (prefixOf ['__type :: '] l) (strcat shown (strcat " :: " (strcat (list2str (CC.drop 10 l)) "\n")))
+  (if (prefixOf ['__type: ERROR: '] l) (strcat "fout: " (strcat (list2str (dropTypePrefix (CC.drop 15 l))) "\n")) (typeLine shown r))
+
+dropTypePrefix cs = if (prefixOf ['__type: '] cs) (CC.drop 8 cs) cs
+
+// A type error in an own definition: the type asked for can be too general
+// (as repl-host reports).
+typeNotes es ls = case ls (Nil -> "") (Cons l r -> strcat (typeNote es l) (typeNotes es r))
+
+typeNote es l = if (hasSub [': ERROR: '] l /\ hasEntry es (list2str (takeId l))) (strcat "  (warning: type error in " (strcat (list2str (takeId l)) " -- a type that depends on it can be too general)\n")) ""
+
+// -- :save and :load -------------------------------------------------------------
+doSave st path =
+  let text = strcat (saveText (stEntries st)) (itLine st),
+      !ok = try (writeFile path text <#> printString (strcat "saved to " (strcat path (strcat (svWrite st path text) "\n"))) <#> 1) showErr in
+  repl st
+
+saveText es = case es (Nil -> "") (Cons e rest -> if ((eqnum (eKind e) 4) \/ isTaalAlias e) (saveText rest) (if (eqnum (eKind e) 9) (strcat (taalSave e) (saveText rest)) (strcat (saveLine e) (strcat "\n" (saveText rest)))))
+
+// the language as a comment: not Sapl, but still there to find
+taalSave e = case (taalUit (linesOfCs (str2list (eText e))))
+  (TS p n tmpl act acc -> strcat (strcat "// :lang \"" (strcat p (strcat "\" " (strcat n (strcat " \"" (strcat tmpl "\"\n")))))) (taalRegels "//   " acc))
+  (NoTS -> "")
+
+// Like repl-host: after the last resN also `it = resN` (the REPL in Sapl
+// replaces `it` itself textually, but this way a saved session is the same).
+itLine st = if (eqnum (stR st) 0) "" (strcat "it = " (strcat (prevRes st) "\n"))
+
+saveLine e = if (eqnum (eKind e) 3) (strcat (eName e) (strcat " =: " (eText e))) (eText e)
+
+// The definitions from a file (a new definition starts at the beginning
+// of a line, an indented line belongs to the previous one; comments and
+// empty lines are dropped). `start` and `module` lines are skipped.
+// First compile everything (against the growing session), then load everything.
+doLoad st path =
+  if (validSource path) (doLoadText st path (readFile path))
+  (showErr (strcat ":load expects Sapl source code (.cfp/.spp): " path) <#> repl st)
+
+doLoadText st path text = if (eqnum (strlen text) 0) (showErr (strcat ":load: cannot read the file (or it is empty): " path) <#> repl st) (loadDefsV st (groupClauses (splitDefs (linesOfCs (str2list text)))) path text)
+
+validSource path = endsWithS path ".cfp" \/ endsWithS path ".spp"
+
+endsWithS s suf = if (strlen s < strlen suf) False (strEqual (strslice s (strlen s - strlen suf) (strlen s)) suf)
+
+// First the file's imports (importInto), then the definitions.
+loadDefs st defs =
+  let imps = loadImportLines defs,
+      !res = try (loadTurn st imps (loadImportsInto (IA (stEntries st) (stN st) Nil (stSchemes st)) imps) defs) defFailed in
+  repl (afterDef st res)
+
+// :load with the values from <path>.waarden (if they exist and belong to this text,
+// see svWrite).
+loadDefsV st defs path text =
+  let imps = loadImportLines defs,
+      !res = try (loadTurn st imps (loadImportsInto (IA (stEntries st) (stN st) Nil (stSchemes st)) imps) defs) defFailed,
+      !st2 = svAfterLoad (afterDef st res) (isNoSt res) path text in
+  repl st2
+
+// -- :save with values (phase F, docs/2026-10-23_waarden_bewaren_plan.md) -------
+// `:save path` writes `path.waarden` next to the source: a header line
+// `jmvm-waarden <hash>` and per evaluated CAF `<name> <length>`, a line
+// with the text of @meta:pack, and an empty line. The hash: the libraries
+// (as for the notebook: the REPL itself, the output layer, the modules the
+// file imports) and the saved text. One hash for the whole file
+// (not per definition, as plan §3.1 proposed for :save): simpler and
+// careful; if anything in the file changes, everything is computed again.
+// `:load path` restores the values if the hash matches.
+svPath path = strcat path ".waarden"
+
+svHash es text = nbHashLen (strcat (nbLibKey es (svImps es)) (strcat "\n" text))
+
+svImps es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 8) (Cons (NImp 0 (eText e) (importAlias e)) (svImps r)) (svImps r))
+
+// Returns what comes after "saved to <path>".
+svWrite st path text = svWriteRecs path (svHash (stEntries st) text) (svRecords st (stEntries st))
+
+svWriteRecs path h recs =
+  if (isNilE recs) ""
+  (writeFile (svPath path) (strcat "jmvm-waarden " (strcat h (strcat "\n" (joinWith "" recs)))) <#>
+   strcat " (with " (strcat (numStr (CC.length recs)) (strcat (if (eqnum (CC.length recs) 1) " value" " values") (strcat " in " (strcat (svPath path) ")")))))
+
+svRecords st es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 4 \/ eqnum (eKind e) 8 \/ eqnum (eKind e) 9) (svRecords st r) (append (svEntryRecs st e) (svRecords st r)))
+
+svEntryRecs st e = svCafRecs st (CC.map list2str (wordsSp (str2list (eCafs e))))
+
+svCafRecs st ns = case ns (Nil -> Nil) (Cons nm r -> svCafRec st nm (svCafRecs st r))
+
+svCafRec st nm rest = svCafRecK nm (LK.lkGet (LK.lkImgCafsOf (stImg st)) nm (0 - 1)) rest
+
+svCafRecK nm !k rest = if (k < 0) rest (svCafRecT nm (try (lookup (strcat "@meta:pack:" (strcat (numStr k) (strcat ":" (numStr nbMaxNodes))))) svNone) rest)
+
+svNone msg = ""
+
+svCafRecT nm t rest = if ((strlen t == 0) \/ nbIsBareThunk t) rest (Cons (strcat nm (strcat " " (strcat (numStr (strlen t)) (strcat "\n" (strcat t "\n"))))) rest)
+
+// After :load: the values back (if the definitions are loaded and the hash
+// matches); a message with the number.
+svAfterLoad st !failed path text = if failed st (svRestore st (readFile (svPath path)) (strcat "jmvm-waarden " (strcat (svHash (stEntries st) text) "\n")) path)
+
+svRestore st content hdr path =
+  if (eqnum (strlen content) 0) st
+  (if (notB (startsWithS content hdr)) (printString (strcat "the values in " (strcat (svPath path) " belong to another version: they are computed again\n")) <#> st)
+  (svReport st (svRecs st content (strlen hdr) 0)))
+
+svReport st !n = printString (strcat (numStr n) (if (eqnum n 1) " value restored\n" " values restored\n")) <#> st
+
+// From position i: `<name> <length>\n<text>\n`; counts what came back.
+svRecs st content !i !n = if (i >= strlen content) n (svRec st content i (svLineEnd content i) n)
+
+svLineEnd s !i = if ((i >= strlen s) \/ eqnum (strat i s) '\n') i (svLineEnd s (i + 1))
+
+svRec st content !i !e !n = svRecW st content e (CC.map list2str (wordsSp (str2list (strslice content i e)))) n
+
+svRecW st content !e ws !n = svRecGo st content e (nbWord 0 ws) (nbInt (str2list (nbWord 1 ws))) n
+
+svRecGo st content !e nm !len !n = svRecs st content (e + 1 + len + 1) (n + svSet st nm (strslice content (e + 1) (e + 1 + len)))
+
+svSet st nm t = svSetK (LK.lkGet (LK.lkImgCafsOf (stImg st)) nm (0 - 1)) t
+
+svSetK !k t = if (k < 0) 0 (try (nbAfter (lookup (strcat "@meta:setcaf:" (strcat (numStr k) (strcat ":" t)))) 1) svZero)
+
+svZero msg = 0
+
+loadTurn st imps !ia defs =
+  case ia
+    (IA es n l sch -> loadTurnRest st (CC.map importNameOf imps) l (St n (stR st) es sch st (stImg st) (stInter st)) (loadEntries defs n))
+
+loadTurnRest st impNames l st1 new =
+  if (isNilE new /\ isNilE impNames) (error ":load: no (new) top-level definitions found")
+  (loadCommit st impNames l (safeSchemes st1 (joinWith "\n" (CC.map eText new))) new (compileDeps (stEntries st1) new (stN st1) Nil) st1)
+
+loadCommit st impNames l sch new cr st1 =
+  case cr
+    (CR es m ls rm -> loadCommitted st sch impNames new m es st1 (loadListI (loadListI (stImg st) l) ls))
+
+loadCommitted st sch impNames new !m es st1 !im = printString (strcat "loaded: " (strcat (joinWith ", " (append impNames (CC.map eName new))) "\n")) <#> St m (resAfter (stR st) new) es (CC.append sch (stSchemes st1)) st im (stInter st)
+
+// The result counter after a load: past the highest loaded resN (30
+// November 2026; before, it stayed where it was, so after :reset + :load the
+// next result was res0 again, a second res0 next to the loaded one, and
+// typing `res0` gave `res0 =: res0`).
+resAfter !r es = case es (Nil -> r) (Cons e rest -> resAfter (maxI r (resIndex (str2list (eName e)) + 1)) rest)
+
+resIndex cs = if (prefixOf ['res'] cs) (digitsOrMinus (CC.drop 3 cs)) (0 - 1)
+
+digitsOrMinus cs = case cs (Nil -> 0 - 1) (Cons c r -> if (allDigitsC cs) (digitsVal 0 cs) (0 - 1))
+
+allDigitsC cs = case cs (Nil -> True) (Cons c r -> isDigitC c /\ allDigitsC r)
+
+digitsVal !acc cs = case cs (Nil -> acc) (Cons c r -> digitsVal (acc * 10 + (ord c - 48)) r)
+
+maxI !a !b = if (a > b) a b
+
+loadImportLines defs = case defs (Nil -> Nil) (Cons d r -> if (startsWithS (list2str d) "import ") (Cons (list2str d) (loadImportLines r)) (loadImportLines r))
+
+importNameOf d = strcat "import " (importAliasOf (strslice d 7 (strlen d)))
+
+loadImportsInto !ia imps = case imps (Nil -> ia) (Cons d r -> loadImportsInto (importInto ia (importAliasOf (strslice d 7 (strlen d))) (importPath (strslice d 7 (strlen d))) (trimEnd d)) r)
+
+isNilE xs = case xs (Nil -> True) (Cons x r -> False)
+
+// The entries for the definitions, with unit numbers from n (compileDeps gives
+// them the same numbers again afterwards).
+loadEntries defs !n =
+  case defs
+    (Nil -> Nil)
+    (Cons d rest -> loadEntryOf (list2str d) rest n)
+
+loadEntryOf d rest !n = if (skipLoaded d) (loadEntries rest n) (Cons (loadEntry d n) (loadEntries rest (n + 1)))
+
+skipLoaded d = startsWithS d "module " \/ startsWithS d "import " \/ strEqual (defName d) "start"
+
+loadEntry d !n = mkEntry (defName d) d (defKind d) n
+
+splitDefs ls = case ls (Nil -> Nil) (Cons l r -> splitDefsLine l r)
+
+// Consecutive clauses of one function become one entry (1 December 2026;
+// before, each clause was its own entry and the last one replaced the rest).
+groupClauses ds = case ds (Nil -> Nil) (Cons d r -> groupFrom d r)
+
+groupFrom d r = case r (Nil -> Cons d Nil) (Cons e r2 -> if (sameFun d e) (groupFrom (append d (Cons '\n' e)) r2) (Cons d (groupClauses r)))
+
+sameFun d e = sameFunS (list2str d) (list2str e)
+
+sameFunS d e = (strlen (defName d) > 0) /\ strEqual (defName d) (defName e) /\ notB (skipLoaded d) /\ notB (skipLoaded e) /\ eqnum (defKind d) 0 /\ eqnum (defKind e) 0
+
+splitDefsLine l r = if (isDefStart l) (Cons (append l (contLines r)) (splitDefs (dropCont r))) (splitDefs r)
+
+isDefStart l = case l (Nil -> False) (Cons c r -> if ((eqnum c ' ') \/ (eqnum c '\t')) False (notB (prefixOf (Cons '/' (Cons '/' Nil)) l)))   // the tokenizer would read ['//'] as a comment
+
+isCont l = case l (Nil -> False) (Cons c r -> (eqnum c ' ') \/ (eqnum c '\t'))
+
+contLines ls = case ls (Nil -> Nil) (Cons l r -> if (isCont l) (Cons '\n' (append l (contLines r))) Nil)
+
+dropCont ls = case ls (Nil -> Nil) (Cons l r -> if (isCont l) (dropCont r) ls)
+
+// == The notebook mode (docs/2026-10-08_notebook_in_sapl_plan.md, step 2) =====
+// `:nb path`: the file describes the whole notebook (the page writes
+// it), in blocks that start with an @@ line:
+//
+//   @@mode any            (or `top`: a cell sees only earlier cells)
+//   @@def 3               (definition cell 3, cell number 0-based, the text below it)
+//   @@expr 5 2            (expression cell 5, to run as number 2)
+//   @@type 7              (type cell 7: one expression per line)
+//   @@defsall             (the definitions panel of all cells, not only
+//                          of the recompiled ones; see nbUnitDefs)
+//   @@values <folder>     (keep values in that folder, phase F; see
+//                          "keeping values" below)
+//   @@restore <name> <cellhash> <path>   (restore a saved value)
+//
+// All definition cells always come along, the expression cells only if they
+// have to run. The session keeps each group of cells as a chunk
+// (kind 5) with the text as its identity: an unchanged cell that does not
+// depend on something that changed is not compiled or loaded again
+// and so keeps its CAF values. Cells that use each other mutually
+// form one chunk together ("in any order": the notebook is one
+// letrec). The cells' import lines become import entries; the
+// output layer (lib/notebook_glue.cfp, with D and G) is a fixed chunk at the front.
+//
+// Output: per definition cell with an error a line `@@deferror <cell> <message>`
+// (also for a cell that depends on a cell with an error), then the
+// expression cells in notebook_glue's ordinary protocol (`@@begin n` ...
+// `@@end n`; without @@end an error), each inside its own `try`, all together
+// one chunk; then per line of a type cell `@@typeok <cell> <expr> :: <type>`
+// or `@@typeerr <cell> <expr> @@ <message>` (typed against the session, like
+// `:type`); finally `@@nbdone`. An error outside the cells: `@@error <message>`.
+
+::NCell = NCell !idx text names ids
+::NUnit = NUnit idxs text names ids pre cellNames
+::NExpr = NExpr !idx !n text
+::NA = NA es !n loads errs failed changed chA defined sch img
+::Blk = Blk hdr body
+
+cIdx c = case c (NCell i t nm ids -> i)
+cText c = case c (NCell i t nm ids -> t)
+cNames c = case c (NCell i t nm ids -> nm)
+cIds c = case c (NCell i t nm ids -> ids)
+
+uIdxs u = case u (NUnit i t nm ids p cn -> i)
+uText u = case u (NUnit i t nm ids p cn -> t)
+uNames u = case u (NUnit i t nm ids p cn -> nm)
+uIds u = case u (NUnit i t nm ids p cn -> ids)
+uPre u = case u (NUnit i t nm ids p cn -> p)
+
+xIdx x = case x (NExpr i n t -> i)
+xN x = case x (NExpr i n t -> n)
+xText x = case x (NExpr i n t -> t)
+
+naEs a = case a (NA es n l e f c ca d sc im -> es)
+naN a = case a (NA es n l e f c ca d sc im -> n)
+naLoads a = case a (NA es n l e f c ca d sc im -> l)
+naErrs a = case a (NA es n l e f c ca d sc im -> e)
+naFailed a = case a (NA es n l e f c ca d sc im -> f)
+naChanged a = case a (NA es n l e f c ca d sc im -> c)
+naChA a = case a (NA es n l e f c ca d sc im -> ca)
+naDefined a = case a (NA es n l e f c ca d sc im -> d)
+naSch a = case a (NA es n l e f c ca d sc im -> sc)
+naImg a = case a (NA es n l e f c ca d sc im -> im)
+
+blkHdr b = case b (Blk h bd -> h)
+blkBody b = case b (Blk h bd -> bd)
+
+// -- Reading the file ---------------------------------------------------------
+doNb st path = nbGo st (nbBlocks (linesOfCs (str2list (readFile path))))
+
+nbBlocks ls = case ls (Nil -> Nil) (Cons l r -> if (isNbMarker l) (Cons (Blk l (nbTakeBody r)) (nbBlocks (nbDropBody r))) (nbBlocks r))
+
+isNbMarker l = prefixOf (Cons '@' (Cons '@' Nil)) l
+
+nbTakeBody ls = case ls (Nil -> Nil) (Cons l r -> if (isNbMarker l) Nil (Cons l (nbTakeBody r)))
+
+nbDropBody ls = case ls (Nil -> Nil) (Cons l r -> if (isNbMarker l) ls (nbDropBody r))
+
+blkKind b = list2str (takeId (CC.drop 2 (blkHdr b)))
+
+blkArg b !k = nbInt (nthWord k (wordsSp (blkHdr b)))
+
+nthWord !k ws = case ws (Nil -> Nil) (Cons w r -> if (eqnum k 0) w (nthWord (k - 1) r))
+
+nbInt cs = nbIntAcc 0 cs
+
+nbIntAcc !a cs = case cs (Nil -> a) (Cons c r -> if (isDigitC c) (nbIntAcc (a * 10 + ord c - 48) r) a)
+
+// `@@defsall`: the notebook has no panel of all cells (yet) (the
+// first run on the page); without it: only the recompiled cells.
+nbDefsAll bs = case bs (Nil -> False) (Cons b r -> if (strEqual (blkKind b) "defsall") True (nbDefsAll r))
+
+nbMode bs = case bs (Nil -> "any") (Cons b r -> if (strEqual (blkKind b) "mode") (list2str (nthWord 1 (wordsSp (blkHdr b)))) (nbMode r))
+
+joinCs ls = case ls (Nil -> Nil) (Cons l r -> joinCsStep l r)
+
+joinCsStep l r = case r (Nil -> l) (Cons x y -> append l (Cons '\n' (joinCs r)))
+
+isImportLine l = prefixOf ['import '] l
+
+nbDefBlocks bs = case bs (Nil -> Nil) (Cons b r -> if (strEqual (blkKind b) "def") (Cons b (nbDefBlocks r)) (nbDefBlocks r))
+
+// The cells (without import lines); a cell without definitions is dropped.
+nbCells bs = case bs (Nil -> Nil) (Cons b r -> nbCellStep (nbCellOf (blkArg b 1) (nbNonImports (blkBody b))) (nbCells r))
+
+nbCellStep c rest = if (isNilE (cNames c)) rest (Cons c rest)
+
+nbCellOf !idx ls = NCell idx (strcat (list2str (joinCs ls)) (nbDataStamp (joinCs ls))) (nbNames ls) (identsOf (joinCs ls))
+
+// Data files belong to a cell's identity (8 October 2026): for
+// every string literal in the cell that names an existing file (such as
+// `rows =: C.read "notebooks/data/fruit.csv"`) a line
+// `// data: <path> <length> <hash>` goes after the text. If the file changes,
+// the text changes, and the cell is compiled again (a `=:`
+// reads it again; whoever depends on it comes along). The name and
+// dependency analysis uses the text without these lines.
+nbDataStamp cs = joinWith "" (CC.map nbStampOne (nbStrLits cs))
+
+nbStampOne p = if (nbLooksLikePath p) (nbStampFor p (readFile p)) ""
+
+nbStampFor p content = if (eqnum (strlen content) 0) "" (strcat "\n/" (strcat "/ data: " (strcat p (strcat " " (strcat (numStr (strlen content)) (strcat " " (numStr (nbHash content))))))))   // "/" + "/": the tokenizer already reads `//` in a strings commentaar
+
+nbLooksLikePath p = (strlen p > 0) /\ (strlen p < 400) /\ hasSub ['.'] (str2list p)
+
+// djb2 over the characters, modulo a prime.
+nbHash s = nbHashAt s 0 (strlen s) 5381
+
+nbHashAt s !i !n !h = if (i >= n) h (nbHashAt s (i + 1) n ((h * 33 + ord (strat i s)) % 1000000007))
+
+nbStrLits cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') (Cons (list2str (nbLitBody r)) (nbStrLits (nbAfterLit r))) (nbStrLits r))
+
+nbLitBody cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') Nil (if (eqnum c '\\') (nbLitEsc r) (Cons c (nbLitBody r))))
+
+nbLitEsc cs = case cs (Nil -> Nil) (Cons c r -> Cons c (nbLitBody r))
+
+nbAfterLit cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c '"') r (if (eqnum c '\\') (nbAfterEsc r) (nbAfterLit r)))
+
+nbAfterEsc cs = case cs (Nil -> Nil) (Cons c r -> nbAfterLit r)
+
+nbNonImports ls = case ls (Nil -> Nil) (Cons l r -> if (isImportLine l) (nbNonImports r) (Cons l (nbNonImports r)))
+
+// The import lines as (cell, text), without duplicate aliases.
+::NImp = NImp !idx text alias
+
+iIdx i = case i (NImp x t a -> x)
+iText i = case i (NImp x t a -> t)
+iAlias i = case i (NImp x t a -> a)
+
+nbImports bs = nbDedupImps (nbImportsIn bs) Nil
+
+nbImportsIn bs = case bs (Nil -> Nil) (Cons b r -> append (nbImpLines (blkArg b 1) (blkBody b)) (nbImportsIn r))
+
+nbImpLines !idx ls = case ls (Nil -> Nil) (Cons l r -> if (isImportLine l) (Cons (nbImpOf idx (list2str l)) (nbImpLines idx r)) (nbImpLines idx r))
+
+nbImpOf !idx t = NImp idx (trimEnd t) (importAliasOf (strslice t 7 (strlen t)))
+
+trimEnd s = list2str (CC.reverse (dropSpaces (CC.reverse (str2list s))))
+
+nbDedupImps is seen = case is (Nil -> Nil) (Cons i r -> if (memberS (iAlias i) seen) (nbDedupImps r seen) (Cons i (nbDedupImps r (Cons (iAlias i) seen))))
+
+// The names a cell defines: the first name of each line in column 0,
+// an operator `(<+>)`, and for an ADT the type name and the constructors.
+nbNames ls = case ls (Nil -> Nil) (Cons l r -> append (nbLineNames l) (nbNames r))
+
+nbLineNames l = case l (Nil -> Nil) (Cons c r -> nbLineNamesC c r l)
+
+nbLineNamesC c r l =
+  if (eqnum c ':') (nbAdtNames (dropSpaces (CC.drop 1 r)))
+  (if (eqnum c '(') (Cons (list2str (takeUntilC ')' r)) Nil)
+  (if (isIdStart c) (nbFunName (list2str (takeId l))) Nil))
+
+nbFunName nm = if (strEqual nm "start") Nil (Cons nm Nil)
+
+takeUntilC ch cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c ch) Nil (Cons c (takeUntilC ch r)))
+
+afterC ch cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c ch) r (afterC ch r))
+
+nbAdtNames cs = nbAdtNamesR (list2str (takeId cs)) (dropSpaces (afterC '=' cs))
+
+// A record (`::Customer = { !name : String, ... }`, preprocess/records.cfp):
+// the type name is also the constructor, and each field gives a getter and a
+// setter (`name`, `setName`). Until 15 October 2026 `{` was read as a constructor:
+// an empty name (an empty @@def line) and no getters.
+nbAdtNamesR tn rest = case rest (Nil -> Cons tn Nil) (Cons c r -> if (eqnum c '{') (Cons tn (nbRecNames (takeUntilC '}' r))) (Cons tn (nbConNames rest)))
+
+nbRecNames cs = nbRecNamesD (dropSpaces cs)
+
+nbRecNamesD cs = case cs (Nil -> Nil) (Cons c r -> nbRecFieldNames (list2str (takeId (if (eqnum c '!') (dropSpaces r) cs))) (afterC ',' cs))
+
+nbRecFieldNames nm rest = if (strlen nm == 0) (nbRecNames rest) (Cons nm (Cons (strcat "set" (nbCapFirst nm)) (nbRecNames rest)))
+
+nbCapFirst nm = strcat (list2str (Cons (nbUpperC (strat 0 nm)) Nil)) (strslice nm 1 (strlen nm))
+
+nbUpperC c = if ((c >= 'a') /\ (c <= 'z')) (c - 32) c
+
+nbConNames cs = nbConNamesD (dropSpaces cs)
+
+nbConNamesD cs = case cs (Nil -> Nil) (Cons c r -> Cons (list2str (takeId cs)) (nbConNames (afterC '|' cs)))
+
+nbExprs bs = case bs (Nil -> Nil) (Cons b r -> if (strEqual (blkKind b) "expr") (Cons (NExpr (blkArg b 1) (blkArg b 2) (nbOneLine (blkBody b))) (nbExprs r)) (nbExprs r))
+
+// An expression on one line (without comment lines).
+nbOneLine ls = list2str (nbJoinSp (nbCodeLines ls))
+
+nbCodeLines ls = case ls (Nil -> Nil) (Cons l r -> if (isCommentOrBlank (dropSpaces l)) (nbCodeLines r) (Cons l (nbCodeLines r)))
+
+isCommentOrBlank l = case l (Nil -> True) (Cons c r -> prefixOf (Cons '/' (Cons '/' Nil)) l)
+
+nbJoinSp ls = case ls (Nil -> Nil) (Cons l r -> nbJoinSpStep l r)
+
+nbJoinSpStep l r = case r (Nil -> l) (Cons x y -> append l (Cons ' ' (nbJoinSp r)))
+
+// -- Ordering the cells ---------------------------------------------------------
+// The cells whose names c uses (cell numbers).
+nbDeps c cells = case cells (Nil -> Nil) (Cons d r -> if ((neqnum (cIdx d) (cIdx c)) /\ anyMember (cNames d) (cIds c)) (Cons (cIdx d) (nbDeps c r)) (nbDeps c r))
+
+memberI !x xs = case xs (Nil -> False) (Cons y r -> if (eqnum x y) True (memberI x r))
+
+cellByIdx !i cells = case cells (Nil -> error "notebook: internal error, cell not found") (Cons c r -> if (eqnum (cIdx c) i) c (cellByIdx i r))
+
+nbReach cells seen front = case front (Nil -> seen) (Cons i r -> if (memberI i seen) (nbReach cells seen r) (nbReach cells (Cons i seen) (append (nbDeps (cellByIdx i cells) cells) r)))
+
+reachOf c cells = nbReach cells Nil (nbDeps c cells)
+
+// "in any order": each time the first cell (in notebook order) whose
+// group of mutually dependent cells (strongly connected component) no longer
+// uses anything from the cells that are left.
+nbUnitsAny all = nbGroup all all
+
+nbGroup all rem = case rem (Nil -> Nil) (Cons c r -> nbGroupPick all rem rem)
+
+nbGroupPick all rem cands = case cands (Nil -> error "notebook: internal error while ordering the cells") (Cons c r -> nbTryPick all rem (nbScc all rem c (reachOf c all)) r)
+
+nbTryPick all rem scc r = if (nbReady all rem scc) (Cons (nbUnitOf scc "") (nbGroup all (nbWithout rem scc))) (nbGroupPick all rem r)
+
+nbScc all rem c rc = case rem (Nil -> Nil) (Cons d r -> if ((eqnum (cIdx d) (cIdx c)) \/ (memberI (cIdx d) rc /\ memberI (cIdx c) (reachOf d all))) (Cons d (nbScc all r c rc)) (nbScc all r c rc))
+
+nbReady all rem scc = nbReadyM all rem scc scc
+
+nbReadyM all rem scc ms = case ms (Nil -> True) (Cons m r -> if (nbDepsOutside (nbDeps m all) rem scc) (nbReadyM all rem scc r) False)
+
+nbDepsOutside ds rem scc = case ds (Nil -> True) (Cons i r -> if (memberI i (CC.map cIdx scc) \/ notB (memberI i (CC.map cIdx rem))) (nbDepsOutside r rem scc) False)
+
+nbWithout rem scc = case rem (Nil -> Nil) (Cons c r -> if (memberI (cIdx c) (CC.map cIdx scc)) (nbWithout r scc) (Cons c (nbWithout r scc)))
+
+nbUnitOf cs pre = NUnit (CC.map cIdx cs) (joinWith "\n" (CC.map cText cs)) (CC.concat (CC.map cNames cs)) (CC.concat (CC.map cIds cs)) pre (CC.map cNames cs)
+
+// "top to bottom": each cell a chunk of its own; a name from a later
+// cell is an error.
+nbUnitsTop cells = case cells (Nil -> Nil) (Cons c r -> Cons (nbUnitOf (Cons c Nil) (nbForward c r)) (nbUnitsTop r))
+
+nbForward c later = case later (Nil -> "") (Cons d r -> if (anyMember (cNames d) (cIds c)) (strcat "uses " (strcat (firstShared (cNames d) (cIds c)) (strcat " from the later cell [" (strcat (numStr (cIdx d + 1)) "] (set the order to 'in any order', or move the cell)")))) (nbForward c r))
+
+firstShared xs ss = case xs (Nil -> "") (Cons x r -> if (memberS x ss) x (firstShared r ss))
+
+// -- Running -----------------------------------------------------------------
+gluePath = "lib/notebook_glue.cfp"
+
+// The output layer as a fixed chunk at the front (cell -1), with nbFailed: the handler
+// of the `try` per cell (without the cell number as an argument: a handler with a
+// literal number is a numbered handler and does not catch `error`).
+glueUnit =: nbUnitOf (Cons (NCell (0 - 1) (strcat (readFile gluePath) "\nnbFailed msg = printString msg <#> writeChar 1 10 <#> 0\nnbFailedI msg = printString msg <#> writeChar 1 10 <#> Nil\n") (Cons "nbCell" Nil) Nil) Nil) ""
+
+glueImports = Cons (NImp (0 - 1) "import \"lib/display.spp\" as D" "D") (Cons (NImp (0 - 1) "import \"grafisch/graphics.cfp\" as G" "G") Nil)
+
+nbGo st bs =
+  let cells = nbCells (nbDefBlocks bs),
+      units = Cons glueUnit (if (strEqual (nbMode bs) "top") (nbUnitsTop cells) (nbUnitsAny cells)),
+      olds = stEntries st,
+      a0 = NA (nbModuleEntries olds) (stN st) Nil Nil Nil (nbRemovedNames olds units) Nil Nil (stSchemes st) (stImg st),
+      a1 = nbImportAll olds (append glueImports (nbImports (nbDefBlocks bs))) a0 in
+  nbGoUnits st bs olds units (nbLoadImports a1)
+
+// First load the imports, then the cells: each cell is loaded right after
+// compiling (nbUnitDone), so that a cell the loader refuses (e.g.
+// an ADT with other constructors) is an error at that cell and does not get into
+// the session. Until 8 October 2026 everything was loaded at the end; a
+// refused cell then stayed in the session, and every following run (also in the
+// REPL) got stuck on the same refusal.
+nbLoadImports a = nbClearLoads a (nbLoadAll (naImg a) (naLoads a))
+
+nbClearLoads a !im = case a (NA es n l er f c ca d sc im0 -> NA es n Nil er f c ca d sc im)
+
+nbGoUnits st bs olds units !a1 = nbGoRun st bs units (nbWithTypes (nbUnitAll olds units a1))
+
+// The session's types as one more chunk, after the cells (see typesChunk).
+nbWithTypes a = case a (NA es n l er f c ca d sc im -> nbWithTypesB a (typesChunk es n sc))
+
+nbWithTypesB a !tb =
+  if (eqnum (strlen tb) 0) a
+  (case a (NA es n l er f c ca d sc im -> nbWithTypesL a (try (nbLoadOk (runChunkI im tb)) nbLoadErr)))
+
+nbWithTypesL a r = case r (LOk im2 -> case a (NA es n l er f c ca d sc im -> NA es (n + 1) l er f c ca d sc im2)) (_ -> a)
+
+nbGoRun st bs units a2 =
+  printString (joinWith "" (naErrs a2)) <#>
+  printString (joinWith "" (CC.concat (CC.map (nbUnitWarns (naEs a2)) units))) <#>
+  printString (joinWith "" (CC.map (nbRestoreOne a2 (nbHashesOf bs units a2)) (nbRestores bs))) <#>
+  nbGoRest st bs units a2 (nbForceSpine (nbRunExprs a2 (nbExprs bs) (nbModelArgs (nbValuesDir bs) (nbHashesOf bs units a2) (stInter st))))
+
+// `is`: the interactive cells of this run ([key, stepper] per cell), fully
+// evaluated before the rest of the output (otherwise it came in between).
+nbGoRest st bs units a2 !is =
+  printString (joinWith "" (CC.concat (CC.map (nbTypeBlock a2) (nbTypeBlocks bs)))) <#>
+  printString (joinWith "" (CC.concat (CC.map (nbUnitDefs a2 (nbDefsAll bs) (aliasTable (naEs a2)) (schemeLines (ST.printSchemes (naSch a2)))) units))) <#>
+  printString (nbSaveAll a2 (nbValuesDir bs) (nbHashesOf bs units a2) units) <#>
+  printString "@@nbdone\n" <#>
+  repl (St (naN a2 + 1) (stR st) (naEs a2) (naSch a2) st (naImg a2) (nbInterMerge (stInter st) (nbExprs bs) (naN a2) is))
+
+// What each definition cell defines, with the type (10 October 2026, the
+// definitions panel): `@@def <cell> <name> :: <type>` (without a type if the
+// typechecker has none). Not for the output layer (cell -1) and not for
+// a cell with an error (that one has a @@deferror).
+// `sl`: the session's schemes as lines, printed once per run
+// (typeOfIn per name printed them again each time: an expression cell ~2x
+// slower, 11 October 2026).
+// A cell that was not compiled again (none of its names in
+// naChanged) gets only `@@defsame <cell>`: the notebook then keeps what
+// it had. That way the schemes (`sl`, lazy) are printed only if a cell
+// is new (a single expression cell: ~6 ms instead of ~10 ms), unless
+// `@@defsall` (everything).
+nbUnitDefs a !all tbl sl u =
+  if (memberI (0 - 1) (uIdxs u)) Nil
+  (if (anyMember (uNames u) (naFailed a)) Nil
+  (if (all \/ anyMember (uNames u) (naChanged a)) (nbCellsDefs (nbConLines (uText u)) tbl sl (uIdxs u) (uCellNames u)) (CC.map nbDefSame (uIdxs u))))
+
+nbDefSame !i = strcat "@@defsame " (strcat (numStr i) "\n")
+
+nbCellsDefs cl tbl sl idxs cns = case idxs (Nil -> Nil) (Cons i r -> case cns (Nil -> Nil) (Cons ns rest -> CC.append (CC.map (nbDefLine cl tbl sl i) ns) (nbCellsDefs cl tbl sl r rest)))
+
+nbDefLine cl tbl sl !i nm = nbDefLineCon cl i nm (typeFrom (str2list (strcat nm " :: ")) sl) tbl
+
+// A constructor is not in the session's schemes: then the type from
+// the cell's ADT declaration (`Circle :: (t0 -> Shape)`; `cl`: the schemes
+// of its constructors, as the typechecker makes them). Until 11 October 2026
+// the panel typed an expression against the whole session for each constructor.
+// No scheme and a capital letter: the type name (`::Shape`).
+nbDefLineCon cl !i nm ty tbl =
+  if (strlen ty > 0) (nbDefLineTy i nm ty tbl)
+  (if (isUpperC (strat 0 nm)) (nbDefLineConTy i nm (typeFrom (str2list (strcat nm " :: ")) cl) tbl) (nbDefLineTy i nm ty tbl))
+
+// The schemes of the constructors the text declares (lazy: only
+// computed if the panel comes across a constructor).
+nbConLines text = nbConLinesP (ST.parseProgramText (str2list (joinWith "\n" (plAdtLines (linesOfCs (str2list text))))))
+
+nbConLinesP p = schemeLines (ST.printSchemes (ST.adtConSchemes (ST.sprogAdts p)))
+
+nbDefLineConTy !i nm cty tbl = if (strlen cty > 0) (nbDefLineTy i nm cty tbl) (strcat "@@def " (strcat (numStr i) (strcat " ::" (strcat nm "\n"))))
+
+
+nbDefLineTy !i nm ty tbl = strcat "@@def " (strcat (numStr i) (strcat " " (strcat nm (strcat (pvTyPart tbl ty) "\n"))))
+
+// The type warnings of the cells, at every run (also of cells that were not
+// compiled again): `@@typewarn <cell> <name>: <message>`, at the
+// cell that defines the name (not the output layer, cell -1).
+nbUnitWarns es u = if (memberI (0 - 1) (uIdxs u)) Nil (nbUnitWarnsE u (findCell es (uText u)))
+
+nbUnitWarnsE u m = case m (NoEntry -> Nil) (JustEntry e -> CC.map (nbWarnOut u) (eWarn e))
+
+nbWarnOut u w = strcat "@@typewarn " (strcat (numStr (nbWarnCell u (takeId (str2list w)))) (strcat " " (strcat (nbFlat w) "\n")))
+
+// The cell of the unit that defines the name; otherwise (a helper function) the first.
+nbWarnCell u nm = nbWarnCellIn (uIdxs u) (uCellNames u) nm
+
+nbWarnCellIn idxs cns nm = case idxs (Nil -> 0) (Cons i r -> nbWarnCellStep i r cns nm)
+
+nbWarnCellStep i r cns nm = case cns (Nil -> i) (Cons ns rest -> if (memberS (list2str nm) ns) i (if (isNilE r) i (nbWarnCellIn r rest nm)))
+
+// The names per cell of a unit (the same order as uIdxs).
+uCellNames u = case u (NUnit i t nm ids p cn -> cn)
+
+// The names of cells from the session that are no longer there (in that form).
+nbRemovedNames olds units = case olds (Nil -> Nil) (Cons e r -> if ((eqnum (eKind e) 5) /\ notB (nbHasText units (eText e))) (append (nbNames (linesOfCs (str2list (eText e)))) (nbRemovedNames r units)) (nbRemovedNames r units))
+
+nbHasText units t = case units (Nil -> False) (Cons u r -> if (strEqual (uText u) t) True (nbHasText r t))
+
+nbErrLine !idx msg = strcat "@@deferror " (strcat (if (idx < 0) "-1" (numStr idx)) (strcat " " (strcat (nbFlat msg) "\n")))
+
+nbFlat msg = list2str (CC.map nlToSpace (str2list msg))
+
+nlToSpace c = if (eqnum c '\n') ' ' c
+
+nbErrLines idxs msg = case idxs (Nil -> Nil) (Cons i r -> Cons (nbErrLine i msg) (nbErrLines r msg))
+
+findEntry es nm = case es (Nil -> NoEntry) (Cons e r -> if (strEqual (eName e) nm) (JustEntry e) (findEntry r nm))
+
+findCell es t = case es (Nil -> NoEntry) (Cons e r -> if ((eqnum (eKind e) 5) /\ strEqual (eText e) t) (JustEntry e) (findCell r t))
+
+::MEntry = NoEntry | JustEntry e
+
+// A failed compilation: an Entry with kind -1 and the message as its text.
+nbBad msg = Entry "" msg (0 - 1) "" "" "" "" "" Nil Nil Nil Nil Nil
+
+// -- imports
+nbImportAll olds imps a = case imps (Nil -> a) (Cons i r -> nbImportAll olds r (nbImportOne olds i a))
+
+nbImportOne olds i a = nbImportFound i a (findEntry olds (strcat "import " (iAlias i)))
+
+nbImportFound i a m =
+  case m
+    (NoEntry -> nbImportNew i a)
+    (JustEntry e -> if (strEqual (eText e) (iText i)) (nbKeep a e (iAlias i)) (nbImportNew i a))
+
+// The session's module entries (kind 4) always stay: their code is
+// loaded, and an import then does not need to compile them again.
+nbModuleEntries es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 4) (Cons e (nbModuleEntries r)) (nbModuleEntries r))
+
+nbKeep a e nm = case a (NA es n l er f c ca d sc im -> NA (append es (Cons e Nil)) n l er f c ca (Cons nm d) sc im)
+
+nbImportNew i a =
+  case a
+    (NA es n l er f c ca d sc im -> nbImportDone i a (try (importInto (IA es n Nil sc) (iAlias i) (importPath (strslice (iText i) 7 (strlen (iText i)))) (iText i)) nbImportFailed))
+
+::IR = IRErr msg
+
+nbImportFailed msg = IRErr msg
+
+// `r`: an IA, or IRErr with the message (try gives the handler's value).
+nbImportDone i a r =
+  case a
+    (NA es n l er f c ca d sc im -> if (isIRErr r) (NA es (n + 1) l (append er (Cons (nbErrLine (iIdx i) (irMsg r)) Nil)) f c ca d sc im)
+      (nbImportOk i a r))
+
+nbImportOk i a !ia = case a (NA es0 n0 l er f c ca d sc0 im -> case ia (IA es n l2 sc -> NA es n (append l l2) er f c (Cons (iAlias i) ca) (Cons (iAlias i) d) sc im))
+
+isIRErr r = strEqual (constrName r) "IRErr"
+
+irMsg r = case r (IRErr m -> m)
+
+// -- cells
+nbUnitAll olds units a = case units (Nil -> a) (Cons u r -> nbUnitAll olds r (nbUnitOne olds u a))
+
+nbUnitOne olds u a =
+  if (strlen (uPre u) > 0) (nbFail a u (uPre u))
+  (if (anyMember (uNames u) (naDefined a)) (nbFail a u (strcat (firstShared (uNames u) (naDefined a)) " is also defined in another cell"))
+  (if (anyMember (naFailed a) (uIds u)) (nbFail a u (strcat "not run: uses " (strcat (firstShared (naFailed a) (uIds u)) ", from a cell with an error")))
+  (nbUnitFound u a (findCell olds (uText u)))))
+
+nbFail a u msg = case a (NA es n l er f c ca d sc im -> NA es n l (append er (nbErrLines (uIdxs u) msg)) (append (uNames u) f) c ca d sc im)
+
+nbUnitFound u a m =
+  case m
+    (NoEntry -> nbUnitNew u a)
+    (JustEntry e -> if (anyMember (naChanged a) (uIds u) \/ nbUsesAnyAlias (naChA a) (uText u)) (nbUnitNew u a) (nbKeepCell a e u))
+
+nbKeepCell a e u = case a (NA es n l er f c ca d sc im -> NA (append es (Cons e Nil)) n l er f c ca (append (uNames u) d) sc im)
+
+nbUsesAnyAlias as t = case as (Nil -> False) (Cons x r -> if (usesAlias x t) True (nbUsesAnyAlias r t))
+
+nbUnitNew u a =
+  let es = naEs a,
+      !n = naN a,
+      name = strcat "cel " (joinWith "," (uNames u)),
+      e = try (nbCompileCell es n name u (memberI (0 - 1) (uIdxs u))) nbBad in
+  nbUnitDone u a e
+
+// The output layer (cell -1) has a fixed tag and can be prebuilt.
+nbCompileCell es !n name u isGlue = nbCompileCellPb es n name u isGlue (if isGlue (prebuiltFor "@glue" (uText u)) "")
+
+nbCompileCellPb es !n name u isGlue pb =
+  if (strlen pb > 0) (mkEntryB name (uText u) 5 pb)
+  (nbCellCompiled name u n (compileUnitB es (unitBase n) (if isGlue (str2list "nbglue") (nbCellTag u)) (strcat (uText u) "\nstart = 0\n") (cafLineOf es "")))
+
+// The tag of a cell's helper names (`__zf_<tag>_1`, lifted lambdas):
+// from the cell's text, not from the chunk number (23 October 2026, phase F).
+// That way the same cell has the same names in every session, and a saved
+// value that refers to it can come back (docs/2026-10-23_waarden_bewaren_plan.md).
+nbCellTag u = str2list (strcat "c" (numStr (nbHashS (uText u))))
+
+nbCellCompiled name u !n !bytes = mkEntryC name (uText u) 5 n bytes
+
+nbUnitDone u a e =
+  case a
+    (NA es n l er f c ca d sc im -> if (eKind e < 0) (NA es (n + 1) l (append er (nbErrLines (uIdxs u) (eText e))) (append (uNames u) f) (append (uNames u) c) ca d sc im)
+      (nbUnitLoaded u a e (try (nbLoadOk (runChunkI im (eChunk e))) nbLoadErr)))
+
+nbLoadOk !im = LOk im
+
+nbLoadErr msg = LErr msg
+
+// `r`: LOk with the Img after loading, or LErr with the loader's message.
+nbUnitLoaded u a e r =
+  case a
+    (NA es n l er f c ca d sc im -> case r
+      (LErr msg -> NA es (n + 1) l (append er (nbErrLines (uIdxs u) msg)) (append (uNames u) f) (append (uNames u) c) ca d sc im)
+      (LOk im2 -> nbUnitTyped u (NA es n l er f c ca d sc im2) e (if (memberI (0 - 1) (uIdxs u)) Nil (nbUnitSchemes es sc (uText u)))))
+
+// The types of a new cell: once, for the session (the display by
+// type) and for the warnings at the cell; if typing fails, nothing.
+// Not for the output layer (cell -1): no cell uses its names and its
+// warnings are not shown, and typing it cost ~1 M instructions per KB at every
+// first notebook run (15 October 2026).
+nbUnitSchemes es sc text = try (forceSchemes (schemesOfEs es sc (externLines es text) text)) noSchemes
+
+nbUnitTyped u a e sch =
+  case a
+    (NA es n l er f c ca d sc im -> NA (append es (Cons (withWarn e (nbWarnsOf sch)) Nil)) (n + 1) l er f (append (uNames u) c) ca (append (uNames u) d) (CC.append sch sc) im)
+
+// "name: message" for every `name: ERROR: message` in the schemes.
+nbWarnsOf sch = nbWarnLines (schemeLines (ST.printSchemes sch))
+
+nbWarnLines ls = case ls (Nil -> Nil) (Cons l r -> if (hasSub [': ERROR: '] l) (Cons (nbWarnLine l) (nbWarnLines r)) (nbWarnLines r))
+
+nbWarnLine l = nbWarnLineN (takeId l) (CC.drop (CC.length (takeId l) + 9) l)
+
+nbWarnLineN nm msg = strcat (list2str nm) (strcat ": " (list2str (if (prefixOf (append nm [': ']) msg) (CC.drop (CC.length nm + 2) msg) msg)))
+
+
+// -- keeping values (phase F, docs/2026-10-23_waarden_bewaren_plan.md §3.5) ---
+// `@@values <folder>`: after the run each evaluated `=:` CAF of a cell goes into
+// <folder>/<name>.<cellhash>.val (only if it is new or different), with a
+// line `@@saved <name> <cellhash> <path>`. `@@restore <name> <cellhash> <path>`:
+// before the expression cells, restore the value if the cell of <name> was
+// compiled in this run (its CAF is then not evaluated yet) and the
+// cell hash matches: `@@restored <name>`; another hash: `@@restorestale
+// <name>`; an error reading it back: `@@restorefailed <name> <message>`
+// (the cell then just computes). A cell that was not compiled again
+// still has its value in the session: no line.
+//
+// The cell hash: the source of the cell, the cell hashes of the cells it
+// depends on, and the libraries (the REPL and compiler themselves through @meta:codehash,
+// the output layer, and the source of every module the notebook imports
+// transitively). As "<hash>-<length>" (the length of what was hashed).
+
+nbHashS s = lookup (strcat "@meta:hash:" s)
+
+::NR = NR name hash path
+::NUH = NUH names hash
+
+nrNaam r = case r (NR n h p -> n)
+nrHash r = case r (NR n h p -> h)
+nrPad r = case r (NR n h p -> p)
+nuhNames x = case x (NUH n h -> n)
+nuhHash x = case x (NUH n h -> h)
+
+nbRestores bs = case bs (Nil -> Nil) (Cons b r -> if (strEqual (blkKind b) "restore") (Cons (nbRestoreOf (CC.map list2str (wordsSp (blkHdr b)))) (nbRestores r)) (nbRestores r))
+
+nbRestoreOf ws = NR (nbWord 1 ws) (nbWord 2 ws) (nbWord 3 ws)
+
+nbWord !k ws = case ws (Nil -> "") (Cons w r -> if (eqnum k 0) w (nbWord (k - 1) r))
+
+nbValuesDir bs = case bs (Nil -> "") (Cons b r -> if (strEqual (blkKind b) "values") (nbWord 1 (CC.map list2str (wordsSp (blkHdr b)))) (nbValuesDir r))
+
+// Lazy: only computed if there is something to keep or restore.
+nbHashesOf bs units a = nbUHs (nbLibKey (naEs a) (append glueImports (nbImports (nbDefBlocks bs)))) units Nil
+
+nbUHs lib us done = case us (Nil -> done) (Cons u r -> nbUHs lib r (append done (Cons (NUH (uNames u) (nbUnitHash lib u done)) Nil)))
+
+nbUnitHash lib u done = nbHashLen (strcat lib (strcat "\n" (strcat (joinWith " " (nbDepHashes u done)) (strcat "\n" (uText u)))))
+
+nbHashLen s = strcat (numStr (nbHashS s)) (strcat "-" (numStr (strlen s)))
+
+nbDepHashes u done = case done (Nil -> Nil) (Cons h r -> if (anyMember (nuhNames h) (uIds u)) (Cons (nuhHash h) (nbDepHashes u r)) (nbDepHashes u r))
+
+nbHashOfName nm hs = case hs (Nil -> "") (Cons h r -> if (memberS nm (nuhNames h)) (nuhHash h) (nbHashOfName nm r))
+
+// Once per set of modules in the session (in the work folder): going over the modules,
+// reading and hashing their source cost ~5 ms per run (vm_metingen). A source that
+// changes halfway through the session does not change the loaded module either.
+nbLibKey es imps = nbLibKeyC es imps (joinWith " " (append (CC.map nbImpPathOf imps) (nbModNames es))) (readFile nbLibFile)
+
+nbLibFile = strcat workDir "/nb_libkey.txt"
+
+nbModNames es = case es (Nil -> Nil) (Cons e r -> if (eqnum (eKind e) 4) (Cons (eName e) (nbModNames r)) (nbModNames r))
+
+nbLibKeyC es imps id cached = if (startsWithS cached (strcat id "\n")) (strslice cached (strlen id + 1) (strlen cached)) (nbLibKeyStore id (nbLibKeyNew es imps))
+
+nbLibKeyStore id k = writeFile nbLibFile (strcat id (strcat "\n" k)) <#> k
+
+nbLibKeyNew es imps = strcat (numStr (lookup "@meta:codehash")) (strcat " " (strcat (nbHashLen (uText glueUnit)) (strcat "\n" (joinWith "\n" (CC.map nbModStamp (nbModClosure es (CC.map nbImpPathOf imps) Nil))))))
+
+nbImpPathOf i = importPath (strslice (iText i) 7 (strlen (iText i)))
+
+nbModStamp p = strcat p (strcat " " (nbHashLen (readFile p)))
+
+// The modules reachable from `todo` (the imports of the modules in
+// the session), in a fixed order.
+nbModClosure es todo seen = case todo (Nil -> CC.reverse seen) (Cons p r -> if (memberS p seen) (nbModClosure es r seen) (nbModClosure es (append (nbModDeps (findEntry es (strcat "module " p)) p) r) (Cons p seen)))
+
+nbModDeps m p = case m (NoEntry -> Nil) (JustEntry e -> nbModDepsIn (eModP e) p)
+
+nbModDepsIn ms p = case ms (Nil -> Nil) (Cons m r -> if (strEqual (list2str (SL.miPath m)) p) (CC.map nbDirPath (SL.miDirs m)) (nbModDepsIn r p))
+
+nbDirPath d = list2str (SL.idPath d)
+
+nbCafSlot a nm = LK.lkGet (LK.lkImgCafsOf (naImg a)) nm (0 - 1)
+
+// A saved file: a header line `jmvm-waarde <name> <cellhash>`, then the
+// text of @meta:pack.
+nbValHeader nm h = strcat "jmvm-waarde " (strcat nm (strcat " " (strcat h "\n")))
+
+nbRestoreOne a hs r =
+  if (notB (memberS (nrNaam r) (naChanged a)) \/ memberS (nrNaam r) (naFailed a)) ""
+  (if (notB (strEqual (nbHashOfName (nrNaam r) hs) (nrHash r))) (strcat "@@restorestale " (strcat (nrNaam r) "\n"))
+  (nbRestoreFile r (nbCafSlot a (nrNaam r)) (readFile (nrPad r))))
+
+nbRestoreFile r !k content =
+  let hdr = nbValHeader (nrNaam r) (nrHash r) in
+  if ((k < 0) \/ notB (startsWithS content hdr)) (strcat "@@restorefailed " (strcat (nrNaam r) " no saved value\n"))
+  (try (nbSetCaf r k (strslice content (strlen hdr) (strlen content))) (nbRestoreErr r))
+
+nbSetCaf r !k text = nbAfter (lookup (strcat "@meta:setcaf:" (strcat (numStr k) (strcat ":" text)))) (strcat "@@restored " (strcat (nrNaam r) "\n"))
+
+nbAfter !v s = s
+
+nbRestoreErr r msg = strcat "@@restorefailed " (strcat (nrNaam r) (strcat " " (strcat (nbFlat msg) "\n")))
+
+// Keeping: per cell in the session (not the output layer, not with
+// an error) each `=:` CAF that is evaluated (more than just the thunk itself),
+// up to nbMaxNodes nodes.
+nbMaxNodes = 1000000
+
+nbSaveAll a dir hs units = if (strlen dir == 0) "" (joinWith "" (CC.concat (CC.map (nbSaveUnit a dir hs) units)))
+
+nbSaveUnit a dir hs u =
+  if (memberI (0 - 1) (uIdxs u) \/ anyMember (uNames u) (naFailed a)) Nil
+  (nbSaveEntry a dir hs (findCell (naEs a) (uText u)))
+
+nbSaveEntry a dir hs m = case m (NoEntry -> Nil) (JustEntry e -> CC.map (nbSaveCaf a dir hs) (CC.map list2str (wordsSp (str2list (eCafs e)))))
+
+nbSaveCaf a dir hs nm = nbSaveSlot a dir nm (nbHashOfName nm hs) (nbCafSlot a nm)
+
+nbSaveSlot a dir nm h !k = if (k < 0) "" (try (nbSavePack dir nm h (lookup (strcat "@meta:pack:" (strcat (numStr k) (strcat ":" (numStr nbMaxNodes)))))) (nbSaveErr nm))
+
+nbSaveErr nm msg = strcat "@@savefailed " (strcat nm (strcat " " (strcat (nbFlat msg) "\n")))
+
+nbSavePack dir nm h t =
+  if (strlen t == 0) (strcat "@@savefailed " (strcat nm " too large\n"))
+  (if (nbIsBareThunk t) "" (nbSaveText (strcat dir (strcat "/" (strcat nm (strcat "." (strcat h ".val"))))) nm h (strcat (nbValHeader nm h) t)))
+
+// Not evaluated yet: only the CAF's thunk, `T <function> L 0`.
+nbIsBareThunk t = (strlen t < 300) /\ startsWithS t "T " /\ eqnum (nbCountC ' ' (str2list t)) 3
+
+nbCountC !c cs = nbCountAcc c cs 0
+
+nbCountAcc !c cs !n = case cs (Nil -> n) (Cons x r -> nbCountAcc c r (if (eqnum x c) (n + 1) n))
+
+// Only write if the file is not there in this form yet (the hash in the VM,
+// no character-by-character comparison in Sapl).
+nbSaveText p nm h content =
+  if (nbSameFile p content) ""
+  (writeFile p content <#> strcat "@@saved " (strcat nm (strcat " " (strcat h (strcat " " (strcat p "\n"))))))
+
+nbSameFile p content = nbSameAs (readFile p) content
+
+nbSameAs old content = (strlen old == strlen content) /\ eqnum (nbHashS old) (nbHashS content)
+
+// -- loading
+nbLoadAll img ls = try (loadListI img ls) (nbLoadFailedI img)
+
+nbLoadFailedI img msg = printString (strcat "@@error " (strcat (nbFlat msg) "\n")) <#> img
+
+nbLoadFailed msg = printString (strcat "@@error " (strcat (nbFlat msg) "\n")) <#> 0
+
+// -- expression cells: together one chunk, each cell inside its own try
+nbRunExprs a xs ma =
+  let runnable = nbRunnable a xs,
+      es = naEs a,
+      sch = nbExprSchemes es (naSch a) runnable,
+      !n = naN a in
+  printString (joinWith "" (nbSkipped a xs)) <#>
+  nbRunBatch (naImg a) es n ma (nbBatchSrc n n es sch ma runnable) runnable
+
+nbRunnable a xs = case xs (Nil -> Nil) (Cons x r -> if (anyMember (naFailed a) (identsOf (str2list (xText x)))) (nbRunnable a r) (Cons x (nbRunnable a r)))
+
+nbSkipped a xs = case xs (Nil -> Nil) (Cons x r -> if (anyMember (naFailed a) (identsOf (str2list (xText x)))) (Cons (nbSkipText x (firstShared (naFailed a) (identsOf (str2list (xText x))))) (nbSkipped a r)) (nbSkipped a r))
+
+nbSkipText x nm = strcat "@@begin " (strcat (numStr (xN x)) (strcat "\nnot run: uses " (strcat nm ", from a cell with an error\n")))
+
+nbExprName x = strcat "__nb" (numStr (xN x))
+
+nbExprSchemes es sc xs = if (isNilE xs) Nil (nbTypes es sc (joinWith "\n" (CC.map nbTypeLine xs)))
+
+nbTypeLine x = strcat (nbExprName x) (strcat " = " (xText x))
+
+nbTypes es sc text = try (forceSchemes (schemesOfEs es sc (externLines es text) text)) noSchemes
+
+nbCallOf !tn sch ma x = nbCallTyX tn x (typeOfIn (nbExprName x) sch) (ma x)
+
+// Through nbCellI (lib/notebook_glue.cfp): the type and the aliases always
+// come along (a function then shows with its type), and the key of a
+// possible interactive cell (phase E, nbTok). Each cell gives Nil or
+// [key, stepper]; nbCollect puts them in order in a list.
+nbCallTyX !tn x ty mas = strcat "try (nbCellI nbTbl nbCur " (strcat (numStr (xN x)) (strcat " \"" (strcat (nbTok tn x) (strcat "\" \"" (strcat ty (strcat "\" " (strcat mas (strcat " (" (strcat (xText x) ")) nbFailedI")))))))))
+
+// The key of an interactive cell: the run and the number of the expression,
+// unique in the session (the page sends it back with :nbmsg).
+nbTok !n x = strcat (numStr n) (strcat "_" (numStr (xN x)))
+
+// Keeping the model of an interactive cell (phase F,
+// docs/2026-10-23_waarden_bewaren_plan.md §11): the arguments `mp nm mh mr`
+// of nbCellI (lib/notebook_glue.cfp). Without `@@values`: do not keep. The
+// name `@m<hash of the cell text>` (not the name of a `=:`, those start with
+// a letter); the hash over the cell hashes of all definition cells (and with that
+// the libraries) and the text: if a definition changes, the
+// model starts at model0 again. Restore (`mr` 1) only if the cell had no stepper
+// in this session yet: running again starts at model0.
+nbModelArgs dir hs inter x = if (strlen dir == 0) "\"\" \"\" \"\" 0" (nbModelArgsN dir (strcat "@m" (numStr (nbHashS (xText x)))) (nbHashLen (strcat (joinWith " " (CC.map nuhHash hs)) (strcat "\n" (xText x)))) (if (nbInterHasCell inter (xIdx x)) 0 1))
+
+nbModelArgsN dir nm mh !mr = strcat "\"" (strcat dir (strcat "/" (strcat nm (strcat "." (strcat mh (strcat ".val\" \"" (strcat nm (strcat "\" \"" (strcat mh (strcat "\" " (numStr mr)))))))))))
+
+nbInterHasCell es !i = case es (Nil -> False) (Cons e r -> if (eqnum (ieCell e) i) True (nbInterHasCell r i))
+
+// `n`: the number of the chunk (unique names); `tn`: that of the run (the keys).
+nbBatchSrc !n !tn es sch ma xs = strcat (externLines es (joinWith "\n" (CC.map xText xs))) (strcat (goHead n) (strcat "nbCollect " (strcat (nbConsSrc (CC.map (nbCallOf tn sch ma) xs)) "\n")))
+
+nbConsSrc cs = case cs (Nil -> "Nil") (Cons c r -> strcat "(Cons (" (strcat c (strcat ") " (strcat (nbConsSrc r) ")"))))
+
+// If compiling the whole fails (an error in one of the cells),
+// then each cell separately, so that the error is at the right cell.
+nbRunBatch img es !n ma src xs = if (isNilE xs) Nil (nbRunCompiled img n ma (try (compileUnit es n src (cafLineOf es "")) nbNoBytes) es xs)
+
+// A failed compilation: no bytes (a chunk is never empty).
+nbNoBytes msg = ""
+
+nbRunCompiled img !n ma !bytes es xs = if (strlen bytes > 0) (try (runChunkV img bytes (aliasTable es) (curTable img es "")) nbLoadFailedL) (nbRunEach img es (n + 1) n ma xs)
+
+nbRunEach img es !n !tn ma xs = case xs (Nil -> Nil) (Cons x r -> nbRunEachNext img es n tn ma r (nbRunOne img es n tn ma x))
+
+nbRunEachNext img es !n !tn ma r !l = append l (nbForceSpine (nbRunEach img es (n + 1) tn ma r))
+
+// The keys stay those of the run (`tn`), even if a cell is compiled again
+// separately (with n + 1, ...): they must fit nbInterMerge.
+nbRunOne img es !n !tn ma x = try (runChunkV img (compileUnit es n (nbBatchSrc n tn es Nil ma (Cons x Nil)) (cafLineOf es "")) (aliasTable es) (curTable img es "")) (nbCompileErr x)
+
+nbForceSpine xs = if (CC.length xs >= 0) xs xs
+
+nbLoadFailedL msg = nbLoadFailed msg <#> Nil
+
+// == Interactive cells (phase E of docs/2026-10-15_notebook_integraal_plan.md)
+// stInter: per key (nbTok) the cell and the stepper. After a run the
+// stepper of each cell that took part lapses (also if it is no longer interactive),
+// and the new ones are added. The page sends `:nbmsg <key> <event>`;
+// the stepper draws the cell again and gives the next stepper. An
+// unknown key (an old one, or after :reset): `@@stale <key>`.
+::IE = IE tok !cell f
+
+ieTok e = case e (IE t c f -> t)
+ieCell e = case e (IE t c f -> c)
+ieF e = case e (IE t c f -> f)
+
+nbInterMerge old xs !n is = append (nbInterKeep old (CC.map xIdx xs)) (nbInterNew xs n is)
+
+nbInterKeep old idxs = case old (Nil -> Nil) (Cons e r -> if (memberI (ieCell e) idxs) (nbInterKeep r idxs) (Cons e (nbInterKeep r idxs)))
+
+nbInterNew xs !n is = case is (Nil -> Nil) (Cons p r -> case p (Cons tok r1 -> case r1 (Cons f r2 -> Cons (IE tok (nbTokCell xs n tok) f) (nbInterNew xs n r))))
+
+nbTokCell xs !n tok = case xs (Nil -> 0 - 1) (Cons x r -> if (strEqual (nbTok n x) tok) (xIdx x) (nbTokCell r n tok))
+
+doNbMsg st rest =
+  let tok = list2str (takeUntilC ' ' (str2list rest)),
+      ev = list2str (afterC ' ' (str2list rest)) in
+  nbMsgFound st tok ev (nbInterFind (stInter st) tok)
+
+nbInterFind es tok = case es (Nil -> Nil) (Cons e r -> if (strEqual (ieTok e) tok) (Cons e Nil) (nbInterFind r tok))
+
+nbMsgFound st tok ev m =
+  case m
+    (Nil -> printString (strcat "@@stale " (strcat tok "\n")) <#> repl st)
+    (Cons e r -> nbMsgDone st e (try (applyDynamic (ieF e) (Cons ev Nil)) (nbMsgFailed (ieF e))))
+
+nbMsgFailed f msg = printString (strcat "@@error " (strcat (nbFlat msg) "\n")) <#> f
+
+nbMsgDone st e !f2 = repl (St (stN st) (stR st) (stEntries st) (stSchemes st) (stPrev st) (stImg st) (nbInterSet (stInter st) (ieTok e) f2))
+
+nbInterSet es tok f = case es (Nil -> Nil) (Cons e r -> if (strEqual (ieTok e) tok) (Cons (IE tok (ieCell e) f) r) (Cons e (nbInterSet r tok f)))
+
+// -- type cells: per line the type, against the session (like :type). Until
+// 8 October 2026 the page typed the whole notebook with all
+// imports again for that (~130 ms; now ~4 ms per line).
+nbTypeBlocks bs = case bs (Nil -> Nil) (Cons b r -> if (strEqual (blkKind b) "type") (Cons b (nbTypeBlocks r)) (nbTypeBlocks r))
+
+nbTypeBlock a b = CC.map (nbTypeOne a (blkArg b 1)) (CC.map nbTrimLine (nbCodeLines (blkBody b)))
+
+nbTrimLine l = trimEnd (list2str (dropSpaces l))
+
+nbTypeOne a !idx expr = try (nbTypeOk a idx expr) (nbTypeErrLine idx expr)
+
+nbTypeOk a !idx expr =
+  let es = naEs a,
+      res = SL.resolveSession (modsOf eModP es) (str2list (strcat (externLines es expr) (strcat (adtText es) (strcat "__type = " expr)))),
+      p = ST.mrProg res,
+      sch = schemesWith (CC.append (naSch a) preludeSchemes) (ST.sprogFuncGroups p) (CC.append preludeAdts (ST.sprogAdts p)) in
+  nbTypeResult idx expr (schemeLines (ST.displayNames (ST.mrCanons res) (ST.printSchemes sch)))
+
+nbTypeResult !idx expr ls = case ls (Nil -> nbTypeErrLine idx expr "the typechecker gave no output") (Cons l r -> nbTypeResultL idx expr l r)
+
+nbTypeResultL !idx expr l r =
+  if (prefixOf ['__type :: '] l) (nbTypeOkLine idx expr (list2str (CC.drop 10 l)))
+  (if (prefixOf ['__type: ERROR: '] l) (nbTypeErrLine idx expr (list2str (dropTypePrefix (CC.drop 15 l)))) (nbTypeResult idx expr r))
+
+nbTypeOkLine !idx expr ty = strcat "@@typeok " (strcat (numStr idx) (strcat " " (strcat expr (strcat " :: " (strcat (nbFlat ty) "\n")))))
+
+nbTypeErrLine !idx expr msg = strcat "@@typeerr " (strcat (numStr idx) (strcat " " (strcat expr (strcat " @@ " (strcat (nbFlat msg) "\n")))))
+
+nbCompileErr x msg = printString (strcat "@@begin " (strcat (numStr (xN x)) (strcat "\n" (strcat msg "\n")))) <#> Nil
+
+start = printString "Sapl+ REPL (REPL in Sapl). ':def <clause>', ':import \"path\" as X', ':history'/':list', ':undo', ':reset', ':load <file>', ':save <file>', ':funcs', ':type <expr>', ':info <name>', ':lang \"path\" name \"template\"' (a language of your own), 'quit'.\n" <#> repl (St 0 0 Nil Nil NoSt imgInit Nil)
+
+// == Extension ===============================================================
+// A variant of the REPL (the compute process, server/rekenen/) replaces this block
+// and the line EXTENSION-IMPORTS at the top; see repl_sapl/build_mini_repl.sh.
+// That way what only that variant needs is not in WebSapl's REPL.
+// BEGIN EXTENSION
+stapExtra st line = doExpr st line
+// END EXTENSION
+
+// == Small helpers (5 December 2026: no longer from saplcomp_module) ===========
+
+nameSet xs = CC.cmSetAll xs CC.cmEmpty
+
+// The words of a line, split on spaces only (as saplcomp_module's wordsOf).
+wordsSp cs = wordsSpFrom (dropSp cs)
+
+wordsSpFrom cs = case cs (Nil -> Nil) (Cons c r -> Cons (takeWordSp cs) (wordsSp (dropWordSp cs)))
+
+dropSp cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c 32) (dropSp r) cs)
+
+takeWordSp cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c 32) Nil (Cons c (takeWordSp r)))
+
+dropWordSp cs = case cs (Nil -> Nil) (Cons c r -> if (eqnum c 32) r (dropWordSp r))
+
+// The lines of printed schemes.
+schemeLines cs = TT.charsSplit 10 cs

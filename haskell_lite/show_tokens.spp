@@ -1,0 +1,159 @@
+// haskell_lite/show_tokens.spp -- print tokens in the format of the oracle
+// (oracle/Tokens.hs): "line column kind text", strings and characters as
+// Haskell's show prints them.
+module ShowTokens
+
+import "haskell_lite/lexer.spp" as Lx
+
+::list = Nil | Cons !x xs
+
+showTok (Lx.TId q nm l c) = tokRow l c "id" (strappend q nm)
+showTok (Lx.TSpec ch l c) = tokRow l c "spec" (codes (Cons ch Nil))
+showTok (Lx.TInt v l c) = tokRow l c "int" v
+showTok (Lx.TRat a b l c) = tokRow l c "rat" (ratOracle a b)
+showTok (Lx.TStr cs l c) = tokRow l c "str" (codes (Cons '"' (showStr cs)))
+showTok (Lx.TChr cp l c) = tokRow l c "chr" (codes (Cons 39 (showChr cp)))
+showTok (Lx.TBrace l c) = pos l c "brace"
+showTok (Lx.TIndent l c) = pos l c "indent"
+showTok (Lx.TEnd l c) = pos l c "end"
+showTok (Lx.TErr m l c) = tokRow l c "error" m
+
+pos l c k = strappend (itoa l) (strappend " " (strappend (itoa c) (strappend " " k)))
+tokRow l c k t = strappend (pos l c k) (strappend " " t)
+
+// show of a string: the contents between ", with \& where a numeric escape is
+// followed by a digit, and between \SO and H (like GHC/MicroHs).
+showStr [] = Cons '"' Nil
+showStr (x : rest) = appendL (escStr x) (amp x rest (showStr rest))
+
+amp x (y : ys) tl = if ((x > 127 \/ (x < 32 /\ ctlName x == "")) /\ y >= '0' /\ y <= '9') (Cons '\\' (Cons '&' tl))
+              (if (x == 14 /\ y == 'H') (Cons '\\' (Cons '&' tl)) tl)
+amp x [] tl = tl
+
+escStr x
+  | x == '"' = Cons '\\' (Cons '"' Nil)
+  | otherwise = escAny x
+
+// show of a character: 'x', with \' and without \" (unlike in a string).
+showChr x = appendL (if (x == 39) (Cons '\\' (Cons 39 Nil)) (if (x == '"') (Cons '"' Nil) (escAny x))) (Cons 39 Nil)
+
+escAny x
+  | x == '\\' = Cons '\\' (Cons '\\' Nil)
+  | x >= 32 /\ x < 127 = Cons x Nil
+  | x == 7 = esc1 'a'
+  | x == 8 = esc1 'b'
+  | x == 9 = esc1 't'
+  | x == 10 = esc1 'n'
+  | x == 11 = esc1 'v'
+  | x == 12 = esc1 'f'
+  | x == 13 = esc1 'r'
+  | x == 127 = Cons '\\' (chars "DEL")
+  | x < 32 = Cons '\\' (chars (ctlName x))
+  | otherwise = Cons '\\' (chars (itoa x))
+
+esc1 c = Cons '\\' (Cons c Nil)
+
+ctlName x
+  | x == 0 = "NUL"
+  | x == 1 = "SOH"
+  | x == 2 = "STX"
+  | x == 3 = "ETX"
+  | x == 4 = "EOT"
+  | x == 5 = "ENQ"
+  | x == 6 = "ACK"
+  | x == 14 = "SO"
+  | x == 15 = "SI"
+  | x == 16 = "DLE"
+  | x == 17 = "DC1"
+  | x == 18 = "DC2"
+  | x == 19 = "DC3"
+  | x == 20 = "DC4"
+  | x == 21 = "NAK"
+  | x == 22 = "SYN"
+  | x == 23 = "ETB"
+  | x == 24 = "CAN"
+  | x == 25 = "EM"
+  | x == 26 = "SUB"
+  | x == 27 = "ESC"
+  | x == 28 = "FS"
+  | x == 29 = "GS"
+  | x == 30 = "RS"
+  | x == 31 = "US"
+  | otherwise = ""
+
+appendL [] ys = ys
+appendL (x : rest) ys = Cons x (appendL rest ys)
+
+chars s = charsFrom s 0 (strlen s)
+charsFrom s !i !n = if (i >= n) Nil (Cons (strat i s) (charsFrom s (i + 1) n))
+
+// Code points as a packed string, UTF-8 for code points from 128 on.
+codes cs = bytes (utf8 cs)
+utf8 [] = Nil
+utf8 (x : rest) = appendL (enc x) (utf8 rest)
+enc x
+  | x < 128 = Cons x Nil
+  | x < 2048 = Cons (192 + x / 64) (Cons (128 + x % 64) Nil)
+  | x < 65536 = Cons (224 + x / 4096) (Cons (128 + (x / 64) % 64) (Cons (128 + x % 64) Nil))
+  | otherwise = Cons (240 + x / 262144) (Cons (128 + (x / 4096) % 64) (Cons (128 + (x / 64) % 64) (Cons (128 + x % 64) Nil)))
+
+bytes bs = fill bs 0 (strcreate (len bs))
+fill [] !i t = t
+fill (y : ys) !i t = fill ys (i + 1) (update (chr y) i t)
+len [] = 0
+len (y : ys) = 1 + len ys
+
+itoa !v = if (v < 0) (strappend "-" (itoa (0 - v))) (if (v < 10) (bytes (Cons ('0' + v) Nil)) (strappend (itoa (v / 10)) (itoa (v % 10))))
+
+// == As Haskell source (for the layout test) =====================================
+// Tokens after layout.spp as text with explicit { ; }: the layout's blocks
+// ('<' and '>') become { and }. White space then no longer matters, except
+// at `x`, !x, ~p and x@p (those stay together).
+render ts = bytes (rnd ts)
+
+rnd [] = Nil
+rnd ((Lx.TSpec '`' l c) : (Lx.TId q nm l2 c2) : (Lx.TSpec '`' l3 c3) : rest) = appendL (chars " `") (appendL (chars q) (appendL (chars nm) (Cons '`' (rnd rest))))
+rnd ((Lx.TSpec '!' l c) : rest) = appendL (chars " !") (tight rest)
+rnd ((Lx.TSpec '~' l c) : rest) = appendL (chars " ~") (tight rest)
+rnd ((Lx.TSpec '@' l c) : rest) = Cons '@' (tight rest)
+rnd (t : rest) = appendL (Cons ' ' (tokText t)) (rnd rest)
+
+// The next token without a space before it.
+tight [] = Nil
+tight (t : rest) = appendL (tokText t) (rnd rest)
+
+tokText (Lx.TId q nm l c) = appendL (chars q) (chars nm)
+tokText (Lx.TSpec ch l c) = if (ch == '<') (chars "{") (if (ch == '>') (chars "}") (Cons ch Nil))
+tokText (Lx.TInt v l c) = chars v
+tokText (Lx.TRat a b l c) = ratText a b
+
+tokText (Lx.TStr cs l c) = utf8 (Cons '"' (showStr cs))
+tokText (Lx.TChr cp l c) = utf8 (Cons 39 (showChr cp))
+tokText t = Nil
+
+// A fraction ds × 10^e (Lx.TRat) as Haskell text: 2.5, 0.001, 25e40.
+ratText ds !e = let n = strlen ds in
+  if (e >= 0 /\ n + e <= 18) (appendL (chars ds) (appendL (zerosL e) (chars ".0")))
+  (if (e < 0 /\ 0 - e <= 18) (pointText ds n (0 - e))
+  (appendL (chars ds) (Cons 'e' (chars (itoa e)))))
+
+// The same as a Sapl float (Sapl has no exponent: beyond 18 digits hp_litD of
+// hprelude.spp, which rounds the exact value once).
+ratSapl ds !e = let n = strlen ds in
+  if (n <= 18 /\ e >= 0 /\ n + e <= 18) (ratText ds e)
+  (if (n <= 18 /\ e < 0 /\ 0 - e <= 18) (pointText ds n (0 - e))
+  (appendL (chars "(hp_litD (hp_unpack \"") (appendL (chars ds) (appendL (chars "\") ") (appendL (chars (if (e < 0) (strappend "(0 - " (strappend (itoa (0 - e)) ")")) (itoa e))) (chars ")"))))))
+
+// ds with a point k digits from the right.
+pointText ds !n !k = if (n > k) (appendL (chars (strslice ds 0 (n - k))) (Cons '.' (chars (strslice ds (n - k) n))))
+  (appendL (chars "0.") (appendL (zerosL (k - n)) (chars ds)))
+zerosL !k = if (k <= 0) Nil (Cons '0' (zerosL (k - 1)))
+
+// As MicroHs' lexer shows a fraction (the oracle of test_lexer.sh): the
+// reduced numerator and denominator as Ints.
+ratOracle ds !e = let v = digitsInt ds 0 (strlen ds) 0 in
+  let num = if (e > 0) (v * pow10 e) v, den = if (e < 0) (pow10 (0 - e)) 1 in
+  let g = gcdT num den in strappend (itoa (num / g)) (strappend " % " (itoa (den / g)))
+digitsInt ds !i !n !acc = if (i >= n) acc (digitsInt ds (i + 1) n (acc * 10 + (strat i ds - 48)))
+gcdT !a !b = if (b == 0) a (gcdT b (a % b))
+pow10 !k = if (k <= 0) 1 (10 * pow10 (k - 1))

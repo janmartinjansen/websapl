@@ -1,0 +1,92 @@
+// Unified Core Compiler CLI for Toolchain v2.
+// Unifies saplcomp, saplcomp_module, retagcomp, and retagopt in one binary.
+//
+// CLI usage (via sysArg):
+//   <input>... -o <output> [--target=<t> | -t <t>] [--opt] [--opt-all] [--no-strict]
+//           [--entry=auto|start|main|legacy] [--hints=<path>] [--flags=<str>]
+//           [--link=<root>]  (several Retag text inputs: link and prune from <root>)
+//           [--ext-defs=<path>] [--ext-typedefs=<path>] [--ext-caf=<name>]
+// Fallback (when invoked with 0 arguments): reads 7 lines from stdin.
+module TcCore
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/common/cli.spp" as Cli
+import "toolchain/compiler/core_lib.spp" as CL
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+::CoreArgs = CoreArgs !caIn !caOut !caTarget !caFlagsRev !caExtDefsRev !caExtTypedefsRev !caExtCafsRev
+
+parseCoreArgs Nil st = st
+parseCoreArgs (Cons a rest) (CoreArgs inP outP tgt fRev edRev etdRev ecRev)
+  | T.strEq a "-o" \/ T.strEq a "--out" =
+      case rest
+        (Cons v rest2 -> parseCoreArgs rest2 (CoreArgs inP v tgt fRev edRev etdRev ecRev))
+        (Nil -> error "core: missing argument after -o/--out\n")
+  | T.strEq a "-t" \/ T.strEq a "--target" =
+      case rest
+        (Cons v rest2 -> parseCoreArgs rest2 (CoreArgs inP outP v fRev edRev etdRev ecRev))
+        (Nil -> error "core: missing argument after -t/--target\n")
+  | otherwise = parseCoreFlag a rest inP outP tgt fRev edRev etdRev ecRev
+
+parseCoreFlag a rest inP outP tgt fRev edRev etdRev ecRev =
+  case (Cli.optValue "--link=" a)
+    (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt (Cons (strappend "link=" v) fRev) edRev etdRev ecRev))
+    (C.None -> parseCoreFlag2 a rest inP outP tgt fRev edRev etdRev ecRev)
+
+parseCoreFlag2 a rest inP outP tgt fRev edRev etdRev ecRev =
+  case (Cli.optValue "--in=" a)
+    (C.Some v -> parseCoreArgs rest (CoreArgs v outP tgt fRev edRev etdRev ecRev))
+    (C.None -> case (Cli.optValue "--out=" a)
+      (C.Some v -> parseCoreArgs rest (CoreArgs inP v tgt fRev edRev etdRev ecRev))
+      (C.None -> case (Cli.optValue "--target=" a)
+        (C.Some v -> parseCoreArgs rest (CoreArgs inP outP v fRev edRev etdRev ecRev))
+        (C.None -> case (Cli.optValue "--entry=" a)
+          (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt (Cons (strappend "entry=" v) fRev) edRev etdRev ecRev))
+          (C.None -> case (Cli.optValue "--hints=" a)
+            (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt (Cons (strappend "hints=" v) fRev) edRev etdRev ecRev))
+            (C.None -> case (Cli.optValue "--flags=" a)
+              (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt (Cons v fRev) edRev etdRev ecRev))
+              (C.None -> case (Cli.optValue "--ext-defs=" a)
+                (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt fRev (Cons v edRev) etdRev ecRev))
+                (C.None -> case (Cli.optValue "--ext-typedefs=" a)
+                  (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt fRev edRev (Cons v etdRev) ecRev))
+                  (C.None -> case (Cli.optValue "--ext-caf=" a)
+                    (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt fRev edRev etdRev (Cons v ecRev)))
+                    (C.None -> case (Cli.optValue "--ext-cafs=" a)
+                      (C.Some v -> parseCoreArgs rest (CoreArgs inP outP tgt fRev edRev etdRev (Cons v ecRev)))
+                      (C.None -> parseCoreSimple a rest inP outP tgt fRev edRev etdRev ecRev))))))))))
+
+parseCoreSimple a rest inP outP tgt fRev edRev etdRev ecRev
+  | T.strEq a "--opt"       = parseCoreArgs rest (CoreArgs inP outP tgt (Cons "opt" fRev) edRev etdRev ecRev)
+  | T.strEq a "--opt-all"   = parseCoreArgs rest (CoreArgs inP outP tgt (Cons "opt-all" fRev) edRev etdRev ecRev)
+  | T.strEq a "--no-strict" \/ T.strEq a "--nostrict" =
+      parseCoreArgs rest (CoreArgs inP outP tgt (Cons "no-strict" fRev) edRev etdRev ecRev)
+  | Cli.hasPrefix "-" a     = error (strappend "core: unknown option " a)
+  | eqnum (strlen inP) 0    = parseCoreArgs rest (CoreArgs a outP tgt fRev edRev etdRev ecRev)
+  | otherwise               = parseCoreArgs rest (CoreArgs (strappend inP (strappend " " a)) outP tgt fRev edRev etdRev ecRev)
+
+runCli argv =
+  case (parseCoreArgs argv (CoreArgs "" "" "jvb" Nil Nil Nil Nil))
+    (CoreArgs inP outP tgt fRev edRev etdRev ecRev ->
+      CL.runCore inP outP tgt
+        (Cli.joinSpace (C.reverse fRev))
+        (Cli.joinSpace (C.reverse edRev))
+        (Cli.joinSpace (C.reverse etdRev))
+        (Cli.joinSpace (C.reverse ecRev)))
+
+main =
+  let argv = Cli.readArgv 0 in
+  if (C.isNil argv)
+    (let !inPath = readLine,
+         !outPath = readLine,
+         !targetStr = readLine,
+         !flagsStr = readLine,
+         !extDefsLine = readLine,
+         !extTypedefsLine = readLine,
+         !extCafsLine = readLine in
+     CL.runCore inPath outPath targetStr flagsStr extDefsLine extTypedefsLine extCafsLine)
+    (runCli argv)

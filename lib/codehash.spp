@@ -1,0 +1,447 @@
+// lib/codehash.spp -- pack/unpack with a code hash per function (28 October 2026).
+// Plan: docs/2026-10-28_fase3_code_verhuizen_plan.md, step 1.
+//
+// Use:  import "lib/codehash.spp" as CH
+//       s = CH.packH x        -- like pack, with `name#<hash>` for every function
+//       CH.unpackH s          -- like unpack, with the version that fits the hash
+//
+// A packed value names functions by name. When another program (or a later
+// REPL session) reads it back, that name may belong to other code. packH puts
+// a hash of its code after every function; unpackH looks among the versions
+// with that name for the version with exactly that code, and otherwise gives
+// an error ("function f differs from when this value was packed").
+//
+// The hash is over the loaded code, not over the source or the names: all
+// functions reachable from the function, in a fixed order (the first time
+// the walk meets one, it gets the next number, and a reference counts as
+// that number). Per function the instructions reachable from its entry;
+// string literals, types and CAFs (through the function that fills it:
+// `pushfunc f; create; setcaf k`) by content. So a changed called function
+// counts too, and recursion by itself.
+//
+// The VM gives only the building blocks (vm/dynamics.h): `packMax (0 - 2) x`
+// writes every function as `name:address`, `unpack` reads `name:address` as
+// exactly that entry, `lookup "@meta:code:<a>"` gives the words of a function
+// (the opcodes as before makeCode) and `lookup "@meta:string:<k>"` a string
+// literal. Everything here is plain Sapl, without stdlib.
+module CodeHash
+
+::ChL = ChNil | ChCons x xs
+::ChT = ChLeaf | ChNode !h !k v l r
+::ChST = ChSLeaf | ChSNode !h k v l r
+::ChI = ChW !w | ChR !a
+::ChH = ChH !a !b
+::ChCtx = ChCtx !codeend cafs
+::ChSt = ChSt ctx last memo chosen
+::ChRw = ChRw text st
+
+// == The entry points ==========================================================
+
+// pack with a hash after every function (`name#<16 hex>`), per name and entry
+// only when the address differs from the previous time in the text.
+packH x = chRewrite 0 (packMax (0 - 2) x)
+
+// unpack with the version that fits the hash (see above). A text without
+// hashes reads like unpack.
+unpackH t = unpack (chRewrite 1 t)
+
+// The code hash of the function entry at address a (16 hex).
+hashAt !a = chHex (chHashOf (chNewCtx a) a)
+
+// == Numbers and text ============================================================
+
+chTwo31 = 65536 * 32768
+chTwo32 = 65536 * 65536
+
+// A word from an array of 4 bytes: natively 0..2^32-1, on wasm (32-bit long)
+// negative from 2^31; chU makes 0..2^32-1 of it, chW a signed number (a jump
+// back).
+chU !w = if (w < 0) (w + chTwo32) w
+chS !u = if (u >= chTwo31) (u - chTwo32) u
+chW j !k = chS (chU (get k j))
+
+chDigits = "0123456789abcdef"
+chNum !n = if (n < 10) (strslice chDigits n (n + 1)) (strappend (chNum (n / 10)) (strslice chDigits (n % 10) (n % 10 + 1)))
+chNumAt t !i !e !acc = if (i >= e) acc (chNumAt t (i + 1) e (acc * 10 + (ord (strat i t) - 48)))
+
+chStrEq a b = if (strlen a == strlen b) (chStrEqAt a b 0 (strlen a)) False
+chStrEqAt a b !i !n = if (i >= n) True (if (strat i a == strat i b) (chStrEqAt a b (i + 1) n) False)
+
+// The first position of character c in t from i (before e), or e.
+chFind t c !i !e = if (i >= e) e (if (strat i t == c) i (chFind t c (i + 1) e))
+
+// == A hash: two lanes of 31 bits ================================================
+
+chP1 = 2147483647
+chP2 = 2147483629
+chBegin = ChH 1 7
+
+chMix h !w = case h (ChH a b -> ChH ((a * 1000003 + w) % chP1) ((b * 16777619 + w) % chP2))
+
+chMixStr !h s = chMixStrAt h s 0 (strlen s)
+chMixStrAt !h s !i !n = if (i >= n) (chMix h 256) (chMixStrAt (chMix h (ord (strat i s))) s (i + 1) n)
+
+chHex h = case h (ChH a b -> strappend (chHex8 a 8 "") (chHex8 b 8 ""))
+chHex8 !x !k acc = if (k == 0) acc (chHex8 (x / 16) (k - 1) (strappend (strslice chDigits (x % 16) (x % 16 + 1)) acc))
+
+// == Trees: by number and by text ================================================
+
+// By number; the key scrambled first, so increasing addresses do not give a
+// skewed tree.
+chScr !k = (k * 1103515245 + 12345) % chTwo31
+
+chIGet t !k d = chIGetH t (chScr k) k d
+chIGetH t !h !k d = case t (ChLeaf -> d) (ChNode h2 k2 v l r -> chIGetN h k d h2 k2 v l r)
+chIGetN !h !k d !h2 !k2 v l r =
+  if (h < h2) (chIGetH l h k d)
+  (if (h > h2) (chIGetH r h k d)
+  (if (k == k2) v (chIGetH r h k d)))
+
+chIPut t !k v = chIPutH t (chScr k) k v
+chIPutH t !h !k v = case t (ChLeaf -> ChNode h k v ChLeaf ChLeaf) (ChNode h2 k2 v2 l r -> chIPutN h k v h2 k2 v2 l r)
+chIPutN !h !k v !h2 !k2 v2 l r =
+  if (h < h2) (ChNode h2 k2 v2 (chIPutH l h k v) r)
+  (if (h > h2) (ChNode h2 k2 v2 l (chIPutH r h k v))
+  (if (k == k2) (ChNode h2 k2 v l r) (ChNode h2 k2 v2 l (chIPutH r h k v))))
+
+// By text (the VM's hash, lookup "@meta:hash:").
+chSKey s = lookup (strappend "@meta:hash:" s)
+chSGet t s d = chSGetH t (chSKey s) s d
+chSGetH t !h s d = case t (ChSLeaf -> d) (ChSNode h2 k2 v l r -> chSGetN h s d h2 k2 v l r)
+chSGetN !h s d !h2 k2 v l r =
+  if (h < h2) (chSGetH l h s d)
+  (if (h > h2) (chSGetH r h s d)
+  (if (chStrEq s k2) v (chSGetH r h s d)))
+
+chSPut t s v = chSPutH t (chSKey s) s v
+chSPutH t !h s v = case t (ChSLeaf -> ChSNode h s v ChSLeaf ChSLeaf) (ChSNode h2 k2 v2 l r -> chSPutN h s v h2 k2 v2 l r)
+chSPutN !h s v !h2 k2 v2 l r =
+  if (h < h2) (ChSNode h2 k2 v2 (chSPutH l h s v) r)
+  (if (h > h2) (ChSNode h2 k2 v2 l (chSPutH r h s v))
+  (if (chStrEq s k2) (ChSNode h2 k2 v l r) (ChSNode h2 k2 v2 l (chSPutH r h s v))))
+
+chRev xs = chRevAcc xs ChNil
+chRevAcc xs acc = case xs (ChNil -> acc) (ChCons x r -> chRevAcc r (ChCons x acc))
+
+// == The code of one function ====================================================
+
+// Per call of packH/unpackH (not as a CAF: a REPL chunk added changes the
+// program): the end of the code, and lazily who fills each CAF.
+chNewCtx x = let !e = lookup "@meta:codeend" in ChCtx e (chCafScan e)
+
+chCafScan !e = let j = lookup (strappend "@meta:code:0:" (chNum e)) in chCafWalk j 0 (strlen j) (0 - 1) (0 - 1) ChLeaf
+chCafWalk j !o !n !p1 !p2 t = if (o >= n) t (chCafStep j o n p1 p2 t (chW j o))
+chCafStep j !o !n !p1 !p2 t !op = chCafWalk j (o + chGLen j o op) n o p1 (chCafAt j o op p1 p2 t)
+chCafAt j !o !op !p1 !p2 t =
+  if (op != chOp__AUX) t
+  (if (chW j (o + 1) != chAux_SetCaf) t
+  (if (p2 < 0) t
+  (if (chW j p2 != chOp_PUSHFUNCNR) t
+  (if (chW j p1 != chOp_CREATE) t (chIPut t (chW j (o + 2)) (chW j (p2 + 2)))))))
+
+chCafFunc ctx !k = case ctx (ChCtx e cafs -> chIGet cafs k (0 - 1))
+chCodeEnd ctx = case ctx (ChCtx e cafs -> e)
+
+chTerminal !op !sub =
+  if (op == chOp_IRETURN) True (if (op == chOp_IRETURN_CONST) True (if (op == chOp_TAILCALL) True
+  (if (op == chOp_JMP) True (if (op == chOp_STOP) True (if (op == chOp_JMPT) True
+  (if (op == chOp__AUX) (sub == chAux_GoJMP) False))))))
+
+// The number of jumps from position rp: rel*n (jmpt, jmptable) has n of them.
+chRelCount j !o !op !sub !rp =
+  if (op == chOp_JMPT) (chW j (o + rp - 1))
+  (if (op == chOp__AUX) (if (sub == chAux_JMPTable) (chW j (o + rp - 1)) 1) 1)
+
+// The instructions (positions) reachable from 0: fall-through and jumps
+// within the piece. A jump or fall-through to outside becomes a reference to
+// another function (see chEmit).
+chReach j !n todo set = case todo (ChNil -> set) (ChCons o rest -> chReachAt j n o rest set)
+chReachAt j !n !o rest set =
+  if (o < 0) (chReach j n rest set)
+  (if (o >= n) (chReach j n rest set)
+  (if (chIGet set o False) (chReach j n rest set)
+  (chReach j n (chSucc j n o (chW j o) (chW j (o + 1)) rest) (chIPut set o True))))
+
+chSucc j !n !o !op !sub rest =
+  let !rp = chGRelPos op sub,
+      rels = (if (rp > 0) (chRels j o (o + rp) (chRelCount j o op sub rp) rest) rest) in
+  if (chTerminal op sub) rels (ChCons (o + chGLen j o op) rels)
+
+chRels j !o !p !c rest = if (c == 0) rest (chRels j o (p + 1) (c - 1) (ChCons (o + chW j p) rest))
+
+// The words of the function at address s, as ChW (a word) and ChR (another
+// function), only the reachable instructions, in order.
+chDecode ctx !s =
+  let j = lookup (strappend "@meta:code:" (chNum s)),
+      !n = strlen j in
+  chRev (chEmit ctx j s n (chReach j n (ChCons 0 ChNil) ChLeaf) 0 ChNil)
+
+chEmit ctx j !s !n set !o acc =
+  if (o >= n) acc (chEmitAt ctx j s n set o (chW j o) (chW j (o + 1)) acc)
+chEmitAt ctx j !s !n set !o !op !sub acc =
+  let !len = chGLen j o op in
+  if (chIGet set o False) (chEmit ctx j s n set (o + len) (chFall ctx s n o len op sub (chOps ctx j s n o op sub len (chFirst op) (chOpHead op sub acc))))
+  (chEmit ctx j s n set (o + len) acc)
+
+chFirst !op = if (op == chOp__AUX) 2 1
+chOpHead !op !sub acc = if (op == chOp__AUX) (ChCons (ChW (chU sub)) (ChCons (ChW op) acc)) (ChCons (ChW op) acc)
+
+// When a reachable instruction runs on past the end: the next function.
+chFall ctx !s !n !o !len !op !sub acc =
+  if (chTerminal op sub) acc
+  (if (o + len < n) acc
+  (if (s + n >= chCodeEnd ctx) acc (ChCons (ChR (s + n)) acc)))
+
+chOps ctx j !s !n !o !op !sub !len !p acc =
+  if (p >= len) acc (chOps ctx j s n o op sub len (p + 1) (chOp ctx j s n o op sub p (chW j (o + p)) acc))
+
+chOp ctx j !s !n !o !op !sub !p !w acc =
+  if (p == chGAdresPos op sub) (ChCons (ChR w) acc)
+  (if (p == chGStrPos op sub) (chHashItems (chMixStr chBegin (lookup (strappend "@meta:string:" (chNum w)))) acc)
+  (if (p == chGTypePos op sub) (chHashItems (chMixStr chBegin (lookup (strappend "@meta:type:" (chNum w)))) acc)
+  (if (p == chGCafPos op sub) (chCafItem (chCafFunc ctx w) acc)
+  (if (chIsRel j o op sub p) (chRelItem s n (o + w) w acc)
+  (ChCons (ChW (chU w)) acc)))))
+
+chHashItems h acc = case h (ChH a b -> ChCons (ChW b) (ChCons (ChW a) acc))
+chCafItem !f acc = if (f < 0) (ChCons (ChW (chTwo32 - 3)) acc) (ChCons (ChR f) acc)
+
+chIsRel j !o !op !sub !p = chIsRelR p (chGRelPos op sub) j o op sub
+chIsRelR !p !rp j !o !op !sub =
+  if (rp == 0) False
+  (if (p < rp) False (p < rp + chRelCount j o op sub rp))
+
+// A jump within the function: the distance; to outside: that function.
+chRelItem !s !n !t !w acc = if (t < 0) (ChCons (ChR (s + t)) acc) (if (t >= n) (ChCons (ChR (s + t)) acc) (ChCons (ChW (chU w)) acc))
+
+// == The hash of a function ========================================================
+
+// A walk from root; idx: address -> number, byI: number -> address.
+chHashOf ctx !root = chWalk ctx (chIPut ChLeaf root 0) (chIPut ChLeaf 0 root) 1 0 chBegin
+
+chWalk ctx idx byI !cnt !i !h =
+  if (i >= cnt) (chMix h cnt)
+  (chWalkItems ctx idx byI cnt i (chMix h (chTwo32 - 2)) (chDecode ctx (chIGet byI i 0)))
+
+chWalkItems ctx idx byI !cnt !i !h items = case items
+  (ChNil -> chWalk ctx idx byI cnt (i + 1) h)
+  (ChCons it rest -> chWalkItem ctx idx byI cnt i h rest it)
+
+chWalkItem ctx idx byI !cnt !i !h rest it = case it
+  (ChW w -> chWalkItems ctx idx byI cnt i (chMix h w) rest)
+  (ChR a -> chWalkRef ctx idx byI cnt i h rest a (chIGet idx a (0 - 1)))
+
+chWalkRef ctx idx byI !cnt !i !h rest !a !k =
+  if (k >= 0) (chWalkItems ctx idx byI cnt i (chMix (chMix h (chTwo32 - 1)) k) rest)
+  (chWalkItems ctx (chIPut idx a cnt) (chIPut byI cnt a) (cnt + 1) i (chMix (chMix h (chTwo32 - 1)) cnt) rest)
+
+// The hash of address a as text, kept in memo (per call of packH/unpackH).
+chHashMemo ctx memo !a = chHashMemo2 ctx memo a (chIGet memo a "")
+chHashMemo2 ctx memo !a hx = if (strlen hx > 0) hx (chHex (chHashOf ctx a))
+
+// == Rewriting the text ==============================================================
+
+// mode 0 (packH): `name:address` becomes `name#hash` (or `name` when the same
+// name and entry had that address the previous time too); mode 1 (unpackH):
+// `name#hash` becomes `name:address` (the newest version with that hash), and
+// a later `name` without a hash the same version.
+chRewrite !mode t = chScan mode t 0 (strlen t) 0 0 False (ChSt (chNewCtx mode) ChSLeaf ChLeaf ChSLeaf) ChNil
+
+// A token runs up to a space; a string `s<es>:<len>:<bytes>` to the end of
+// its bytes (which may contain spaces). names: how many names are still to
+// come (after K or Q: type and constructor); fn: the next token is a function
+// name (after T, P or F).
+chScan !mode t !p !n !copied !names !fn st pieces =
+  if (p >= n) (chJoin (chRev (ChCons (strslice t copied n) pieces)))
+  (if (strat p t == ' ') (chScan mode t (p + 1) n copied names fn st pieces)
+  (chScanTok mode t p (chFind t ' ' p n) n copied names fn st pieces))
+
+chScanTok !mode t !p !e !n !copied !names !fn st pieces =
+  if fn (chFunc mode t p e n copied st pieces (chEntry t e n))
+  (if (names > 0) (chScan mode t e n copied (names - 1) False st pieces)
+  (if (e == p + 1) (chOne mode t p e n copied st pieces (strat p t))
+  (if (strat p t == 's') (chScan mode t (chStrEnd t p n) n copied 0 False st pieces)
+  (chScan mode t e n copied 0 False st pieces))))
+
+chOne !mode t !p !e !n !copied st pieces !c =
+  if (c == 'K') (chScan mode t e n copied 2 False st pieces)
+  (if (c == 'Q') (chScan mode t e n copied 2 False st pieces)
+  (if (c == 'T') (chScan mode t e n copied 0 True st pieces)
+  (if (c == 'P') (chScan mode t e n copied 0 True st pieces)
+  (if (c == 'F') (chScan mode t e n copied 0 True st pieces)
+  (chScan mode t e n copied 0 False st pieces)))))
+
+// The end of a string token: after `s<es>:<len>:` another len * es bytes.
+chStrEnd t !p !n =
+  let !c1 = chFind t ':' p n,
+      !c2 = chFind t ':' (c1 + 1) n in
+  c2 + 1 + chNumAt t (c1 + 1) c2 0 * chNumAt t (p + 1) c1 0
+
+// The entry (S or L) after the function name.
+chEntry t !e !n = strslice t (chSkipSp t e n) (chSkipSp t e n + 1)
+chSkipSp t !i !n = if (i >= n) n (if (strat i t == ' ') (chSkipSp t (i + 1) n) i)
+
+chFunc !mode t !p !e !n !copied st pieces entry =
+  let rw = (if (mode == 0) (chPackTok t p e st entry) (chUnpackTok t p e st entry)) in
+  case rw (ChRw text st2 -> chScan mode t e n e 0 False st2 (ChCons text (ChCons (strslice t copied p) pieces)))
+
+chStCtx st = case st (ChSt c l m ch -> c)
+chStLast st = case st (ChSt c l m ch -> l)
+chStMemo st = case st (ChSt c l m ch -> m)
+chStChosen st = case st (ChSt c l m ch -> ch)
+
+// packH: `name:address`.
+chPackTok t !p !e st entry = chPackTok2 t p e st entry (chFind t ':' p e)
+chPackTok2 t !p !e st entry !c =
+  if (c >= e) (ChRw (strslice t p e) st)
+  (chPackTok3 (strslice t p c) (chNumAt t (c + 1) e 0) st entry)
+chPackTok3 name !a st entry =
+  let key = strappend name (strappend " " entry) in
+  if (chSGet (chStLast st) key (0 - 1) == a) (ChRw name st)
+  (chPackTok4 name a st key (chHashMemo (chStCtx st) (chStMemo st) a))
+chPackTok4 name !a st key hx =
+  ChRw (strappend name (strappend "#" hx))
+       (ChSt (chStCtx st) (chSPut (chStLast st) key a) (chIPut (chStMemo st) a hx) (chStChosen st))
+
+// unpackH: `name#hash` or `name`.
+chUnpackTok t !p !e st entry = chUnpackTok2 t p e st entry (chFind t '#' p e)
+chUnpackTok2 t !p !e st entry !h =
+  if (h >= e) (chBare (strslice t p e) st entry)
+  (chHashed (strslice t p h) (strslice t (h + 1) e) st entry (lookup (strappend "@meta:faddrs:" (strslice t p h))))
+
+chBare name st entry = chBare2 name st (chSGet (chStChosen st) (strappend name (strappend " " entry)) (0 - 1))
+chBare2 name st !a = if (a < 0) (ChRw name st) (ChRw (strappend name (strappend ":" (chNum a))) st)
+
+// The versions (all entries with that name, in load order): from new to old.
+chHashed name hx st entry cands =
+  if (strlen cands == 0) (ChRw name st)
+  (chTry name hx st (strappend name (strappend " " entry)) cands (strlen cands - 1))
+chTry name hx st key cands !k =
+  if (k < 0) (error (strappend "unpack: function " (strappend name " differs from when this value was packed (other code)")))
+  (chTryAt name hx st key cands k (chU (get k cands)))
+chTryAt name hx st key cands !k !a = chTryHx name hx st key cands k a (chHashMemo (chStCtx st) (chStMemo st) a)
+chTryHx name hx st key cands !k !a h2 =
+  let st2 = ChSt (chStCtx st) (chStLast st) (chIPut (chStMemo st) a h2) (chStChosen st) in
+  if (chStrEq hx h2) (ChRw (strappend name (strappend ":" (chNum a))) (ChSt (chStCtx st2) (chStLast st2) (chStMemo st2) (chSPut (chStChosen st2) key a)))
+  (chTry name hx st2 key cands (k - 1))
+
+// Join strings, two by two each time (no quadratic copying).
+chJoin xs = case xs (ChNil -> "") (ChCons x r -> chJoin1 x r)
+chJoin1 x r = case r (ChNil -> x) (ChCons y s -> chJoin (chPairs (ChCons x r)))
+chPairs xs = case xs (ChNil -> ChNil) (ChCons a r -> chPairs1 a r)
+chPairs1 a r = case r (ChNil -> ChCons a ChNil) (ChCons b s -> ChCons (strappend a b) (chPairs s))
+
+// === BEGIN GEGENEREERD door vm/generate.cfp uit vm/instructions.tab: niet met de hand bewerken (bash vm/generate.sh) ===
+// The opcodes and the subcodes of _AUX.
+chOp_BIPUSH = 0
+chOp_IADD = 1
+chOp_ISUB = 2
+chOp_IMULT = 3
+chOp_IDIV = 4
+chOp_IMOD = 5
+chOp_IFLTLV = 6
+chOp_IFEQ = 7
+chOp_IFNEQ = 8
+chOp_IFLT = 9
+chOp_IFLE = 10
+chOp_IFCMP = 11
+chOp_CALL = 12
+chOp_IRETURN = 13
+chOp_IRETURN_CONST = 14
+chOp_INC = 15
+chOp_DEC = 16
+chOp_DUP = 17
+chOp_PRINT = 18
+chOp_LOAD = 19
+chOp_STORE = 20
+chOp_LOADADD = 21
+chOp_SWAP = 22
+chOp_UPDSP = 23
+chOp_STOP = 24
+chOp_CREATE = 25
+chOp_PUSHFUNCNR = 26
+chOp_JMPT_LV = 27
+chOp_LOAD_FORCE = 28
+chOp_UPDATE = 29
+chOp_LOAD_EVAL = 30
+chOp_EVAL = 31
+chOp_BOX = 32
+chOp_CCREATE = 33
+chOp_DEBUG = 34
+chOp_JMP = 35
+chOp_TAILCALL = 36
+chOp_JMPT = 37
+chOp_ARRAY_CREATE_STATIC = 38
+chOp_ARRAY_CREATE_DYNAMIC = 39
+chOp_ARRAY_GET = 40
+chOp_ARRAY_SET = 41
+chOp_ARRAY_SIZE = 42
+chOp_CCREATE_RETURN = 43
+chOp_LOAD_TAILCALL = 44
+chOp_EVAL_LOCAL = 45
+chOp_FDIV = 46
+chOp_FLOATOP = 47
+chOp_LOAD2 = 48
+chOp_PUSHC = 49
+chOp__AUX = 50
+chOp_FORCE = 51
+chOp_EVALAP = 52
+chAux_IsValue = 0
+chAux_GetType = 1
+chAux_NewArray = 2
+chAux_IsType = 3
+chAux_JMPTable = 4
+chAux_GetMeta = 5
+chAux_SetMeta = 6
+chAux_Apply = 7
+chAux_SetJMP = 8
+chAux_GoJMP = 9
+chAux_PopJMP = 10
+chAux_SysCall = 11
+chAux_GetTypeId = 12
+chAux_GetConstrName = 13
+chAux_GetField = 14
+chAux_MakeConstr = 15
+chAux_GetFuncName = 16
+chAux_GetFuncArity = 17
+chAux_GetFuncRemaining = 18
+chAux_ApplyDynamic = 19
+chAux_Lookup = 20
+chAux_ArrAppend = 21
+chAux_ArrSlice = 22
+chAux_ArrCopy = 23
+chAux_PushCaf = 24
+chAux_Ord = 25
+chAux_Chr = 26
+chAux_SetCaf = 27
+chAux_Pop = 28
+chAux_FuncAddr = 29
+chAux_FieldIsValue = 30
+chAux_Pack = 31
+chAux_PackMax = 32
+chAux_Unpack = 33
+chAux_MArrNew = 34
+chAux_MArrRead = 35
+chAux_MArrWrite = 36
+chAux_MArrSize = 37
+chAux_StrCmp = 38
+chAux_SetField = 39
+
+// The length of the instruction at i (opcode op); an unknown opcode or subcode is an error.
+chGLen j !i !op = if (op < 0) (chGOnbekend 0) (if (op > 52) (chGOnbekend 0) (if (op < 31) (if (op < 21) (if (op < 7) (if (op < 1) 2 (if (op < 6) 1 4)) (if (op < 15) (if (op < 14) 2 3) (if (op < 18) 1 2))) (if (op < 25) (if (op < 23) (if (op < 22) 3 1) (if (op < 24) 2 1)) (if (op < 29) (if (op < 27) 3 (chGOnbekend 0)) (if (op < 30) 1 (chGOnbekend 0))))) (if (op < 40) (if (op < 36) (if (op < 33) 1 (if (op < 34) 5 2)) (if (op < 38) (if (op < 37) 3 (2 + chW j (i + 1))) (if (op < 39) 3 2))) (if (op < 49) (if (op < 47) (if (op < 43) 1 (chGOnbekend 0)) (if (op < 48) (if (chW j (i + 1) == 26) 3 2) (chGOnbekend 0))) (if (op < 51) (if (op < 50) 2 (chGLenAux j i (chW j (i + 1)))) (if (op < 52) 1 2))))))
+chGLenAux j !i !sub = if (sub < 0) (chGOnbekend 1) (if (sub > 39) (chGOnbekend 1) (if (sub < 8) (if (sub < 4) (if (sub < 2) (if (sub < 1) 3 2) (if (sub < 3) 3 4)) (if (sub < 6) (if (sub < 5) (3 + chW j (i + 2)) 3) (if (sub < 7) 4 2))) (if (sub < 24) (if (sub < 11) (if (sub < 9) 4 2) (if (sub < 12) 3 2)) (if (sub < 27) (if (sub < 25) 3 2) (if (sub < 28) 3 2)))))
+chGOnbekend !k = if (k == 0) (error "loadcode: onbekende opcode") (error "loadcode: onbekende subcode van _AUX")
+
+// The position (from the opcode) of an operand of this kind, or 0: an address
+// (code/func), a string, a type id, a CAF, a jump (rel, or the first of rel*n).
+chGAdresPos !op sub = if (op == 50) (chGAdresPosAux sub) (if (op == 12) 1 (if (op == 26) 2 (if (op == 36) 2 0)))
+chGAdresPosAux !sub = 0
+chGStrPos !op sub = if (op == 50) (chGStrPosAux sub) (if (op == 38) 2 0)
+chGStrPosAux !sub = 0
+chGTypePos !op sub = if (op == 50) (chGTypePosAux sub) (if (op == 33) 3 0)
+chGTypePosAux !sub = 0
+chGCafPos !op sub = if (op == 50) (chGCafPosAux sub) 0
+chGCafPosAux !sub = (if (sub == 24) 2 (if (sub == 27) 2 0))
+chGRelPos !op sub = if (op == 50) (chGRelPosAux sub) (if (op == 6) 3 (if (op == 7) 1 (if (op == 8) 1 (if (op == 9) 1 (if (op == 10) 1 (if (op == 11) 1 (if (op == 35) 1 (if (op == 37) 2 0))))))))
+chGRelPosAux !sub = (if (sub == 0) 2 (if (sub == 3) 3 (if (sub == 4) 3 (if (sub == 8) 3 0))))
+// === EINDE GEGENEREERD ===

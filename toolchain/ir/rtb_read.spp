@@ -1,0 +1,235 @@
+// Binary Retag reader (RTB1 and forward-compatible RTB2) for Toolchain v2.
+// Reads directly from a packed string returned by readFile, using an MArray
+// string pool for O(1) lookups. All literals stay within 32 bits.
+module TcRtbRead
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+// Magic check: "RTB1" (82, 84, 66, 49), header length >= 6.
+isRtb s =
+  if (strlen s < 6)
+    False
+    (let !b0 = ord (strat 0 s), !b1 = ord (strat 1 s), !b2 = ord (strat 2 s), !b3 = ord (strat 3 s) in
+     (eqnum b0 82) /\ (eqnum b1 84) /\ (eqnum b2 66) /\ (eqnum b3 49))
+
+byteAt s !pos = ord (strat pos s)
+
+readU s !pos = readULoop s pos 0 1
+readULoop s !pos !acc !mult =
+  let !b = byteAt s pos in
+  if (b < 128)
+    (acc + b * mult, pos + 1)
+    (readULoop s (pos + 1) (acc + (b - 128) * mult) (mult * 128))
+
+readS s !pos = readSLoop s pos 0 1
+readSLoop s !pos !acc !mult =
+  let !b = byteAt s pos in
+  if (b < 128)
+    (if (b >= 64)
+      (acc + (b - 128) * mult, pos + 1)
+      (acc + b * mult, pos + 1))
+    (readSLoop s (pos + 1) (acc + (b - 128) * mult) (mult * 128))
+
+sliceList s !i !end = if (i >= end) Nil (Cons (strat i s) (sliceList s (i + 1) end))
+
+readPool s =
+  let !(cnt, p0) = readU s 6 in
+  fillPool s 0 cnt p0 (newMArray cnt Nil)
+
+fillPool s !i !cnt !pos arr =
+  if (i >= cnt)
+    (arr, pos)
+    (let !(ln, p1) = readU s pos in
+     fillPool s (i + 1) cnt (p1 + ln) (writeMArray arr i (sliceList s p1 (p1 + ln))))
+
+// == ADTs ====================================================================
+
+readAdts s pool !pos =
+  let !(cnt, p1) = readU s pos in
+  readAdtLoop s pool 0 cnt p1 Nil
+
+readAdtLoop s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(tid, p1) = readU s pos,
+         !(nc, p2) = readU s p1,
+         !(cs, p3) = readConsLoop s pool 0 nc p2 Nil in
+     readAdtLoop s pool (i + 1) cnt p3 (Cons (A.Adt (readMArray pool tid) cs) acc))
+
+readConsLoop s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(cid, p1) = readU s pos,
+         !(nf, p2) = readU s p1 in
+     readConsLoop s pool (i + 1) cnt (p2 + nf) (Cons (A.AdtCon (readMArray pool cid) (readStricts s p2 nf)) acc))
+
+readStricts s !pos !nf =
+  if (nf <= 0) Nil (Cons (neqnum (byteAt s pos) 0) (readStricts s (pos + 1) (nf - 1)))
+
+// == Functions ===============================================================
+
+readFuncs s pool !pos =
+  let !(cnt, p1) = readU s pos in
+  readFuncLoop s pool 0 cnt p1 Nil Nil
+
+readFuncLoop s pool !i !cnt !pos fs cafs =
+  if (i >= cnt)
+    (C.reverse fs, C.reverse cafs, pos)
+    (let !(fid, p1) = readU s pos,
+         !fl = byteAt s p1,
+         !(np, p2) = readU s (p1 + 1),
+         !(ps, p3) = readParams s pool 0 np p2 Nil,
+         !(body, p4) = readExpr s pool p3,
+         nm = readMArray pool fid,
+         cafs2 = if (neqnum (fl % 2) 0) (Cons nm cafs) cafs in
+     readFuncLoop s pool (i + 1) cnt p4 (Cons (A.Func nm ps body) fs) cafs2)
+
+readParams s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(pid, p1) = readU s pos,
+         !st = neqnum (byteAt s p1) 0 in
+     readParams s pool (i + 1) cnt (p1 + 1) (Cons (A.Param (readMArray pool pid) st) acc))
+
+// == Expressions (tags 0..16) ================================================
+
+readExpr s pool !pos =
+  let !tag = byteAt s pos, !p0 = pos + 1 in
+  readExprTag tag s pool p0
+
+readExprTag !tag s pool !p0
+  | eqnum tag 0  = let !(v, p1) = readS s p0 in (A.ENum v, p1)
+  | eqnum tag 1  = let !(sid, p1) = readU s p0 in (A.EFloat (readMArray pool sid), p1)
+  | eqnum tag 2  = let !(sid, p1) = readU s p0 in (A.EStr (readMArray pool sid), p1)
+  | eqnum tag 3  = let !(nid, p1) = readU s p0 in (identExpr (readMArray pool nid), p1)
+  | eqnum tag 4  = readIf s pool p0
+  | eqnum tag 5  = readCall 5 s pool p0
+  | eqnum tag 6  = readCall 6 s pool p0
+  | eqnum tag 7  = readCall 7 s pool p0
+  | eqnum tag 8  = readCase s pool p0
+  | eqnum tag 9  = readLet s pool p0
+  | eqnum tag 10 = (A.ENoMatch, p0)
+  | eqnum tag 11 = let !(inn, p1) = readExpr s pool p0 in (A.ELazy inn, p1)
+  | eqnum tag 12 = let !(inn, p1) = readExpr s pool p0 in (A.EThunk inn, p1)
+  | eqnum tag 13 = let !(inn, p1) = readExpr s pool p0 in (A.EClosure inn, p1)
+  | eqnum tag 14 = let !(inn, p1) = readExpr s pool p0 in (A.EEval inn, p1)
+  | eqnum tag 15 = let !(a, p1) = readExpr s pool p0, !(b, p2) = readExpr s pool p1 in (A.ETry a b, p2)
+  | eqnum tag 16 = let !(a, p1) = readExpr s pool p0, !(b, p2) = readExpr s pool p1 in (A.EThrow a b, p2)
+  | eqnum tag 17 = let !(a, p1) = readExpr s pool p0, !(b, p2) = readExpr s pool p1 in (A.ESeq a b, p2)
+  | otherwise    = error "rtbRead: unknown expression tag\n"
+
+// 0-arity syscall names parse as App name Nil (matches parser.cfp / retag_parse.cfp).
+identExpr nm =
+  if (C.charsEq nm ['readLine']) (A.EApp nm Nil) (A.EVar nm)
+
+readIf s pool !pos =
+  let !(c, p1) = readExpr s pool pos,
+      !(t, p2) = readExpr s pool p1,
+      !(e, p3) = readExpr s pool p2 in
+  (A.EIf c t e, p3)
+
+readCall !tag s pool !pos =
+  let !(nid, p1) = readU s pos,
+      !(na, p2) = readU s p1,
+      !(es, p3) = readExprs s pool 0 na p2 Nil,
+      nm = readMArray pool nid in
+  if (eqnum tag 5)
+    (A.EApp nm es, p3)
+    (if (eqnum tag 6)
+      (if (T.charsEq nm ['<#>'])
+        (case es (Cons a (Cons b Nil) -> (A.ESeq a b, p3)) (_ -> (A.EPrim nm es, p3)))
+        (A.EPrim nm es, p3))
+      (A.ECt nm es, p3))
+
+readExprs s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(e, p1) = readExpr s pool pos in readExprs s pool (i + 1) cnt p1 (Cons e acc))
+
+readCase s pool !pos =
+  let !(sc, p1) = readExpr s pool pos,
+      !(nb, p2) = readU s p1,
+      !(bs, p3) = readBranches s pool 0 nb p2 Nil in
+  (A.ECase sc bs, p3)
+
+readBranches s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(cid, p1) = readU s pos,
+         !(nv, p2) = readU s p1,
+         !(vs, p3) = readNames s pool 0 nv p2 Nil,
+         !(bb, p4) = readExpr s pool p3 in
+     readBranches s pool (i + 1) cnt p4 (Cons (A.CaseBranch (readMArray pool cid) vs bb) acc))
+
+readNames s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(nid, p1) = readU s pos in readNames s pool (i + 1) cnt p1 (Cons (readMArray pool nid) acc))
+
+readLet s pool !pos =
+  let !(nb, p1) = readU s pos,
+      !(bs, p2) = readBinds s pool 0 nb p1 Nil,
+      !(body, p3) = readExpr s pool p2 in
+  (A.ELet bs body, p3)
+
+readBinds s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(bid, p1) = readU s pos,
+         !st = neqnum (byteAt s p1) 0,
+         !(rhs, p2) = readExpr s pool (p1 + 1) in
+     readBinds s pool (i + 1) cnt p2 (Cons (A.LetBind (readMArray pool bid) st rhs) acc))
+
+// == Optional RTB2 trailing sections =========================================
+
+readExtArities s pool !pos !total =
+  if (pos >= total)
+    (Nil, pos)
+    (let !(cnt, p1) = readU s pos in readExtLoop s pool 0 cnt p1 Nil)
+
+readExtLoop s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(nid, p1) = readU s pos,
+         !(ar, p2) = readU s p1 in
+     readExtLoop s pool (i + 1) cnt p2 (Cons (readMArray pool nid, ar) acc))
+
+readKindHints s pool !pos !total =
+  if (pos >= total)
+    (Nil, pos)
+    (let !(cnt, p1) = readU s pos in readKindLoop s pool 0 cnt p1 Nil)
+
+readKindLoop s pool !i !cnt !pos acc =
+  if (i >= cnt)
+    (C.reverse acc, pos)
+    (let !(nid, p1) = readU s pos,
+         !k = byteAt s p1 in
+     readKindLoop s pool (i + 1) cnt (p1 + 1) (Cons (readMArray pool nid, decodeHint k) acc))
+
+decodeHint !k
+  | eqnum k 1 = A.KhInt
+  | eqnum k 2 = A.KhFloat
+  | eqnum k 3 = A.KhNonPtr
+  | otherwise = A.KhUnknown
+
+// == Public entrypoint =======================================================
+
+parseRtb s =
+  if (isRtb s)
+    (let !ver = byteAt s 4,
+         !total = strlen s in
+     if (eqnum ver 1 \/ eqnum ver 2)
+       (let !(pool, p1) = readPool s,
+            !(adts, p2) = readAdts s pool p1,
+            !(fs, cafs, p3) = readFuncs s pool p2 in
+        if (eqnum ver 1)
+          (A.RetagProg fs adts cafs Nil Nil)
+          (let !(eas, p4) = readExtArities s pool p3 total,
+               !(khs, _) = readKindHints s pool p4 total in
+           A.RetagProg fs adts cafs eas khs))
+       (error "rtbRead: unsupported RTB version\n"))
+    (error "rtbRead: missing RTB1 header\n")

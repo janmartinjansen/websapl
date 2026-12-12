@@ -1,0 +1,13 @@
+// haskell_lite/tokens.spp -- reads a path from stdin and prints the tokens
+// of that file (see show_tokens.spp; to compare with oracle/tokens.sh).
+//   ./compile-spp haskell_lite/tokens.spp
+//   echo X.hs | ./runfast haskell_lite/tokens.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/show_tokens.spp" as T
+
+::list = Nil | Cons !x xs
+
+printAll [] = 0
+printAll (t : rest) = printString (T.showTok t) <#> printString "\n" <#> printAll rest
+
+start = printAll (Lx.lexText (readFile readLine))

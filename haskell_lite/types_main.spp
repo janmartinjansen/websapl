@@ -1,0 +1,25 @@
+// haskell_lite/types_main.spp -- reads a path (and optionally "sigs") from
+// stdin and checks the types of that Haskell lite file (types.spp, with the
+// Prelude types from hprelude_types.hs). Prints "name :: type" per function,
+// or with "sigs" the module with the inferred types as signatures (for
+// test_types.sh).
+//   ./compile-spp haskell_lite/types_main.spp
+//   echo X.hs | ./runfast haskell_lite/types_main.jmvm
+//   printf 'X.hs\nsigs\n' | ./runfast haskell_lite/types_main.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/fixity.spp" as F
+import "haskell_lite/types.spp" as Ty
+import "haskell_lite/desugar.spp" as O
+import "haskell_lite/pretty.spp" as D
+
+readModule path = F.fixModule (P.parseModule (Ly.layout (Lx.lexText (readFile path))))
+// The Prelude counts its lines from 1000000 (other positions than the program's).
+readPrelude path = F.fixModule (P.parseModule (Ly.layout (Lx.lexTextFrom (readFile path) 1000000)))
+decls (P.Module nm exps ds) = ds
+
+start = let m = readModule readLine, mode = readLine, pre = decls (readPrelude "haskell_lite/hprelude_types.hs") in
+  let !(pre2, prog2, recs) = O.desugar pre (decls m) in
+  let !(env, st) = Ty.tiProgram pre2 prog2 in
+  if (mode == "sigs") (printString (D.printModule (Ty.sigModule env st m))) (printString (Ty.typeLines env st (decls m)))

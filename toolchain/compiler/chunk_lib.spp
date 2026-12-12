@@ -1,0 +1,50 @@
+// In-process chunk compilation for Toolchain v2.
+//
+// The same steps as `core --target=chunk-jvb` with external defs and typedefs
+// (core_lib.runModuleCfp), for a caller that keeps the interface of earlier
+// units in memory, such as the REPL in Sapl: the external functions and ADTs
+// are passed already parsed (readDefs/readTypedefs below), and the chunk comes
+// back as bytes instead of a file. Strictness inference is on, as in the
+// default route. Not part of the four v2 programs (no seed change).
+module TcChunkLib
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/vm_codegen.spp" as VC
+import "toolchain/compiler/vm_jvb.spp" as VJ
+import "toolchain/compiler/core_parse.spp" as CP
+import "toolchain/compiler/core_passes.spp" as PS
+
+boolNot True = False
+boolNot False = True
+
+// The interface of a unit: its defs file (functions, arity, strictness) and
+// the ADT declarations in a .cfp file.
+readDefs paths = CP.readDefsFiles paths
+
+readTypedefs paths = CP.readTypedefsFiles paths
+
+// The name of an external function (a char list).
+funcName f = R.funcName f
+
+// Compile the .cfp at inPath as a chunk against extFuncs/extAdts, with the
+// CAFs of earlier units in extCafsLine (space-separated; the unit's own CAFs
+// are left out). Writes the unit's defs to defsOut and returns the .jvb bytes.
+chunkBytes defsOut inPath extFuncs extAdts extCafsLine =
+  case (CP.parseCfpProgram inPath)
+    (R.RetagProg fs0 ownAdts cafs0 _ _ ->
+      let allAdts = C.append ownAdts extAdts,
+          ownFs = CP.reresolveWithExt fs0 extFuncs allAdts,
+          extClashes = CP.extBuiltinClashes (C.map R.funcName extFuncs),
+          cafs1 = C.map (CP.sbName extClashes C.cmEmpty) cafs0,
+          knownTop = C.cmSetAll (C.append (C.map R.funcName ownFs) (C.map R.funcName extFuncs)) C.cmEmpty,
+          !chk1 = PS.checkNoDuplicateNames ownFs,
+          !chk2 = PS.checkNoUnknownNames knownTop ownFs,
+          fs4 = PS.transformWithExt True ownFs extFuncs allAdts,
+          ownCafSet = C.cmSetAll cafs1 C.cmEmpty,
+          rawExtCafs = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.charsTrim (T.strToChars extCafsLine))),
+          extCafs = C.filter (\c -> boolNot (C.cmHas c ownCafSet)) rawExtCafs,
+          !bytes = VJ.emitJvbBytes (VC.compileChunkToVm (R.RetagProg fs4 ownAdts cafs1 Nil Nil) extFuncs extAdts extCafs) in
+      writeFile defsOut (CP.formatDefs (PS.mainOnlyExt True ownFs extFuncs allAdts)) <#> bytes)
+

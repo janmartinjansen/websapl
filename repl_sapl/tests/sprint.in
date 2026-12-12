@@ -1,0 +1,10 @@
+:def from n = Cons n (from (n + 1))
+:def sieve xs = case xs (Cons p r -> Cons p (sieve [x | x <- r, x % p != 0]))
+:def primes =: sieve (from 2)
+:sprint primes
+:def nth n xs = if (n == 0) (case xs (Cons x r -> x)) (nth (n - 1) (case xs (Cons x r -> r)))
+nth 5 primes
+:sprint primes
+[1, 2, 3]
+:sprint res1
+:sprint nth

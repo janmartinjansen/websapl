@@ -1,0 +1,120 @@
+//%% [markdown]
+// # Interactive Haskell cells
+//
+// `interactive model0 update view` makes a cell with its own model, as in
+// Elm. `view model` gives what you see (a picture, table, text or form); a
+// click in the output or a key (click in the output first, so it has the
+// focus) is an `Event`, and `update event model` gives the next model.
+// `animated ms model0 update view` also gives a `Tick` every `ms`
+// milliseconds.
+//
+//     data Event = Click Double Double | Key String | Tick Int | Input String String
+//
+// The model stays in the session, not in the file: running the cell again
+// starts at `model0`.
+//%% [markdown]
+// ## The sieve of Eratosthenes, step by step
+//
+// Each click (or key) finds the next prime `p` (green) and crosses out its
+// multiples (grey).
+//%% [hs]
+// data Sieve = Sieve Int [Int]
+//
+// limit, columns :: Int
+// limit = 60
+// columns = 10
+//
+// sieveStep :: Event -> Sieve -> Sieve
+// sieveStep (Click _ _) s = next s
+// sieveStep (Key _) s = next s
+// sieveStep _ s = s
+//
+// next :: Sieve -> Sieve
+// next (Sieve p out) = case [m | m <- [p + 1 .. limit], m `notElem` out] of
+//   [] -> Sieve p out
+//   (q : _) -> Sieve q (out ++ [q * q, q * q + q .. limit])
+//
+// sieveView :: Sieve -> Display
+// sieveView s = picture (concatMap (square s) [2 .. limit])
+//
+// square :: Sieve -> Int -> [GShape]
+// square (Sieve p out) m = [disc colour (x, y) 0.08, textAt black (x - 0.05, y - 0.03) (show m)]
+//   where k = m - 2
+//         x = fromIntegral (k `mod` columns) * 0.19 - 0.88
+//         y = 0.8 - fromIntegral (k `div` columns) * 0.3
+//         colour | m `elem` out = darkGray
+//                | m <= p = brightGreen
+//                | otherwise = white
+//%% [hs]
+// interactive (Sieve 1 []) sieveStep sieveView
+//%% [markdown]
+// ## A bouncing ball
+//
+// A `Tick` every 40 ms: the ball moves and bounces off the edges. A click
+// puts the ball there; a key reverses its direction.
+//%% [hs]
+// data Ball = Ball { bx :: Double, by :: Double, vx :: Double, vy :: Double }
+//
+// ballStep :: Event -> Ball -> Ball
+// ballStep (Tick _) b = move b
+// ballStep (Click x y) b = b { bx = x, by = y }
+// ballStep (Key _) b = b { vx = negate (vx b), vy = negate (vy b) }
+// ballStep _ b = b
+//
+// move :: Ball -> Ball
+// move (Ball x y dx dy) = Ball (x + dx') (y + dy') dx' dy'
+//   where dx' = if abs (x + dx) > 0.9 then negate dx else dx
+//         dy' = if abs (y + dy) > 0.9 then negate dy else dy
+//
+// ballView :: Ball -> Display
+// ballView b = picture [rect lightGray (-0.95, -0.95) (0.95, 0.95), disc brightRed (bx b, by b) 0.06]
+//%% [hs]
+// animated 40 (Ball 0.0 0.0 0.031 0.022) ballStep ballView
+//%% [markdown]
+// ## A form in an interactive cell
+//
+// `form` shows named fields; a change is an `Input name value` for
+// `update`. A slider (`slider low high value`) and a choice (`choice options
+// value`) give `Input "" value`. The figure turns with the clock; change the
+// settings while it runs.
+//%% [hs]
+// data Figure = Figure { fx :: Int, fy :: Int, colour :: String, dots :: Bool, phase :: Double }
+//
+// figStep :: Event -> Figure -> Figure
+// figStep (Input "fx" v) f = f { fx = read v }
+// figStep (Input "fy" v) f = f { fy = read v }
+// figStep (Input "colour" v) f = f { colour = v }
+// figStep (Input "dots" v) f = f { dots = v == "True" }
+// figStep (Tick _) f = f { phase = phase f + 0.04 }
+// figStep _ f = f
+//
+// figView :: Figure -> Display
+// figView f = column [settings, picture (lissajous f)]
+//   where settings = form [("fx", IntField (fx f)), ("fy", IntField (fy f)),
+//                          ("colour", ChoiceField ["red", "green", "blue"] (colour f)), ("dots", BoolField (dots f))]
+//
+// lissajous :: Figure -> [GShape]
+// lissajous f
+//   | dots f = [disc c p 0.012 | p <- pts]
+//   | otherwise = [line c pts]
+//   where pts = [(0.9 * sin (fromIntegral (fx f) * t + phase f), 0.9 * sin (fromIntegral (fy f) * t)) | k <- [0 .. 200], let t = fromIntegral k * 0.0315]
+//         c = case colour f of
+//               "red" -> brightRed
+//               "green" -> brightGreen
+//               _ -> brightBlue
+//%% [hs]
+// animated 40 (Figure 3 2 "blue" False 0.0) figStep figView
+//%% [markdown]
+// ## A slider
+//
+// A count of stars: the slider sets it, a click adds one.
+//%% [hs]
+// starStep :: Event -> Int -> Int
+// starStep (Input _ v) _ = read v
+// starStep (Click _ _) n = min 20 (n + 1)
+// starStep _ n = n
+//
+// starView :: Int -> Display
+// starView n = column [slider 0 20 n, text (replicate n '*')]
+//%% [hs]
+// interactive 5 starStep starView

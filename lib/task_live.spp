@@ -1,0 +1,250 @@
+// lib/task_live.spp -- live code in running tasks: a first experiment (9 December 2026).
+// Design note: docs/2026-12-09_live_code_applications.md (§4).
+//
+// Two things the kernel (lib/task.spp) did not have:
+//
+// 1. Start a workflow by name, with the code as it is *now*. A running
+//    pool of launchers (`console`) can start a workflow whose definition
+//    was written after the pool started (in a later notebook cell, a later
+//    REPL line): the name is only bound when Start is pressed.
+// 2. A running workflow keeps the code it started with (the function value
+//    it holds, and after pack/unpack the version with the same code hash,
+//    lib/codehash.spp), until someone presses Upgrade: then the newest
+//    definition continues from the current state, through its migration.
+//
+// A live workflow is a definition
+//   name x = Live.Workflow initial stage migrate
+// x is not used: it makes the definition a function, so that it can be
+// found by name (a definition without arguments cannot be).
+//   initial :: s              the state at the start
+//   stage   :: s -> Task s    the task for a state; its stable value is the
+//                             next state (a final stage is never stable)
+//   migrate :: s -> s         from the state of the previous version
+//
+// The state between stages is plain data, so moving to new code is moving
+// that data: the stage that was running is started again on the new code
+// (input typed in it is lost).
+//
+// Types at the boundary (12 December 2026): the console starts a name only
+// if its type, in the session, is `t -> Live__Workflow` (t a type variable
+// or Num, so that calling it with 0 is safe). The session (the REPL in Sapl
+// and its notebook mode) keeps its types as a function in the program,
+// `sessionTypes_ x = "<name :: type>\n..."`, compiled again after every
+// change (repl_sapl/mini_repl.spp, typesChunk). Typing the name of another
+// function (`prio`) therefore gives no Start, and a redefinition that is no
+// longer a workflow gives no Upgrade. Upgrade also needs the same state type:
+// the newest `initial` must have the typeId of the current state (a
+// redefined ADT is a new type, and migrate cannot convert between them yet).
+// Outside a session (a compiled program) there is no table, and nothing
+// starts.
+//
+// Laziness and live code: a name must be bound when the workflow starts or
+// upgrades, not when something later happens to evaluate it. `launch` and
+// `upgrade` therefore bind the function and its hash with strict lets.
+//
+//   import "lib/task_live.spp" as Live
+//   Live.console                -- a pool of launchers
+//   Live.launch "incident"      -- one workflow, newest code
+module Live
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+import "lib/task.spp" as K
+import "lib/codehash.spp" as CH
+
+::list = Nil | Cons !x xs
+
+::Workflow = Workflow initial stage migrate
+
+// What ends a round of `running`: the stage finished with the next state,
+// or Upgrade was pressed.
+::Round = Next s | Upgrade
+
+// == Code by name ===============================================================
+
+// The entries of the function with this name, in load order (the newest
+// last); empty when there is none.
+versions name = lookup (T.append "@meta:faddrs:" name)
+
+exists name = strlen (versions name) > 0
+
+newestAddr name = let c = versions name in CH.chU (get (strlen c - 1) c)
+
+// The hash of the newest code with this name (16 hex, lib/codehash.spp).
+codeHash name = hashAt (newestAddr name)
+
+// == A cache of code hashes =====================================================
+//
+// (12 December 2026.) A hash walks all the code a function reaches (under
+// 10 ms natively), and once newer code exists every outdated instance needs
+// the newest hash on every render, several times (the kernel evaluates
+// button guards in `actions`, `fails` and `actionFor`). The code at an
+// address never changes (a redefinition is loaded at a new address, and the
+// old code keeps calling the old versions), so a hash per address can be
+// kept for the whole process. The cache is a CAF whose one field is changed
+// in place with setField; it holds one entry per address that was hashed
+// (a few per redefinition).
+::HashCache = HashCache entries
+
+::HashEntries = HENil | HECons !addr hash rest
+
+hashCache =: HashCache HENil
+
+hashAt !a = cacheFind a (cacheEntries hashCache)
+
+cacheEntries c = case c (HashCache es -> es)
+
+cacheFind !a es =
+  case es
+    (HENil -> cacheAdd a)
+    (HECons b h rest -> if (a == b) h (cacheFind a rest))
+
+// The old list is read (strictly) before the field changes: a lazy
+// `cacheEntries hashCache` in the new entry would be evaluated after
+// setField and see the new list, a cycle.
+cacheAdd !a =
+  let !es = cacheEntries hashCache,
+      !h = CH.hashAt a in
+  setField hashCache 0 (HECons a h es) <#> h
+
+// The newest function with this name (unpack binds a bare name to the newest
+// version).
+newest name = unpack (T.concat ["P ", name, " S 0"])
+
+// Is the code with this name now different from f, the version a workflow
+// runs (hash h)? Comparing addresses first (cheap; a hash walks all the code
+// the function reaches): running an unchanged cell again gives a new address
+// with the same hash. funcAddr f is the address in this process, also after
+// pack/unpack in another one.
+changed name f h = if (newestAddr name == funcAddr f) False (T.equal h (codeHash name) == False)
+
+// == Types at the boundary ======================================================
+
+typesName = "sessionTypes_"
+
+// The session's types: lines `name :: type` ("" outside a session).
+sessionTypes x = if (exists typesName) (applyTo (newest typesName) 0) ""
+
+applyTo f x = f x
+
+// The type of the newest definition with this name ("" if unknown).
+typeOf name = typeIn (T.append name " :: ") (T.lines (sessionTypes 0))
+
+typeIn pre ls =
+  case ls
+    (Nil -> "")
+    (Cons l rest -> if (T.startsWith pre l) (T.drop (T.length pre) l) (typeIn pre rest))
+
+// `t -> Live__Workflow`, t one word (a type variable or Num): calling it
+// with 0 is safe.
+workflowSuffix = " -> Live__Workflow"
+
+isWorkflowType t =
+  T.endsWith workflowSuffix t /\ argOk (T.take (T.length t - T.length workflowSuffix) t)
+
+argOk a = (T.isEmpty a == False) /\ (T.contains " " a == False) /\ (T.contains "(" a == False)
+
+// Can the newest definition with this name be started as a workflow?
+isWorkflow name = exists name /\ isWorkflowType (typeOf name)
+
+// The same check at run time, after the call: is it a Workflow value?
+isWorkflowValue v = typeId v == typeId (Workflow 0 0 0)
+
+// == A function bound late, by name and type ===================================
+//
+// (12 December 2026, docs/2026-12-09_live_code_applications.md §6.) Not only
+// workflows: any function can be looked up by name when it is needed, if the
+// session gives it the expected type (as printed, e.g. "Track -> Bool").
+// A monitor binds its rule this way at every new version of its share, so
+// the rule can be changed while the monitor runs, and every action can
+// record the hash of the rule that caused it.
+::Bound = Bound f !hash | Unbound !reason
+
+bind name ty =
+  if (exists name == False) (Unbound (T.append name " is not defined"))
+  (if (T.equal (typeOf name) ty) (bindNow name)
+  (Unbound (T.concat [name, " :: ", typeOf name, ", expected ", ty])))
+
+bindNow name =
+  let !h = codeHash name,
+      !f = newest name in
+  Bound f h
+
+// Does the newest version of this workflow take state s (the same type)?
+sameState name s = case (applyTo (newest name) 0) (Workflow s0 st mig -> typeId s0 == typeId s)
+
+// == Running a workflow =========================================================
+
+// A workflow by name, with the newest code, from its initial state.
+launch name =
+  let !h = codeHash name,
+      !f = newest name,
+      !v = f 0 in
+  if (isWorkflowValue v) (case v (Workflow s0 st mig -> running name f h st s0))
+  (K.view "Error" (T.append name " is not a workflow"))
+
+// The newest code, from state s of an older version (through its migration).
+upgrade name s =
+  let !h = codeHash name,
+      !f = newest name,
+      !v = f 0 in
+  case v (Workflow s0 st mig -> running name f h st (mig s))
+
+// One round: the stage for s next to the code line with its Upgrade button.
+// f is the workflow function this instance runs (it stays bound to that
+// version), h the hash of its code.
+running name f h st s =
+  K.stepWith (K.anyOf [K.transform Next (st s), codeLine name f h s])
+             [K.OnValue K.isStable (after name f h st s)]
+
+after name f h st s r =
+  case r
+    (Next s2 -> running name f h st s2)
+    (Upgrade -> upgrade name s)
+
+upgradeLabel = "Upgrade"
+
+// Which code runs, and the button to move to newer code: enabled when there
+// is newer code that is still a workflow with the same state type. The text
+// is made on every render, so it says why not.
+codeLine name f h s =
+  K.stepWith (K.viewWith "Code" (\x -> codeText name f h s) 0)
+             [K.OnAction upgradeLabel (\w -> isYes (canUpgrade name f h s)) (\x -> K.done Upgrade)]
+
+::Check = Yes | Same | NotWorkflow | OtherState
+
+isYes c = case c (Yes -> True) (_ -> False)
+
+canUpgrade name f h s =
+  if (changed name f h == False) Same
+  (if (isWorkflow name == False) NotWorkflow
+  (if (sameState name s == False) OtherState Yes))
+
+codeText name f h s = T.append (T.concat [name, " @ ", T.take 8 h]) (checkText (canUpgrade name f h s))
+
+checkText c =
+  case c
+    (Same -> "")
+    (Yes -> " (newer code)")
+    (NotWorkflow -> " (newer code is not a workflow)")
+    (OtherState -> " (newer code has another state type)")
+
+// == The console: start workflows by name ======================================
+
+startLabel = "Start"
+
+// A launcher: type the name of a workflow, then Start (enabled when the
+// session's type of that name is a workflow). The continuation does not launch yet: the kernel evaluates a
+// button's continuation to see whether it fails (K3) on every render, and
+// launch computes a code hash and runs the first stage. The step below
+// launches as soon as it is numbered, so only when Start is pressed.
+launcher =
+  K.stepWith (K.editAs "Workflow" Sh.TStr "")
+             [K.OnAction startLabel canStart starting]
+
+starting name = K.stepWith (K.done name) [K.OnValue K.hasValue launch]
+
+canStart w = K.hasValue w /\ isWorkflow (K.valueGet w)
+
+// A pool of launchers: Add gives a new one.
+console = K.pool launcher

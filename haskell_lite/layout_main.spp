@@ -1,0 +1,9 @@
+// haskell_lite/layout_main.spp -- reads a path from stdin and prints the
+// source with explicit { ; } (lexer + layout; see show_tokens.spp, render).
+//   ./compile-spp haskell_lite/layout_main.spp
+//   echo X.hs | ./runfast haskell_lite/layout_main.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/show_tokens.spp" as T
+
+start = printString (T.render (Ly.layout (Lx.lexText (readFile readLine))))

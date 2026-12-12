@@ -1,0 +1,15 @@
+:def xs =: [1..3000000]
+:def len l = case l (Nil -> 0) (Cons y ys -> 1 + len ys)
+len xs
+:def total !a l = case l (Nil -> a) (Cons y ys -> total (a + y) ys)
+total 0 xs
+:def ::Tree = Leaf | Node l x r
+:def build n = if (n == 0) Leaf (Node (build (n - 1)) n (build (n - 1)))
+:def tree =: build 18
+:def size b = case b (Leaf -> 0) (Node l x r -> size l + 1 + size r)
+size tree
+:def len l = 42
+len xs
+total 0 xs
+size tree
+Node Leaf 3 Leaf

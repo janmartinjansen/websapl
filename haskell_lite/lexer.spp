@@ -1,0 +1,372 @@
+// haskell_lite/lexer.spp -- the lexer of the Haskell lite front end
+// (H0, step 1; docs/2026-11-04_haskell_lite_frontend_plan.md).
+//
+// Text (a packed string, e.g. from readFile) -> tokens with line and column,
+// like MicroHs.Lex.lex: identifiers (also qualified, and operators), special
+// characters, numbers, fractions, strings and characters, and the layout
+// markers of the Haskell report §10.3: TBrace ({n}) after let, where, do, of
+// (and at the start when there is no `module`) and TIndent (<n>) before the
+// first token of a line. The oracle is MicroHs itself (oracle/Tokens.hs);
+// show_tokens.spp prints tokens in that format.
+//
+// Not supported (on purpose, Haskell lite): MagicHash literals (1#), unboxed
+// tuples (#, #), s"..." strings, MultiWayIf, LambdaCase, pragmas (they
+// become comments), Unicode operators. A column counts characters (UTF-8),
+// not bytes.
+module Lexer
+
+::list = Nil | Cons !x xs
+
+// q: the qualification ("" or "M.N."), name: the name; text: one character.
+// TInt has the value as decimal text (a literal can be larger than 62 bits);
+// the parser turns it into a number.
+// TStr has the code points as a list, TChr one code point.
+::Tok = TId !q !name !line !col
+      | TSpec !ch !line !col
+      | TInt !v !line !col
+      | TRat !digits !exp !line !col
+      | TStr !cps !line !col
+      | TChr !cp !line !col
+      | TBrace !line !col
+      | TIndent !line !col
+      | TEnd !line !col
+      | TErr !msg !line !col
+
+// The whole text. State of the loop: position i, line l, column c, ind (1 =
+// a new line is open: the next token gets a TIndent) and br (0 nothing, 1 a
+// TBrace belongs before the next token, 2 the start: a TBrace unless the
+// first token is `module` or `{`).
+lexText s = lx s (strlen s) 0 1 1 0 2
+// With first line l0 (the Prelude counts from 1000000, so that its positions
+// do not clash with those of the program).
+lexTextFrom s l0 = lx s (strlen s) 0 l0 1 0 2
+
+lx s !n !i !l !c !ind !br =
+  if (i >= n) (out (TEnd l c) ind br Nil)
+     (lxc s n i l c ind br (strat i s) (if (i + 1 < n) (strat (i + 1) s) 0))
+
+lxc s !n !i !l !c !ind !br ch nx
+  | ch == ' ' = lx s n (i + 1) l (c + 1) ind br
+  | ch == '\n' = lx s n (i + 1) (l + 1) 1 1 br
+  | ch == 13 = lx s n (i + 1) l c ind br
+  | ch == '\t' = lx s n (i + 1) l (((c - 1) / 8 + 1) * 8 + 1) ind br
+  | ch == '{' /\ nx == '-' = nested s n (i + 2) l (c + 2) 1 ind br
+  | ch == '-' /\ nx == '-' /\ isComment s n i = skipLine s n i l c ind br
+  | isLower_ ch = lowerIdent s n i l c ind br
+  | isUpper ch = upperIdent s n i i l c ind br
+  | isDigit ch = number s n i l c ind br
+  | ch == '.' /\ isLower_ nx = out (TSpec '.' l c) ind br (lx s n (i + 1) l (c + 1) 0 0)
+  | ch == '!' /\ nx == ' ' = out (TId "" "!" l c) ind br (lx s n (i + 2) l (c + 2) 0 0)
+  | ch == '!' /\ (nx == ',' \/ nx == ')') = out (TId "" "!" l c) ind br (lx s n (i + 1) l (c + 1) 0 0)
+  | isSpecSing ch /\ not (isOperChar nx) = out (TSpec ch l c) ind br (lx s n (i + 1) l (c + 1) 0 0)
+  | isOperChar ch = operator s n i l c ind br
+  | isSpec ch = out (TSpec ch l c) ind br (lx s n (i + 1) l (c + 1) 0 0)
+  | ch == '"' = stringLit s n (i + 1) l c l (c + 1) Nil ind br
+  | ch == 39 = charLit s n (i + 1) l c ind br
+  | otherwise = out (TErr (strappend "Unrecognized input: " (fromCodes (Cons ch Nil))) l c) ind br Nil
+
+// Emit a token with the layout markers before it (MicroHs' tIndent, tBrace
+// and lexStart).
+out t !ind !br rest
+  | br == 2 = if (isModuleOrOpen t) (indentThen t ind rest) (Cons (TBrace (tokLine t) (tokCol t)) (Cons t rest))
+  | br == 1 = if (isOpenBrace t) (indentThen t ind rest) (Cons (TBrace (tokLine t) (tokCol t)) (Cons t rest))
+  | otherwise = indentThen t ind rest
+
+indentThen t !ind rest = if (ind == 1) (Cons (TIndent (tokLine t) (tokCol t)) (Cons t rest)) (Cons t rest)
+
+isModuleOrOpen (TId q nm l c) = q == "" /\ nm == "module"
+isModuleOrOpen t = isOpenBrace t
+
+isOpenBrace (TSpec ch l c) = ch == '{'
+isOpenBrace t = False
+
+tokLine (TId q nm l c) = l
+tokLine (TSpec ch l c) = l
+tokLine (TInt v l c) = l
+tokLine (TRat a b l c) = l
+tokLine (TStr cs l c) = l
+tokLine (TChr cp l c) = l
+tokLine (TBrace l c) = l
+tokLine (TIndent l c) = l
+tokLine (TEnd l c) = l
+tokLine (TErr m l c) = l
+
+tokCol (TId q nm l c) = c
+tokCol (TSpec ch l c) = c
+tokCol (TInt v l c) = c
+tokCol (TRat a b l c) = c
+tokCol (TStr cs l c) = c
+tokCol (TChr cp l c) = c
+tokCol (TBrace l c) = c
+tokCol (TIndent l c) = c
+tokCol (TEnd l c) = c
+tokCol (TErr m l c) = c
+
+// == Comments ===================================================================
+
+// {- ... -}, nested; also {-# pragma #-}.
+nested s !n !i !l !c !d !ind !br
+  | d == 0 = lx s n i l c ind br
+  | i >= n = out (TErr "Unclosed {- comment" l c) ind br Nil
+  | otherwise = nestedc s n i l c d ind br (strat i s) (if (i + 1 < n) (strat (i + 1) s) 0)
+
+nestedc s !n !i !l !c !d !ind !br ch nx
+  | ch == '{' /\ nx == '-' = nested s n (i + 2) l (c + 2) (d + 1) ind br
+  | ch == '-' /\ nx == '}' = nested s n (i + 2) l (c + 2) (d - 1) ind br
+  | ch == '\n' = nested s n (i + 1) (l + 1) 1 d 1 br
+  | ch == '\t' = nested s n (i + 1) l (((c - 1) / 8 + 1) * 8 + 1) d ind br
+  | ch == 13 = nested s n (i + 1) l c d ind br
+  | otherwise = nested s n (i + 1) l (c + colStep ch) d ind br
+
+// `--` (two or more dashes) is a comment when no operator character follows:
+// `-->` is an operator.
+isComment s !n !i = let j = dashEnd s n i in j >= n \/ not (isOperChar (strat j s))
+dashEnd s !n !i = if (i < n /\ strat i s == '-') (dashEnd s n (i + 1)) i
+
+skipLine s !n !i !l !c !ind !br
+  | i >= n = lx s n i l c ind br
+  | strat i s == '\n' = lx s n i l c ind br
+  | otherwise = skipLine s n (i + 1) l c ind br
+
+// == Identifiers and operators ==================================================
+
+lowerIdent s !n !i !l !c ind br =
+  let j = identEnd s n (i + 1),
+      nm = strslice s i j,
+      br2 = if (isLayoutKeyword nm) 1 0
+  in out (TId "" nm l c) ind br (lx s n j l (c + (j - i)) 0 br2)
+
+// Identifier characters, with MagicHash #'s at the end (MicroHs' spanIdent).
+identEnd s !n !i = if (i < n /\ isIdentChar (strat i s)) (identEnd s n (i + 1)) (hashEnd s n i)
+hashEnd s !n !i = if (i < n /\ strat i s == '#') (hashEnd s n (i + 1)) i
+
+isLayoutKeyword nm = nm == "let" \/ nm == "where" \/ nm == "do" \/ nm == "of" \/ nm == "mdo"
+
+// A name with a capital, possibly qualified: M.N.x, M.N.+, M.N.T.
+// a: the start of the whole token (for the column).
+upperIdent s !n !a !i !l !c ind br =
+  let j = identEnd s n (i + 1) in
+  if (j + 1 < n /\ strat j s == '.' /\ isUpper (strat (j + 1) s)) (upperIdent s n a (j + 1) l c ind br)
+  (if (j + 1 < n /\ strat j s == '.' /\ isLower_ (strat (j + 1) s))
+     (qualified s n a (j + 1) (identEnd s n (j + 2)) l c ind br)
+   (if (j + 1 < n /\ strat j s == '.' /\ isOperChar (strat (j + 1) s))
+      (qualified s n a (j + 1) (opEnd s n (j + 2)) l c ind br)
+    (out (TId (strslice s a i) (strslice s i j) l c) ind br (lx s n j l (c + (j - a)) 0 0))))
+
+// A qualified name or operator: qualification a..m, name m..e.
+qualified s !n !a !m !e !l !c ind br =
+  let nm = strslice s m e,
+      br2 = if (isLayoutKeyword nm) 1 0
+  in out (TId (strslice s a m) nm l c) ind br (lx s n e l (c + (e - a)) 0 br2)
+
+operator s !n !i !l !c ind br =
+  let j = opEnd s n (i + 1) in out (TId "" (strslice s i j) l c) ind br (lx s n j l (c + (j - i)) 0 0)
+
+opEnd s !n !i = if (i < n /\ isOperChar (strat i s)) (opEnd s n (i + 1)) i
+
+// == Numbers ====================================================================
+
+// Decimal, 0x/0o/0b, a fraction (1.5), an exponent (1e3, 2.5e-2). A
+// fraction is TRat ds e: the value ds × 10^e, with ds its digits (no leading
+// or trailing zeros; 0 is "0" with e 0). Exact, also for 1e400 (until 1
+// December 2026 an Int numerator and denominator, which overflowed).
+number s !n !i !l !c ind br = numberx s n i l c ind br (if (i + 1 < n) (strat (i + 1) s) 0)
+
+numberx s !n !i !l !c ind br x
+  | strat i s == '0' /\ i + 2 < n /\ (x == 'x' \/ x == 'X') /\ isHexDigit (strat (i + 2) s) = based s n (i + 2) l c i 16 ind br
+  | strat i s == '0' /\ i + 2 < n /\ (x == 'o' \/ x == 'O') /\ isOctDigit (strat (i + 2) s) = based s n (i + 2) l c i 8 ind br
+  | strat i s == '0' /\ i + 2 < n /\ (x == 'b' \/ x == 'B') /\ isBinDigit (strat (i + 2) s) = based s n (i + 2) l c i 2 ind br
+  | otherwise = decimal s n i l c ind br
+
+based s !n !i !l !c !a !base ind br =
+  let j = digitsEnd s n i base in
+  out (TInt (decText (digitsValue s i j base 0)) l c) ind br (lx s n j l (c + (j - a)) 0 0)
+
+decimal s !n !i !l !c ind br =
+  let j = digitsEnd s n i 10
+  in if (j + 1 < n /\ strat j s == '.' /\ isDigit (strat (j + 1) s))
+       (fraction s n i j l c ind br)
+       (exponentOrInt s n i j l c ind br)
+
+fraction s !n !a !j !l !c ind br =
+  let k = digitsEnd s n (j + 1) 10
+  in exponentRat s n a k l c (strappend (strslice s a j) (strslice s (j + 1) k)) (0 - (k - j - 1)) ind br
+
+// After an integer: an exponent makes it a fraction.
+exponentOrInt s !n !a !j !l !c ind br =
+  if (hasExponent s n j) (exponentRat s n a j l c (strslice s a j) 0 ind br)
+  (out (TInt (stripZeros (strslice s a j)) l c) ind br (lx s n j l (c + (j - a)) 0 0))
+
+exponentRat s !n !a !j !l !c ds !e0 ind br =
+  if (hasExponent s n j)
+     (let sgn = strat (j + 1) s,
+          d0 = if (sgn == '-' \/ sgn == '+') (j + 2) (j + 1),
+          e = digitsEnd s n d0 10,
+          ex = digitsValue s d0 e 10 0
+      in rat ds (if (sgn == '-') (e0 - ex) (e0 + ex)) l c (lx s n e l (c + (e - a)) 0 0) ind br)
+     (rat ds e0 l c (lx s n j l (c + (j - a)) 0 0) ind br)
+
+rat ds !e !l !c rest ind br = let d = stripZeros ds in
+  if (d == "0") (out (TRat "0" 0 l c) ind br rest)
+  (let t = trailZeros d (strlen d) in out (TRat (strslice d 0 t) (e + (strlen d - t)) l c) ind br rest)
+trailZeros d !t = if (t > 1 /\ strat (t - 1) d == '0') (trailZeros d (t - 1)) t
+
+hasExponent s !n !j =
+  j + 1 < n /\ (strat j s == 'e' \/ strat j s == 'E')
+  /\ (isDigit (strat (j + 1) s) \/ (j + 2 < n /\ (strat (j + 1) s == '-' \/ strat (j + 1) s == '+') /\ isDigit (strat (j + 2) s)))
+
+digitsEnd s !n !i !base = if (i < n /\ isBaseDigit base (strat i s)) (digitsEnd s n (i + 1) base) i
+digitsValue s !i !j !base !acc = if (i >= j) acc (digitsValue s (i + 1) j base (acc * base + digitVal (strat i s)))
+
+digitVal ch
+  | ch >= '0' /\ ch <= '9' = ch - '0'
+  | ch >= 'a' /\ ch <= 'f' = ch - 'a' + 10
+  | otherwise = ch - 'A' + 10
+
+isBaseDigit !base ch
+  | base == 10 = isDigit ch
+  | base == 16 = isHexDigit ch
+  | base == 8 = isOctDigit ch
+  | otherwise = isBinDigit ch
+
+pow10 !k = if (k <= 0) 1 (10 * pow10 (k - 1))
+
+// A decimal literal without leading zeros ("007" -> "7", "0" stays "0").
+stripZeros t = let k = zerosEnd t 0 (strlen t - 1) in strslice t k (strlen t)
+zerosEnd t !i !m = if (i < m /\ strat i t == '0') (zerosEnd t (i + 1) m) i
+
+decText !v = if (v < 10) (fromCodes (Cons ('0' + v) Nil)) (strappend (decText (v / 10)) (decText (v % 10)))
+gcd !a !b = if (b == 0) a (gcd b (a % b))
+
+// == Strings and characters =====================================================
+
+// Collect code points (reversed) up to the closing ", with the escapes of
+// MicroHs (decodeEsc). l, c0: the start of the token; cl, c: the current line
+// and column (a string gap, \ white \, can span lines).
+stringLit s !n !i !l !c0 !cl !c acc ind br =
+  if (i >= n) (out (TErr "Unterminated string" l c0) ind br Nil)
+     (stringc s n i l c0 cl c acc ind br (strat i s))
+
+stringc s !n !i !l !c0 !cl !c acc ind br ch
+  | ch == '"' = out (TStr (reverse acc) l c0) ind br (lx s n (i + 1) cl (c + 1) 0 0)
+  | ch == '\n' = out (TErr "Unterminated string" l c0) ind br Nil
+  | ch == '\\' /\ i + 1 < n /\ isGapSpace (strat (i + 1) s) = gap s n (i + 1) l c0 cl (c + 1) acc ind br
+  | ch == '\\' = escaped s n i l c0 cl c acc ind br (escCode s n (i + 1))
+  | otherwise = let k = utf8Len ch in stringLit s n (i + k) l c0 cl (c + 1) (Cons (utf8Code s i k) acc) ind br
+
+// \& is empty (code point -2); an invalid escape is -1.
+escaped s !n !i !l !c0 !cl !c acc ind br (v, j) =
+  if (v == 0 - 1) (out (TErr "Bad \\ escape" l c0) ind br Nil)
+     (stringLit s n j l c0 cl (c + (j - i)) (if (v == 0 - 2) acc (Cons v acc)) ind br)
+
+// A string gap: white space (also line ends) up to the next \.
+gap s !n !i !l !c0 !cl !c acc ind br
+  | i >= n = out (TErr "Unterminated string" l c0) ind br Nil
+  | strat i s == '\\' = stringLit s n (i + 1) l c0 cl (c + 1) acc ind br
+  | strat i s == '\n' = gap s n (i + 1) l c0 (cl + 1) 1 acc ind br
+  | isGapSpace (strat i s) = gap s n (i + 1) l c0 cl (c + 1) acc ind br
+  | otherwise = out (TErr "Bad string gap" l c0) ind br Nil
+
+isGapSpace ch = ch == ' ' \/ ch == '\n' \/ ch == '\t' \/ ch == 13
+
+// A character: 'x' or an escape; MicroHs reads it as a string of one character.
+charLit s !n !i !l !c ind br = charLitR s n i l c ind br (charBody s n i)
+
+charLitR s !n !i !l !c ind br (cp, j) =
+  if (cp >= 0 /\ j < n /\ strat j s == 39)
+     (out (TChr cp l c) ind br (lx s n (j + 1) l (c + 2 + charCols s i j) 0 0))
+     (out (TErr "Illegal Char literal" l c) ind br Nil)
+
+// (code point, position after the character), or (-1, i) when it is not a valid character.
+charBody s !n !i = if (i >= n) (0 - 1, i) (charBodyc s n i (strat i s))
+
+charBodyc s !n !i ch
+  | ch == '\\' = escCode s n (i + 1)
+  | ch == 39 = (0 - 1, i)
+  | otherwise = let k = utf8Len ch in (utf8Code s i k, i + k)
+
+// One escape after the \ (MicroHs' decodeEsc): (code point, position after
+// it); \& gives -2 (empty), an invalid escape -1.
+escCode s !n !i = if (i >= n) (0 - 1, i) (escCodec s n i (strat i s))
+
+escCodec s !n !i ch
+  | ch == 'n' = (10, i + 1)
+  | ch == 't' = (9, i + 1)
+  | ch == 'r' = (13, i + 1)
+  | ch == 'a' = (7, i + 1)
+  | ch == 'b' = (8, i + 1)
+  | ch == 'f' = (12, i + 1)
+  | ch == 'v' = (11, i + 1)
+  | ch == '&' = (0 - 2, i + 1)
+  | ch == '\\' \/ ch == '"' \/ ch == 39 = (ch, i + 1)
+  | ch == 'x' = let j = digitsEnd s n (i + 1) 16 in (digitsValue s (i + 1) j 16 0, j)
+  | ch == 'o' = let j = digitsEnd s n (i + 1) 8 in (digitsValue s (i + 1) j 8 0, j)
+  | isDigit ch = let j = digitsEnd s n i 10 in (digitsValue s i j 10 0, j)
+  | ch == '^' /\ i + 1 < n = (strat (i + 1) s - '@', i + 2)
+  | otherwise = ctlOne s n i ctlCodes
+
+ctlOne s !n !i [] = (0 - 1, i)
+ctlOne s !n !i ((nm, v) : rest) = if (i + strlen nm <= n /\ strslice s i (i + strlen nm) == nm) (v, i + strlen nm) (ctlOne s n i rest)
+
+// The number of columns of the contents of a character literal (characters, not bytes).
+charCols s !i !j = if (i >= j) 0 (colStep (strat i s) + charCols s (i + 1) j)
+
+ctlCodes =
+  [("NUL", 0), ("SOH", 1), ("STX", 2), ("ETX", 3), ("EOT", 4), ("ENQ", 5), ("ACK", 6), ("BEL", 7),
+   ("DLE", 16), ("DC1", 17), ("DC2", 18), ("DC3", 19), ("DC4", 20), ("NAK", 21), ("SYN", 22),
+   ("ETB", 23), ("CAN", 24), ("SUB", 26), ("ESC", 27), ("DEL", 127),
+   ("BS", 8), ("HT", 9), ("LF", 10), ("VT", 11), ("FF", 12), ("CR", 13), ("SO", 14), ("SI", 15),
+   ("EM", 25), ("FS", 28), ("GS", 29), ("RS", 30), ("US", 31), ("SP", 32)]
+
+// == UTF-8 ======================================================================
+
+// How many bytes the character that starts with this byte has.
+utf8Len b
+  | b < 128 = 1
+  | b >= 240 = 4
+  | b >= 224 = 3
+  | b >= 192 = 2
+  | otherwise = 1
+
+utf8Code s !i !k
+  | k == 1 = strat i s
+  | k == 2 = (strat i s - 192) * 64 + cont s (i + 1)
+  | k == 3 = ((strat i s - 224) * 64 + cont s (i + 1)) * 64 + cont s (i + 2)
+  | otherwise = (((strat i s - 240) * 64 + cont s (i + 1)) * 64 + cont s (i + 2)) * 64 + cont s (i + 3)
+
+cont s !i = strat i s - 128
+
+// A continuation byte (10xxxxxx) does not count as a column.
+colStep b = if (b >= 128 /\ b < 192) 0 1
+
+// == Character classes (ASCII; MicroHs.Ident) ==================================
+
+isLower_ ch = (ch >= 'a' /\ ch <= 'z') \/ ch == '_'
+isUpper ch = ch >= 'A' /\ ch <= 'Z'
+isDigit ch = ch >= '0' /\ ch <= '9'
+isHexDigit ch = isDigit ch \/ (ch >= 'a' /\ ch <= 'f') \/ (ch >= 'A' /\ ch <= 'F')
+isOctDigit ch = ch >= '0' /\ ch <= '7'
+isBinDigit ch = ch == '0' \/ ch == '1'
+isIdentChar ch = isLower_ ch \/ isUpper ch \/ isDigit ch \/ ch == 39
+
+isOperChar ch = ch == '@' \/ ch == '\\' \/ ch == '=' \/ ch == '+' \/ ch == '-' \/ ch == ':' \/ ch == '<'
+  \/ ch == '>' \/ ch == '.' \/ ch == '!' \/ ch == '#' \/ ch == '$' \/ ch == '%' \/ ch == '^' \/ ch == '&'
+  \/ ch == '*' \/ ch == '/' \/ ch == '|' \/ ch == '~' \/ ch == '?'
+
+isSpec ch = ch == '(' \/ ch == ')' \/ ch == '[' \/ ch == ']' \/ ch == '{' \/ ch == '}' \/ ch == ','
+  \/ ch == ';' \/ ch == '`'
+
+isSpecSing ch = ch == '=' \/ ch == '|' \/ ch == '\\' \/ ch == '@' \/ ch == '!' \/ ch == '~'
+
+not b = if b False True
+
+reverse xs = rev xs Nil
+rev [] acc = acc
+rev (y : ys) acc = rev ys (Cons y acc)
+
+// A list of code points (< 128) as a packed string (for messages).
+fromCodes cs = fill cs 0 (strcreate (len cs))
+fill [] !i t = t
+fill (y : ys) !i t = fill ys (i + 1) (update (chr y) i t)
+len [] = 0
+len (y : ys) = 1 + len ys

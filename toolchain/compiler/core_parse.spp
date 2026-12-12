@@ -1,0 +1,914 @@
+// Core .cfp lexer, parser, #import expander, post-parse resolution, and
+// .defs/.typedefs I/O for Toolchain v2.
+// Uses C.CharsMap throughout so name/local/constructor resolution is O(N log N).
+module TcCoreParse
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+nl =: Cons 10 Nil
+
+// 62-bit safe JMVM integer limit (computed with <=32-bit literals).
+numLimit =: 230584300 * 1000000000 + 921369395
+
+// == Builtin name set (must match TcVmCodegen.builtinMap + sysArg) ==========
+
+builtinNames =:
+  Cons ['print'] (Cons ['printC'] (Cons ['printS'] (Cons ['error'] (Cons ['strcreate'] (
+  Cons ['strappend'] (Cons ['strslice'] (Cons ['strlen'] (Cons ['update'] (Cons ['strat'] (
+  Cons ['strcpy'] (Cons ['get'] (
+  Cons ['readFile'] (Cons ['writeFile'] (Cons ['readLine'] (Cons ['printString'] (
+  Cons ['openFile'] (Cons ['closeFile'] (Cons ['readChar'] (Cons ['writeChar'] (
+  Cons ['sysClock'] (Cons ['sysArg'] (
+  Cons ['sin'] (Cons ['cos'] (Cons ['tan'] (Cons ['asin'] (Cons ['acos'] (Cons ['atan'] (
+  Cons ['log'] (Cons ['log10'] (Cons ['exp'] (Cons ['sqrt'] (Cons ['floor'] (Cons ['ceil'] (
+  Cons ['round'] (Cons ['fabs'] (Cons ['abs'] (Cons ['itof'] (Cons ['ftoi'] (
+  Cons ['atof'] (Cons ['ftoa'] (Cons ['atan2'] (
+  Cons ['typeId'] (Cons ['constrName'] (Cons ['getField'] (Cons ['setField'] (Cons ['makeConstr'] (
+  Cons ['funcName'] (Cons ['funcArity'] (Cons ['funcRemaining'] (Cons ['applyDynamic'] (
+  Cons ['lookup'] (Cons ['ord'] (Cons ['chr'] (Cons ['funcAddr'] (Cons ['fieldIsValue'] (
+  Cons ['pack'] (Cons ['packMax'] (Cons ['unpack'] (
+  Cons ['newMArray'] (Cons ['readMArray'] (Cons ['writeMArray'] (Cons ['sizeMArray'] (
+  Cons ['strcmp'] Nil)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+builtinSet =: C.cmSetAll builtinNames C.cmEmpty
+
+isBuiltin n = C.cmHas n builtinSet
+
+// == Recursive #import "..." expander ========================================
+
+dropCr Nil = Nil
+dropCr (Cons c rest) = if (eqnum c 13) (dropCr rest) (Cons c (dropCr rest))
+
+parseImportPath line =
+  let trimmed = T.charsTrim line in
+  if (T.charsStartsWith ['#import'] trimmed)
+    (let after = T.charsTrim (C.drop 7 trimmed) in
+     case after
+       (Cons 34 rest -> extractQuoted rest Nil)
+       (_ -> C.None))
+    C.None
+
+extractQuoted Nil _ = C.None
+extractQuoted (Cons 34 rest) acc =
+  if (C.isNil (T.charsTrim rest)) (C.Some (C.reverse acc)) C.None
+extractQuoted (Cons c rest) acc = extractQuoted rest (Cons c acc)
+
+splitRawLines cs = splitRawAcc Nil Nil cs
+splitRawAcc lineAcc linesAcc Nil =
+  C.reverse (if (C.isNil lineAcc) linesAcc (Cons (C.reverse lineAcc) linesAcc))
+splitRawAcc lineAcc linesAcc (Cons c rest) =
+  if (eqnum c 10)
+    (splitRawAcc Nil (Cons (C.reverse lineAcc) linesAcc) rest)
+    (splitRawAcc (Cons c lineAcc) linesAcc rest)
+
+expandImports pathStr =
+  let !(linesRev, _) = expandImportFile False (T.strToChars pathStr) C.cmEmpty Nil in
+  T.charsJoin nl (C.reverse linesRev)
+
+// `viaImport`: the file is named by an #import line (the top-level file, or a
+// typedefs file read through here, may be empty).
+expandImportFile !viaImport path seen accRev =
+  if (C.cmHas path seen)
+    (accRev, seen)
+    (let raw0 = T.strToChars (readFile (T.charsToStr path)),
+         raw = if viaImport (importText path raw0) raw0,
+         clean = dropCr raw,
+         lines = splitRawLines clean,
+         seen1 = C.cmPut path True seen in
+     expandImportLines lines seen1 accRev)
+
+// A missing file reads as empty: fail instead of compiling without it (as
+// the .spp frontend does, spp_modules).
+importText path raw =
+  if (C.isNil raw)
+    (error (T.charsToStr (C.append ['#import: file not found or empty: '] (C.append path ['\n']))))
+    raw
+
+expandImportLines Nil seen accRev = (accRev, seen)
+expandImportLines (Cons l rest) seen accRev =
+  case (parseImportPath l)
+    (C.Some subPath ->
+      let !(acc1, seen1) = expandImportFile True subPath seen accRev in
+      expandImportLines rest seen1 acc1)
+    (C.None -> expandImportLines rest seen (Cons l accRev))
+
+// == Line splitting, comment stripping, offside continuation merge ==========
+
+// Split .cfp source on LF, keeping embedded newlines inside "...", ['...'],
+// '//...' comments, and '...' char literals.
+linesOfCfp cs = linesOfAcc 0 Nil Nil cs
+
+// st: 0=normal, 1=string, 2=charlist, 3=linecomment
+linesOfAcc !st lineAcc linesRev Nil =
+  C.reverse (Cons (C.reverse lineAcc) linesRev)
+linesOfAcc 0 lineAcc linesRev (Cons 10 rest) =
+  linesOfAcc 0 Nil (Cons (C.reverse lineAcc) linesRev) rest
+linesOfAcc 0 lineAcc linesRev (Cons 34 rest) =
+  linesOfAcc 1 (Cons 34 lineAcc) linesRev rest
+linesOfAcc 0 lineAcc linesRev (Cons '[' (Cons 39 rest)) =
+  linesOfAcc 2 (Cons 39 (Cons '[' lineAcc)) linesRev rest
+linesOfAcc 0 lineAcc linesRev (Cons '/' (Cons '/' rest)) =
+  linesOfAcc 3 (Cons '/' (Cons '/' lineAcc)) linesRev rest
+linesOfAcc 0 lineAcc linesRev (Cons 39 (Cons 92 (Cons c (Cons 39 rest)))) =
+  linesOfAcc 0 (Cons 39 (Cons c (Cons 92 (Cons 39 lineAcc)))) linesRev rest
+linesOfAcc 0 lineAcc linesRev (Cons 39 (Cons c (Cons 39 rest))) =
+  linesOfAcc 0 (Cons 39 (Cons c (Cons 39 lineAcc))) linesRev rest
+linesOfAcc 0 lineAcc linesRev (Cons c rest) =
+  linesOfAcc 0 (Cons c lineAcc) linesRev rest
+linesOfAcc 1 lineAcc linesRev (Cons 92 (Cons c rest)) =
+  linesOfAcc 1 (Cons c (Cons 92 lineAcc)) linesRev rest
+linesOfAcc 1 lineAcc linesRev (Cons 34 rest) =
+  linesOfAcc 0 (Cons 34 lineAcc) linesRev rest
+linesOfAcc 1 lineAcc linesRev (Cons c rest) =
+  linesOfAcc 1 (Cons c lineAcc) linesRev rest
+linesOfAcc 2 lineAcc linesRev (Cons 39 (Cons ']' rest)) =
+  linesOfAcc 0 (Cons ']' (Cons 39 lineAcc)) linesRev rest
+linesOfAcc 2 lineAcc linesRev (Cons c rest) =
+  linesOfAcc 2 (Cons c lineAcc) linesRev rest
+linesOfAcc 3 lineAcc linesRev (Cons 10 rest) =
+  linesOfAcc 0 Nil (Cons (C.reverse lineAcc) linesRev) rest
+linesOfAcc 3 lineAcc linesRev (Cons c rest) =
+  linesOfAcc 3 (Cons c lineAcc) linesRev rest
+
+// Literal-aware // comment stripping on a single physical line.
+stripComment line = stripCmt 0 line Nil
+
+stripCmt _ Nil acc = C.reverse acc
+stripCmt 0 (Cons '/' (Cons '/' _)) acc = C.reverse acc
+stripCmt 0 (Cons 34 rest) acc = stripCmt 1 rest (Cons 34 acc)
+stripCmt 0 (Cons '[' (Cons 39 rest)) acc = stripCmt 2 rest (Cons 39 (Cons '[' acc))
+stripCmt 0 (Cons 39 (Cons 92 (Cons c (Cons 39 rest)))) acc =
+  stripCmt 0 rest (Cons 39 (Cons c (Cons 92 (Cons 39 acc))))
+stripCmt 0 (Cons 39 (Cons c (Cons 39 rest))) acc =
+  stripCmt 0 rest (Cons 39 (Cons c (Cons 39 acc)))
+stripCmt 0 (Cons c rest) acc = stripCmt 0 rest (Cons c acc)
+stripCmt 1 (Cons 92 (Cons c rest)) acc = stripCmt 1 rest (Cons c (Cons 92 acc))
+stripCmt 1 (Cons 34 rest) acc = stripCmt 0 rest (Cons 34 acc)
+stripCmt 1 (Cons c rest) acc = stripCmt 1 rest (Cons c acc)
+stripCmt 2 (Cons 39 (Cons ']' rest)) acc = stripCmt 0 rest (Cons ']' (Cons 39 acc))
+stripCmt 2 (Cons c rest) acc = stripCmt 2 rest (Cons c acc)
+
+isAllSpaces Nil = True
+isAllSpaces (Cons c rest) = (eqnum c ' ' \/ eqnum c 9) /\ isAllSpaces rest
+
+dropBlankLines xs = C.filter (\l -> boolNot (isAllSpaces l)) xs
+
+startsWithSpace (Cons ' ' _) = True
+startsWithSpace _ = False
+
+mergeContinuations Nil = Nil
+mergeContinuations (Cons first rest) = mergeContAcc first rest Nil
+
+mergeContAcc cur Nil acc = C.reverse (Cons cur acc)
+mergeContAcc cur (Cons next rest) acc =
+  if (startsWithSpace next)
+    (mergeContAcc (C.append cur (Cons ' ' (T.charsTrim next))) rest acc)
+    (mergeContAcc next rest (Cons cur acc))
+
+startsWithDoubleColon (Cons ':' (Cons ':' _)) = True
+startsWithDoubleColon _ = False
+
+// == Lexer ===================================================================
+
+::Tok
+  = TIdent !name
+  | TNum !val
+  | TFloatStr !s
+  | TStr !s
+  | TStrList !s
+  | TChar !code
+  | TOp !op
+  | TLParen
+  | TRParen
+  | TBang
+  | TEquals
+  | TArrow
+  | TComma
+  | TCafEq
+
+// Same escapes as the .spp frontend (decodeEscape in spp_lex.spp).
+unescChar 'n' = 10
+unescChar 'r' = 13
+unescChar 't' = 9
+unescChar 92  = 92
+unescChar 39  = 39
+unescChar 34  = 34
+unescChar c   = error "core_parse: unknown escape sequence\n"
+
+tokenize cs = tokenizeAcc cs Nil
+
+tokenizeAcc Nil acc = C.reverse acc
+tokenizeAcc (Cons c rest) acc
+  | eqnum c ' ' \/ eqnum c 9 \/ eqnum c 10 \/ eqnum c 13 = tokenizeAcc rest acc
+  | eqnum c '(' = tokenizeAcc rest (Cons TLParen acc)
+  | eqnum c ')' = tokenizeAcc rest (Cons TRParen acc)
+  | eqnum c ',' = tokenizeAcc rest (Cons TComma acc)
+  | eqnum c '+' = tokenizeAcc rest (Cons (TOp ['+']) acc)
+  | eqnum c '*' = tokenizeAcc rest (Cons (TOp ['*']) acc)
+  | eqnum c '%' = tokenizeAcc rest (Cons (TOp ['%']) acc)
+  | eqnum c '^' = tokenizeAcc rest (Cons (TOp ['^']) acc)
+  | eqnum c '-' =
+    case rest
+      (Cons '>' r2 -> tokenizeAcc r2 (Cons TArrow acc))
+      (_           -> tokenizeAcc rest (Cons (TOp ['-']) acc))
+  | eqnum c '=' =
+    case rest
+      (Cons '=' r2 -> tokenizeAcc r2 (Cons (TOp ['==']) acc))
+      (Cons ':' r2 -> tokenizeAcc r2 (Cons TCafEq acc))
+      (_           -> tokenizeAcc rest (Cons TEquals acc))
+  | eqnum c '!' =
+    case rest
+      (Cons '=' r2 -> tokenizeAcc r2 (Cons (TOp ['!=']) acc))
+      (_           -> tokenizeAcc rest (Cons TBang acc))
+  | eqnum c '<' =
+    case rest
+      (Cons '#' (Cons '>' r2) -> tokenizeAcc r2 (Cons (TOp ['<#>']) acc))
+      (Cons '=' r2            -> tokenizeAcc r2 (Cons (TOp ['<=']) acc))
+      (_                      -> tokenizeAcc rest (Cons (TOp ['<']) acc))
+  | eqnum c '>' =
+    case rest
+      (Cons '=' r2 -> tokenizeAcc r2 (Cons (TOp ['>=']) acc))
+      (_           -> tokenizeAcc rest (Cons (TOp ['>']) acc))
+  | eqnum c '/' =
+    case rest
+      (Cons 92 r2 -> tokenizeAcc r2 (Cons (TOp (Cons '/' (Cons 92 Nil))) acc))
+      (_          -> tokenizeAcc rest (Cons (TOp ['/']) acc))
+  | eqnum c 92 =
+    case rest
+      (Cons '/' r2 -> tokenizeAcc r2 (Cons (TOp (Cons 92 (Cons '/' Nil))) acc))
+      (_           -> error "core_parse: unexpected backslash in source\n")
+  | eqnum c '[' =
+    case rest
+      (Cons 39 r2 -> lexCharList r2 Nil acc)
+      (_          -> error "core_parse: bare '[' (only ['...'] char-list literals allowed in .cfp)\n")
+  | eqnum c 34 = lexString rest Nil acc
+  | eqnum c 39 = lexChar rest acc
+  | T.isDigit c = lexNumber (Cons c rest) acc
+  | T.isIdentStart c =
+    let !(ident, r2) = spanIdent (Cons c rest) Nil in
+    tokenizeAcc r2 (Cons (TIdent ident) acc)
+  | otherwise = error "core_parse: unexpected character in .cfp input\n"
+
+spanIdent Nil acc = (C.reverse acc, Nil)
+spanIdent (Cons c rest) acc =
+  if (T.isIdentChar c \/ eqnum c 39)
+    (spanIdent rest (Cons c acc))
+    (C.reverse acc, Cons c rest)
+
+lexCharList Nil _ _ = error "core_parse: unterminated ['...'] literal\n"
+lexCharList (Cons 39 (Cons ']' rest)) buf acc =
+  tokenizeAcc rest (Cons (TStrList (C.reverse buf)) acc)
+lexCharList (Cons c rest) buf acc = lexCharList rest (Cons c buf) acc
+
+lexString Nil _ _ = error "core_parse: unterminated string literal\n"
+lexString (Cons 34 rest) buf acc = tokenizeAcc rest (Cons (TStr (C.reverse buf)) acc)
+lexString (Cons 92 (Cons c rest)) buf acc = lexString rest (Cons (unescChar c) buf) acc
+lexString (Cons c rest) buf acc = lexString rest (Cons c buf) acc
+
+lexChar (Cons 92 (Cons c (Cons 39 rest))) acc = tokenizeAcc rest (Cons (TChar (unescChar c)) acc)
+lexChar (Cons c (Cons 39 rest)) acc = tokenizeAcc rest (Cons (TChar c) acc)
+lexChar _ _ = error "core_parse: invalid character literal\n"
+
+spanDigits Nil acc = (C.reverse acc, Nil)
+spanDigits (Cons c rest) acc =
+  if (T.isDigit c) (spanDigits rest (Cons c acc)) (C.reverse acc, Cons c rest)
+
+parseDigitsChecked Nil !acc = acc
+parseDigitsChecked (Cons d rest) !acc =
+  let !dv = d - '0' in
+  if (acc > (numLimit - dv) / 10)
+    (error "core_parse: integer literal exceeds 62-bit JMVM range\n")
+    (parseDigitsChecked rest (acc * 10 + dv))
+
+lexNumber cs acc =
+  let !(intPart, rest1) = spanDigits cs Nil in
+  case rest1
+    (Cons '.' (Cons d r2) ->
+      if (T.isDigit d)
+        (let !(fracPart, rest2) = spanDigits (Cons d r2) Nil in
+         tokenizeAcc rest2 (Cons (TFloatStr (C.append intPart (Cons '.' fracPart))) acc))
+        (tokenizeAcc rest1 (Cons (TNum (parseDigitsChecked intPart 0)) acc)))
+    (_ -> tokenizeAcc rest1 (Cons (TNum (parseDigitsChecked intPart 0)) acc))
+
+// == Precedence & Expression Parser ==========================================
+
+opPrioMap =:
+  C.cmFromList
+    (Cons (['*'], 20) (Cons (['%'], 20) (Cons (['/'], 20)
+    (Cons (['+'], 10) (Cons (['-'], 10)
+    (Cons (['<'], 4) (Cons (['<='], 4) (Cons (['>'], 4) (Cons (['>='], 4)
+    (Cons (['=='], 3) (Cons (['!='], 3)
+    (Cons (Cons '/' (Cons 92 Nil), 1) (Cons (Cons 92 (Cons '/' Nil), 1) (Cons (['<#>'], 0) Nil))))))))))))))
+
+canStartArg (TIdent n) = boolNot (T.charsEq n ['let'] \/ T.charsEq n ['in'])
+canStartArg (TNum _) = True
+canStartArg (TFloatStr _) = True
+canStartArg (TStr _) = True
+canStartArg (TStrList _) = True
+canStartArg (TChar _) = True
+canStartArg TLParen = True
+canStartArg _ = False
+
+identToExpr v
+  | T.charsEq v ['True']     = R.ENum 1
+  | T.charsEq v ['False']    = R.ENum 0
+  | T.charsEq v ['readLine'] = R.EApp ['readLine'] Nil
+  | R.isUpperStart v         = R.ECt v Nil
+  | otherwise                = R.EVar v
+
+appendArg (R.EVar n) arg = R.EApp n (Cons arg Nil)
+appendArg (R.EApp n as) arg = R.EApp n (C.append as (Cons arg Nil))
+appendArg (R.ECt n as) arg = R.ECt n (C.append as (Cons arg Nil))
+appendArg _ _ = error "core_parse: cannot apply non-function expression\n"
+
+parseAtom Nil = error "core_parse: unexpected end of expression\n"
+parseAtom (Cons t rest) =
+  case t
+    (TIdent n ->
+      if (T.charsEq n ['case'] \/ T.charsEq n ['select'])
+        (parseCase rest)
+        (if (T.charsEq n ['let'] \/ T.charsEq n ['in'])
+          (error "core_parse: unexpected let/in inside expression\n")
+          (identToExpr n, rest)))
+    (TNum n -> (R.ENum n, rest))
+    (TFloatStr s -> (R.EFloat s, rest))
+    (TStr s -> (R.EStr s, rest))
+    (TStrList s -> (R.EApp ['str2list'] (Cons (R.EStr s) Nil), rest))
+    (TChar code -> (R.ECt ['__Char'] (Cons (R.ENum code) Nil), rest))
+    (TLParen -> parseParen rest)
+    (_ -> error "core_parse: unexpected token in atom\n")
+
+parseParen toks =
+  let !(e, rest) = parseExpr toks in
+  case rest
+    (Cons TRParen rest2 -> (e, rest2))
+    (_ -> error "core_parse: expected ')'\n")
+
+parseApp toks =
+  let !(hd, rest) = parseAtom toks in
+  collectApp hd rest
+
+collectApp hd Nil = (hd, Nil)
+collectApp hd (Cons t rest) =
+  if (canStartArg t)
+    (let !(arg, rest2) = parseAtom (Cons t rest) in
+     collectApp (appendArg hd arg) rest2)
+    (hd, Cons t rest)
+
+parseExpr toks = parseBin 0 toks
+
+parseBin !minP toks =
+  let !(lhs, rest) = parseApp toks in
+  climbBin minP lhs rest
+
+climbBin !minP lhs Nil = (lhs, Nil)
+climbBin !minP lhs (Cons t rest) =
+  case t
+    (TOp op ->
+      let !p = C.optOr 0 (C.cmGet op opPrioMap),
+          !isSeq = T.charsEq op ['<#>'] in
+      if (p < minP)
+        (lhs, Cons t rest)
+        (let !(rhs, rest2) = parseBin (if isSeq p (p + 1)) rest,
+             node = if isSeq (R.ESeq lhs rhs) (R.EPrim op (Cons lhs (Cons rhs Nil))) in
+         climbBin minP node rest2))
+    (_ -> (lhs, Cons t rest))
+
+// case scrut (Con v1 v2 -> body) ...
+parseCase toks =
+  let !(scrut, rest) = parseAtom toks,
+      !(branches, rest2) = parseCaseBranches Nil rest in
+  (R.ECase scrut branches, rest2)
+
+parseCaseBranches acc (Cons TLParen rest) =
+  let !(br, rest2) = parseCaseBranch rest in
+  parseCaseBranches (Cons br acc) rest2
+parseCaseBranches acc (Cons (TIdent n) rest) =
+  if (T.charsEq n ['nomatch'])
+    (parseCaseBranches acc rest)
+    (C.reverse acc, Cons (TIdent n) rest)
+parseCaseBranches acc toks = (C.reverse acc, toks)
+
+parseCaseBranch (Cons (TIdent con) rest) =
+  let !(vs, rest2) = parseCaseVars Nil rest,
+      !(body, rest3) = parseExpr rest2 in
+  case rest3
+    (Cons TRParen rest4 -> (R.CaseBranch con vs body, rest4))
+    (_ -> error "core_parse: expected ')' at end of case branch\n")
+parseCaseBranch _ = error "core_parse: expected constructor name in case branch\n"
+
+parseCaseVars acc (Cons TArrow rest) = (C.reverse acc, rest)
+parseCaseVars acc (Cons (TIdent v) rest) = parseCaseVars (Cons v acc) rest
+parseCaseVars _ _ = error "core_parse: expected variable or '->' in case branch\n"
+
+// Whole-function-body let
+parseBody (Cons (TIdent n) rest) =
+  if (T.charsEq n ['let'])
+    (let !(lbs, rest2) = parseLetBindings Nil rest,
+         !(body, rest3) = parseExpr rest2 in
+     (R.ELet lbs body, rest3))
+    (parseExpr (Cons (TIdent n) rest))
+parseBody toks = parseExpr toks
+
+parseLetBindings acc toks =
+  let !(lb, rest) = parseLetBinding toks in
+  case rest
+    (Cons TComma rest2 -> parseLetBindings (Cons lb acc) rest2)
+    (Cons (TIdent kw) rest2 ->
+      if (T.charsEq kw ['in'])
+        (C.reverse (Cons lb acc), rest2)
+        (error "core_parse: expected ',' or 'in' in let\n"))
+    (_ -> error "core_parse: expected ',' or 'in' in let\n")
+
+parseLetBinding (Cons TBang (Cons (TIdent n) (Cons TEquals rest))) =
+  let !(rhs, rest2) = parseExpr rest in
+  (R.LetBind n True rhs, rest2)
+parseLetBinding (Cons (TIdent n) (Cons TEquals rest)) =
+  let !(rhs, rest2) = parseExpr rest in
+  (R.LetBind n False rhs, rest2)
+parseLetBinding _ = error "core_parse: invalid let binding syntax\n"
+
+postParse (R.EApp n as)
+  | T.charsEq n ['if'] /\ eqnum (C.length as) 3 =
+    case as (Cons c (Cons t (Cons e _)) -> R.EIf (postParse c) (postParse t) (postParse e))
+  | T.charsEq n ['try'] /\ eqnum (C.length as) 2 =
+    case as (Cons b (Cons h _) -> R.ETry (postParse b) (postParse h))
+  | T.charsEq n ['throw'] /\ eqnum (C.length as) 2 =
+    case as (Cons nr (Cons p _) -> R.EThrow (postParse nr) (postParse p))
+  | R.isUpperStart n = R.ECt n (C.map postParse as)
+  | otherwise        = R.EApp n (C.map postParse as)
+postParse (R.EIf c t e) = R.EIf (postParse c) (postParse t) (postParse e)
+postParse (R.EPrim o as) = R.EPrim o (C.map postParse as)
+postParse (R.ECt n as) = R.ECt n (C.map postParse as)
+postParse (R.ECase sc bs) =
+  R.ECase (postParse sc) (C.map (\(R.CaseBranch c vs b) -> R.CaseBranch c vs (postParse b)) bs)
+postParse (R.ELet ls b) =
+  R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (postParse r)) ls) (postParse b)
+postParse (R.ETry b h) = R.ETry (postParse b) (postParse h)
+postParse (R.EThrow nr p) = R.EThrow (postParse nr) (postParse p)
+postParse (R.ESeq a b) = R.ESeq (postParse a) (postParse b)
+postParse e = e
+
+// == Top-level line parsers ==================================================
+
+parseAdtLine line =
+  let body = T.charsTrim (C.drop 2 line),
+      toks = tokenize body in
+  case toks
+    (Cons (TIdent name) (Cons TEquals rest) -> R.Adt name (parseAdtCons rest))
+    (_ -> error "core_parse: invalid :: ADT declaration\n")
+
+parseAdtCons toks =
+  let !(con, rest) = parseAdtCon toks in
+  case rest
+    (Cons (TIdent _) _ -> error "core_parse: unexpected token after ADT constructor\n")
+    (Nil -> Cons con Nil)
+    (_   -> error "core_parse: unexpected token in ADT declaration\n")
+
+// Note: tokenize doesn't have TBar for '|' — check raw character '|' in ADT lines!
+parseAdtConsFromRaw bodyToks =
+  let !(con, rest) = parseAdtConRaw bodyToks in
+  Cons con rest
+
+// Because '|' only appears in :: ADT declarations in .cfp, handle it directly on char-lists.
+splitAdtAlts cs = T.charsSplit '|' cs
+
+parseAdtConToks (Cons (TIdent cname) rest) =
+  R.AdtCon cname (parseAdtFields rest)
+parseAdtConToks _ = error "core_parse: expected constructor name in ::\n"
+
+parseAdtFields Nil = Nil
+parseAdtFields (Cons TBang (Cons (TIdent _) rest)) = Cons True (parseAdtFields rest)
+parseAdtFields (Cons (TIdent _) rest) = Cons False (parseAdtFields rest)
+parseAdtFields _ = error "core_parse: invalid constructor field in ::\n"
+
+parseAdtLineClean line =
+  let body = T.charsTrim (C.drop 2 line) in
+  case (T.charsSplit '=' body)
+    (Cons lhs (Cons rhs _) ->
+      let name = T.charsTrim lhs,
+          alts = C.map (\a -> parseAdtConToks (tokenize a)) (splitAdtAlts rhs) in
+      R.Adt name alts)
+    (_ -> error "core_parse: expected '=' in :: ADT declaration\n")
+
+parseAdtCon toks = (parseAdtConToks toks, Nil)
+parseAdtConRaw _ = error "internal"
+
+parseFuncLine line =
+  let toks = tokenize line in
+  case toks
+    (Cons (TIdent fname) rest ->
+      let !(params, isCaf, bodyToks) = parseClauseParams Nil rest,
+          !(rawBody, trailing) = parseBody bodyToks in
+      if (boolNot (C.isNil trailing))
+        (error (T.charsToStr (C.append ['core_parse: trailing tokens in function '] fname)))
+        (if (isCaf /\ boolNot (C.isNil params))
+          (error (T.charsToStr (C.append ['core_parse: CAF cannot take parameters: '] fname)))
+          (if (isCaf /\ T.charsEq fname ['start'])
+            (error "core_parse: start cannot be declared as CAF (=:)\n")
+            (R.Func fname params (postParse rawBody), isCaf))))
+    (_ -> error "core_parse: expected function name at top level\n")
+
+parseClauseParams acc (Cons TEquals rest) = (C.reverse acc, False, rest)
+parseClauseParams acc (Cons TCafEq rest) = (C.reverse acc, True, rest)
+parseClauseParams acc (Cons TBang (Cons (TIdent n) rest)) =
+  parseClauseParams (Cons (R.Param n True) acc) rest
+parseClauseParams acc (Cons (TIdent n) rest) =
+  parseClauseParams (Cons (R.Param n False) acc) rest
+parseClauseParams _ _ = error "core_parse: invalid parameter list before '=' or '=:'\n"
+
+parseProgramLines lines = parseLinesAcc lines Nil Nil Nil
+
+parseLinesAcc Nil fsRev asRev cafsRev =
+  R.RetagProg (C.reverse fsRev) (C.reverse asRev) (C.reverse cafsRev) Nil Nil
+parseLinesAcc (Cons l rest) fsRev asRev cafsRev =
+  if (startsWithDoubleColon l)
+    (parseLinesAcc rest fsRev (Cons (parseAdtLineClean l) asRev) cafsRev)
+    (let !(fn, isCaf) = parseFuncLine l,
+         cafs2 = if isCaf (Cons (R.funcName fn) cafsRev) cafsRev in
+     parseLinesAcc rest (Cons fn fsRev) asRev cafs2)
+
+// == Post-parse resolution pipeline ==========================================
+
+::ResCon = ResCon !stricts !adtName !adtCons
+
+buildResConMap adts =
+  C.foldl (\m (R.Adt an cs) ->
+    C.foldl (\m2 (R.AdtCon cn ss) -> C.cmPut cn (ResCon ss an cs) m2) m cs) C.cmEmpty adts
+
+mkPlaceholderVars !n =
+  if (n <= 0) Nil (Cons (C.append ['_nm'] (T.intToChars n)) (mkPlaceholderVars (n - 1)))
+
+checkCaseBranches fname conMap brs =
+  let !catchAlls = C.length (C.filter (\b -> T.charsEq (R.branchCon b) ['_']) brs),
+      named = C.map R.branchCon (C.filter (\b -> boolNot (T.charsEq (R.branchCon b) ['_'])) brs),
+      knownOpt = findFirstKnown named conMap in
+  if (catchAlls > 1)
+    (error (T.charsToStr (C.append ['core_parse: multiple catch-all branches in '] fname)))
+    (let !chkType = case knownOpt
+                      (C.Some (ResCon _ an adtCs) ->
+                        let okSet = C.cmSetAll (C.map R.adtConName adtCs) C.cmEmpty in
+                        C.all (\c ->
+                          if (C.cmHas c okSet)
+                            True
+                            (error (T.charsToStr (C.append ['core_parse: constructor '] (C.append c (C.append [' does not belong to ADT '] an))))))
+                          named)
+                      (C.None -> True) in
+     if chkType (checkNoDupCons fname named C.cmEmpty) False)
+
+findFirstKnown Nil _ = C.None
+findFirstKnown (Cons c rest) conMap =
+  case (C.cmGet c conMap)
+    (C.Some rc -> C.Some rc)
+    (C.None -> findFirstKnown rest conMap)
+
+checkNoDupCons _ Nil _ = True
+checkNoDupCons fname (Cons c rest) seen =
+  if (C.cmHas c seen)
+    (error (T.charsToStr (C.append ['core_parse: duplicate constructor '] (C.append c (C.append [' in '] fname)))))
+    (checkNoDupCons fname rest (C.cmPut c True seen))
+
+completeBranches _ Nil = Nil
+completeBranches conMap brs =
+  let firstCon = case brs (Cons b _ -> R.branchCon b) in
+  case (C.cmGet firstCon conMap)
+    (C.None -> brs)
+    (C.Some (ResCon _ _ adtCs) ->
+      let brMap = C.cmFromList (C.map (\b -> (R.branchCon b, b)) brs),
+          catchBodyOpt = case (C.filter (\b -> T.charsEq (R.branchCon b) ['_']) brs)
+                           (Cons cb _ -> C.Some (R.branchBody cb))
+                           (Nil -> C.None) in
+      C.map (\(R.AdtCon cname flds) ->
+        case (C.cmGet cname brMap)
+          (C.Some b -> b)
+          (C.None ->
+            let pvs = mkPlaceholderVars (C.length flds) in
+            case catchBodyOpt
+              (C.Some cb -> R.CaseBranch cname pvs cb)
+              (C.None    -> R.CaseBranch cname pvs R.ENoMatch))) adtCs)
+
+eagerCharList Nil = R.ECt ['Nil'] Nil
+eagerCharList (Cons c rest) =
+  R.ECt ['Cons'] (Cons (R.ECt ['__Char'] (Cons (R.ENum c) Nil)) (Cons (eagerCharList rest) Nil))
+
+resolveExpr fname topSet conMap locals (R.EVar v) =
+  if (C.cmHas v locals)
+    (R.EVar v)
+    (if (C.cmHas v topSet)
+      (R.EApp v Nil)
+      (if (C.cmHas v conMap) (R.ECt v Nil) (R.EVar v)))
+resolveExpr fname topSet conMap locals (R.EIf c t e) =
+  R.EIf (resolveExpr fname topSet conMap locals c)
+        (resolveExpr fname topSet conMap locals t)
+        (resolveExpr fname topSet conMap locals e)
+resolveExpr fname topSet conMap locals (R.EPrim o as) =
+  R.EPrim o (C.map (resolveExpr fname topSet conMap locals) as)
+resolveExpr fname topSet conMap locals (R.ECt n as) =
+  let as2 = C.map (resolveExpr fname topSet conMap locals) as in
+  if (boolNot (C.cmHas n conMap) /\ C.cmHas n topSet)
+    (R.EApp n as2)
+    (R.ECt n as2)
+resolveExpr fname topSet conMap locals (R.EApp n as) =
+  let as2 = C.map (resolveExpr fname topSet conMap locals) as in
+  if (T.charsEq n ['str2list'] /\ boolNot (C.cmHas n topSet))
+    (case as2
+      (Cons (R.EStr s) Nil -> eagerCharList s)
+      (_ -> resolveAppCon topSet conMap locals n as2))
+    (resolveAppCon topSet conMap locals n as2)
+resolveExpr fname topSet conMap locals (R.ECase sc brs) =
+  let !ok = checkCaseBranches fname conMap brs,
+      brs2 = if ok (completeBranches conMap brs) brs in
+  R.ECase (resolveExpr fname topSet conMap locals sc)
+          (C.map (\(R.CaseBranch c vs b) ->
+            R.CaseBranch c vs (resolveExpr fname topSet conMap (C.cmSetAll vs locals) b)) brs2)
+resolveExpr fname topSet conMap locals (R.ELet ls b) =
+  let locals2 = C.cmSetAll (C.map R.bindName ls) locals in
+  R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (resolveExpr fname topSet conMap locals2 r)) ls)
+         (resolveExpr fname topSet conMap locals2 b)
+resolveExpr fname topSet conMap locals (R.ETry b h) =
+  R.ETry (resolveExpr fname topSet conMap locals b) (resolveExpr fname topSet conMap locals h)
+resolveExpr fname topSet conMap locals (R.EThrow nr p) =
+  R.EThrow (resolveExpr fname topSet conMap locals nr) (resolveExpr fname topSet conMap locals p)
+resolveExpr fname topSet conMap locals (R.ESeq a b) =
+  R.ESeq (resolveExpr fname topSet conMap locals a) (resolveExpr fname topSet conMap locals b)
+resolveExpr _ _ _ _ e = e
+
+resolveAppCon topSet conMap locals n as =
+  if (C.cmHas n conMap /\ boolNot (C.cmHas n locals) /\ boolNot (C.cmHas n topSet))
+    (R.ECt n as)
+    (R.EApp n as)
+
+resolveFunc topSet conMap (R.Func n ps body) =
+  R.Func n ps (resolveExpr n topSet conMap (C.cmSetAll (C.map R.paramName ps) C.cmEmpty) body)
+
+// Partial constructor wrappers: __con_C !a0 a1 ... = C a0 a1 ...
+cpCollectExpr conMap (R.EIf c t e) acc =
+  cpCollectExpr conMap e (cpCollectExpr conMap t (cpCollectExpr conMap c acc))
+cpCollectExpr conMap (R.EApp _ as) acc = cpCollectList conMap as acc
+cpCollectExpr conMap (R.EPrim _ as) acc = cpCollectList conMap as acc
+cpCollectExpr conMap (R.ECt n as) acc =
+  let acc1 = case (C.cmGet n conMap)
+               (C.Some (ResCon ss _ _) ->
+                 if (C.length as < C.length ss) (C.cmPut n ss acc) acc)
+               (C.None -> acc) in
+  cpCollectList conMap as acc1
+cpCollectExpr conMap (R.ECase sc brs) acc =
+  C.foldl (\a (R.CaseBranch _ _ b) -> cpCollectExpr conMap b a) (cpCollectExpr conMap sc acc) brs
+cpCollectExpr conMap (R.ELet ls b) acc =
+  C.foldl (\a (R.LetBind _ _ r) -> cpCollectExpr conMap r a) (cpCollectExpr conMap b acc) ls
+cpCollectExpr conMap (R.ETry b h) acc = cpCollectExpr conMap h (cpCollectExpr conMap b acc)
+cpCollectExpr conMap (R.EThrow nr p) acc = cpCollectExpr conMap p (cpCollectExpr conMap nr acc)
+cpCollectExpr conMap (R.ESeq a b) acc = cpCollectExpr conMap b (cpCollectExpr conMap a acc)
+cpCollectExpr _ _ acc = acc
+
+cpCollectList _ Nil acc = acc
+cpCollectList conMap (Cons e rest) acc = cpCollectList conMap rest (cpCollectExpr conMap e acc)
+
+cpRewrite conMap (R.ECt n as) =
+  let as2 = C.map (cpRewrite conMap) as in
+  case (C.cmGet n conMap)
+    (C.Some (ResCon ss _ _) ->
+      if (C.length as2 < C.length ss) (R.EApp (C.append ['__con_'] n) as2) (R.ECt n as2))
+    (C.None -> R.ECt n as2)
+cpRewrite conMap (R.EIf c t e) = R.EIf (cpRewrite conMap c) (cpRewrite conMap t) (cpRewrite conMap e)
+cpRewrite conMap (R.EApp n as) = R.EApp n (C.map (cpRewrite conMap) as)
+cpRewrite conMap (R.EPrim o as) = R.EPrim o (C.map (cpRewrite conMap) as)
+cpRewrite conMap (R.ECase sc brs) =
+  R.ECase (cpRewrite conMap sc) (C.map (\(R.CaseBranch c vs b) -> R.CaseBranch c vs (cpRewrite conMap b)) brs)
+cpRewrite conMap (R.ELet ls b) =
+  R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (cpRewrite conMap r)) ls) (cpRewrite conMap b)
+cpRewrite conMap (R.ETry b h) = R.ETry (cpRewrite conMap b) (cpRewrite conMap h)
+cpRewrite conMap (R.EThrow nr p) = R.EThrow (cpRewrite conMap nr) (cpRewrite conMap p)
+cpRewrite conMap (R.ESeq a b) = R.ESeq (cpRewrite conMap a) (cpRewrite conMap b)
+cpRewrite _ e = e
+
+cpMakeWrapper n ss =
+  let wn = C.append ['__con_'] n,
+      ps = cpWrapParams 0 ss,
+      vs = C.map (\p -> R.EVar (R.paramName p)) ps in
+  R.Func wn ps (R.ECt n vs)
+
+cpWrapParams _ Nil = Nil
+cpWrapParams !i (Cons s rest) = Cons (R.Param (C.append ['a'] (T.intToChars i)) s) (cpWrapParams (i + 1) rest)
+
+ctPartialProgram adts funcs =
+  let conMap = buildResConMap adts,
+      needed = C.foldl (\acc (R.Func _ _ b) -> cpCollectExpr conMap b acc) C.cmEmpty funcs in
+  if (eqnum (C.cmCount needed) 0)
+    funcs
+    (let topSet = C.cmSetAll (C.map R.funcName funcs) C.cmEmpty,
+         funcs2 = C.map (\(R.Func n ps b) -> R.Func n ps (cpRewrite conMap b)) funcs,
+         wrappers = C.foldl (\acc (cn, ss) ->
+           if (C.cmHas (C.append ['__con_'] cn) topSet) acc (Cons (cpMakeWrapper cn ss) acc))
+           Nil (C.cmToList needed) in
+     C.append funcs2 wrappers)
+
+// Unwrap __Char inside numeric/comparison primitives and append ::__Char if needed.
+charNumOps =:
+  C.cmSetAll (Cons ['+'] (Cons ['-'] (Cons ['*'] (Cons ['/'] (Cons ['%']
+    (Cons ['=='] (Cons ['!='] (Cons ['<'] (Cons ['<='] (Cons ['>'] (Cons ['>='] Nil)))))))))))
+    C.cmEmpty
+
+unCharLit (R.ECt n (Cons (R.ENum code) Nil)) = if (T.charsEq n ['__Char']) (R.ENum code) (R.ECt n (Cons (R.ENum code) Nil))
+unCharLit e = e
+
+clExpr (R.EPrim o as) =
+  let as2 = C.map clExpr as in
+  R.EPrim o (if (C.cmHas o charNumOps) (C.map unCharLit as2) as2)
+clExpr (R.EApp n as) = R.EApp n (C.map clExpr as)
+clExpr (R.EIf c t e) = R.EIf (clExpr c) (clExpr t) (clExpr e)
+clExpr (R.ECt n as) = R.ECt n (C.map clExpr as)
+clExpr (R.ECase sc brs) =
+  R.ECase (clExpr sc) (C.map (\(R.CaseBranch c vs b) -> R.CaseBranch c vs (clExpr b)) brs)
+clExpr (R.ELet ls b) =
+  R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (clExpr r)) ls) (clExpr b)
+clExpr (R.ETry b h) = R.ETry (clExpr b) (clExpr h)
+clExpr (R.EThrow nr p) = R.EThrow (clExpr nr) (clExpr p)
+clExpr (R.ESeq a b) = R.ESeq (clExpr a) (clExpr b)
+clExpr e = e
+
+exprUsesChar (R.ECt n as) = T.charsEq n ['__Char'] \/ C.any exprUsesChar as
+exprUsesChar (R.EApp _ as) = C.any exprUsesChar as
+exprUsesChar (R.EPrim _ as) = C.any exprUsesChar as
+exprUsesChar (R.EIf c t e) = exprUsesChar c \/ exprUsesChar t \/ exprUsesChar e
+exprUsesChar (R.ECase sc brs) = exprUsesChar sc \/ C.any (\(R.CaseBranch _ _ b) -> exprUsesChar b) brs
+exprUsesChar (R.ELet ls b) = exprUsesChar b \/ C.any (\(R.LetBind _ _ r) -> exprUsesChar r) ls
+exprUsesChar (R.ETry b h) = exprUsesChar b \/ exprUsesChar h
+exprUsesChar (R.EThrow nr p) = exprUsesChar nr \/ exprUsesChar p
+exprUsesChar (R.ESeq a b) = exprUsesChar a \/ exprUsesChar b
+exprUsesChar _ = False
+
+charAdt =: R.Adt ['__Char'] (Cons (R.AdtCon ['__Char'] (Cons True Nil)) Nil)
+
+charLiterals funcs adts =
+  let fs2 = C.map (\(R.Func n ps b) -> R.Func n ps (clExpr b)) funcs,
+      used = C.any (\(R.Func _ _ b) -> exprUsesChar b) fs2,
+      alreadyHas = C.any (\a -> T.charsEq (R.adtName a) ['__Char']) adts in
+  (fs2, if (used /\ boolNot alreadyHas) (C.append adts (Cons charAdt Nil)) adts)
+
+// Rename user functions/CAFs colliding with built-in primitives to <n>__usr.
+sbName clashes bound n =
+  if (C.cmHas n bound) n (if (C.cmHas n clashes) (C.append n ['__usr']) n)
+
+sbExpr clashes bound (R.EVar v) = R.EVar (sbName clashes bound v)
+sbExpr clashes bound (R.EApp n as) = R.EApp (sbName clashes bound n) (C.map (sbExpr clashes bound) as)
+sbExpr clashes bound (R.EIf c t e) =
+  R.EIf (sbExpr clashes bound c) (sbExpr clashes bound t) (sbExpr clashes bound e)
+sbExpr clashes bound (R.EPrim o as) = R.EPrim o (C.map (sbExpr clashes bound) as)
+sbExpr clashes bound (R.ECt n as) = R.ECt n (C.map (sbExpr clashes bound) as)
+sbExpr clashes bound (R.ECase sc brs) =
+  R.ECase (sbExpr clashes bound sc)
+          (C.map (\(R.CaseBranch c vs b) -> R.CaseBranch c vs (sbExpr clashes (C.cmSetAll vs bound) b)) brs)
+sbExpr clashes bound (R.ELet ls b) =
+  let b2 = C.cmSetAll (C.map R.bindName ls) bound in
+  R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (sbExpr clashes b2 r)) ls) (sbExpr clashes b2 b)
+sbExpr clashes bound (R.ETry br h) = R.ETry (sbExpr clashes bound br) (sbExpr clashes bound h)
+sbExpr clashes bound (R.EThrow nr p) = R.EThrow (sbExpr clashes bound nr) (sbExpr clashes bound p)
+sbExpr clashes bound (R.ESeq a b) = R.ESeq (sbExpr clashes bound a) (sbExpr clashes bound b)
+sbExpr _ _ e = e
+
+shadowBuiltins funcs cafs =
+  let clashList = C.filter isBuiltin (C.map R.funcName funcs) in
+  if (C.isNil clashList)
+    (funcs, cafs)
+    (let clashes = C.cmSetAll clashList C.cmEmpty,
+         fs2 = C.map (\(R.Func n ps b) ->
+           let bnd = C.cmSetAll (C.map R.paramName ps) C.cmEmpty in
+           R.Func (sbName clashes C.cmEmpty n) ps (sbExpr clashes bnd b)) funcs,
+         cs2 = C.map (sbName clashes C.cmEmpty) cafs in
+     (fs2, cs2))
+
+// Rename local bindings colliding with top-level functions or builtins to <n>__loc.
+rnBindName topOrBuiltin n =
+  if (C.cmHas n topOrBuiltin \/ isBuiltin n) (C.append n ['__loc']) n
+
+rnBindEnv topOrBuiltin env names =
+  C.foldl (\m n -> C.cmPut n (rnBindName topOrBuiltin n) m) env names
+
+rnLookup env n = C.optOr n (C.cmGet n env)
+
+rnExpr topOrBuiltin env (R.EVar v) = R.EVar (rnLookup env v)
+rnExpr topOrBuiltin env (R.EApp n as) = R.EApp (rnLookup env n) (C.map (rnExpr topOrBuiltin env) as)
+rnExpr topOrBuiltin env (R.EIf c t e) =
+  R.EIf (rnExpr topOrBuiltin env c) (rnExpr topOrBuiltin env t) (rnExpr topOrBuiltin env e)
+rnExpr topOrBuiltin env (R.EPrim o as) = R.EPrim o (C.map (rnExpr topOrBuiltin env) as)
+rnExpr topOrBuiltin env (R.ECt n as) = R.ECt n (C.map (rnExpr topOrBuiltin env) as)
+rnExpr topOrBuiltin env (R.ECase sc brs) =
+  R.ECase (rnExpr topOrBuiltin env sc)
+          (C.map (\(R.CaseBranch c vs b) ->
+            let vs2 = C.map (rnBindName topOrBuiltin) vs,
+                env2 = rnBindEnv topOrBuiltin env vs in
+            R.CaseBranch c vs2 (rnExpr topOrBuiltin env2 b)) brs)
+rnExpr topOrBuiltin env (R.ELet ls b) =
+  let env2 = rnBindEnv topOrBuiltin env (C.map R.bindName ls) in
+  R.ELet (C.map (\(R.LetBind n s r) ->
+            R.LetBind (rnBindName topOrBuiltin n) s (rnExpr topOrBuiltin env2 r)) ls)
+         (rnExpr topOrBuiltin env2 b)
+rnExpr topOrBuiltin env (R.ETry br h) = R.ETry (rnExpr topOrBuiltin env br) (rnExpr topOrBuiltin env h)
+rnExpr topOrBuiltin env (R.EThrow nr p) = R.EThrow (rnExpr topOrBuiltin env nr) (rnExpr topOrBuiltin env p)
+rnExpr topOrBuiltin env (R.ESeq a b) = R.ESeq (rnExpr topOrBuiltin env a) (rnExpr topOrBuiltin env b)
+rnExpr _ _ e = e
+
+renameShadowingFunc topSet (R.Func n ps b) =
+  let env0 = rnBindEnv topSet C.cmEmpty (C.map R.paramName ps),
+      ps2 = C.map (\(R.Param pn s) -> R.Param (rnBindName topSet pn) s) ps in
+  R.Func n ps2 (rnExpr topSet env0 b)
+
+uniqueAdtNames adts = uniqueAdtAcc adts C.cmEmpty 2
+uniqueAdtAcc Nil _ _ = Nil
+uniqueAdtAcc (Cons (R.Adt n cs) rest) seen !k =
+  if (C.cmHas n seen)
+    (Cons (R.Adt (C.append n (C.append ['__dup'] (T.intToChars k))) cs) (uniqueAdtAcc rest seen (k + 1)))
+    (Cons (R.Adt n cs) (uniqueAdtAcc rest (C.cmPut n True seen) k))
+
+parseCfpProgram pathStr =
+  let expanded = expandImports pathStr,
+      rawLines = mergeContinuations (dropBlankLines (C.map stripComment (linesOfCfp expanded))) in
+  case (parseProgramLines rawLines)
+    (R.RetagProg fs0 adts0 cafs0 _ _ ->
+      let topSet = C.cmSetAll (C.map R.funcName fs0) C.cmEmpty,
+          conMap = buildResConMap adts0,
+          fs1 = C.map (resolveFunc topSet conMap) fs0,
+          fs2 = ctPartialProgram adts0 fs1,
+          !(fs3, adts1) = charLiterals fs2 adts0,
+          !(fs4, cafs1) = shadowBuiltins fs3 cafs0,
+          topSet4 = C.cmSetAll (C.map R.funcName fs4) C.cmEmpty,
+          fs5 = C.map (renameShadowingFunc topSet4) fs4,
+          adts2 = uniqueAdtNames adts1 in
+      R.RetagProg fs5 adts2 cafs1 Nil Nil)
+
+// Second resolution pass for separate module compilation against external .defs / .typedefs.
+reresolveWithExt ownFuncs extFuncs allAdts =
+  let extTopNames = C.append (C.map R.funcName ownFuncs) (C.map R.funcName extFuncs),
+      topSet = C.cmSetAll extTopNames C.cmEmpty,
+      conMap = buildResConMap allAdts,
+      resolved = ctPartialProgram allAdts (C.map (resolveFunc topSet conMap) ownFuncs),
+      topSet2 = C.cmSetAll (C.append (C.map R.funcName resolved) (C.map R.funcName extFuncs)) C.cmEmpty,
+      renamed = C.map (renameShadowingFunc topSet2) resolved,
+      extClashes = extBuiltinClashes (C.map R.funcName extFuncs) in
+  if (eqnum (C.cmCount extClashes) 0)
+    renamed
+    (C.map (\(R.Func n ps b) ->
+      R.Func n ps (sbExpr extClashes (C.cmSetAll (C.map R.paramName ps) C.cmEmpty) b)) renamed)
+
+extBuiltinClashes names =
+  C.foldl (\acc n ->
+    if (T.charsEndsWith ['__usr'] n)
+      (let base = C.take (C.length n - 5) n in
+       if (isBuiltin base) (C.cmPut base True acc) acc)
+      acc) C.cmEmpty names
+
+// == .defs and .typedefs I/O ================================================
+
+readDefsFiles paths = C.concatMap readOneDefsFile paths
+
+readOneDefsFile pathStr =
+  let txt = T.strToChars (readFile pathStr),
+      ls = C.filter (\l -> boolNot (isAllSpaces l)) (splitRawLines (dropCr txt)) in
+  C.map parseDefsLine ls
+
+parseDefsLine line =
+  let ws = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.charsTrim line)) in
+  case ws
+    (Cons name (Cons arW (Cons bits _)) ->
+      let !ar = T.parseIntChars arW,
+          ps = mkDefParams 0 ar bits in
+      R.Func name ps R.ENoMatch)
+    (_ -> error "core_parse: invalid .defs line\n")
+
+mkDefParams !i !ar bits =
+  if (i >= ar)
+    Nil
+    (let !s = case bits (Cons c _ -> eqnum c '1') (Nil -> False),
+         restBits = case bits (Cons _ r -> r) (Nil -> Nil) in
+     Cons (R.Param (C.append ['a'] (T.intToChars i)) s) (mkDefParams (i + 1) ar restBits))
+
+readTypedefsFiles paths =
+  C.concatMap (\p ->
+    case (parseCfpProgram p) (R.RetagProg _ adts _ _ _ -> adts)) paths
+
+strictBits Nil = ['0']
+strictBits ps = C.map (\(R.Param _ s) -> if s '1' '0') ps
+
+formatDefs funcs =
+  let ls = C.map (\(R.Func n ps _) ->
+        C.append n (C.append [' '] (C.append (T.intToChars (C.length ps)) (C.append [' '] (strictBits ps))))) funcs in
+  T.charsToStr (if (C.isNil ls) Nil (C.append (T.charsJoin nl ls) nl))
+
+formatTypedefs adts =
+  let ls = C.map (\(R.Adt n cs) ->
+        let csStrs = C.map (\(R.AdtCon cn ss) ->
+              let flds = C.map (\(idx, s) ->
+                    C.append (if s ['!'] Nil) (C.append ['f'] (T.intToChars idx))) (C.zipIdx ss) in
+              T.charsJoin [' '] (Cons cn flds)) cs in
+        C.append ['::'] (C.append n (C.append [' = '] (T.charsJoin [' | '] csStrs)))) adts in
+  T.charsToStr (if (C.isNil ls) Nil (C.append (T.charsJoin nl ls) nl))

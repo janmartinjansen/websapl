@@ -1,0 +1,611 @@
+// haskell_lite/parser.spp -- the parser of the Haskell lite front end
+// (H0, step 3; docs/2026-11-04_haskell_lite_frontend_plan.md).
+//
+// Tokens after layout.spp (blocks as { } or < >, with ;) -> an AST.
+// Recursive descent; every function returns (value, rest of the tokens). A
+// pattern is first read as an expression and converted afterwards (toPat),
+// as in GHC and MicroHs: only at = or <- or -> is it clear that it was a
+// pattern.
+//
+// Like MicroHs at this point: parentheses from the source stay a node
+// (EParen, PParen, TParen) and a sequence of operators stays flat (EOps),
+// without fixities; those come in a later step. The clauses of one function
+// are still separate (DClause).
+//
+// DFix assoc prec names: a fixity declaration (Haskell 98, 30 November
+// 2026): assoc 0 infixl, 1 infixr, 2 infix; fixity.spp applies it.
+// DNewtype: as DData, with one constructor of one field; desugar.spp makes
+// it a DData and every pattern on its constructor lazy (matching forces
+// nothing, as for a Haskell newtype).
+// DClass ctx class var decls, DInst ctx class type decls (ctx: a list of
+// constraints as P.Type, H3).
+//
+// Not in H0-H3 (a clear error): foreign.
+module Parser
+
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/show_tokens.spp" as T
+
+::list = Nil | Cons !x xs
+
+// == The AST ====================================================================
+
+// LInt v l c: an integer (text) at line l, column c (the type checker fixes
+// its type: on Double it becomes 2.0); LDbl: a float as the translation
+// writes it out (specialize.spp).
+::Lit = LInt v l c | LRat ds e l c | LStr cps | LChr cp | LDbl txt
+
+// An operator: q qualification, n name (symbolic, or a name between `).
+::Op = Op q n l c
+::MOp = NoOp | MOp o rest
+
+// EOps e rest: e followed by (operator, operand) pairs. EEnum a b c l k:
+// [a, b .. c] with ENone for what is missing. ESectL e o is (e o), ESectR o e
+// is (o e). EAs, ELazy and EBang only occur in something that becomes a
+// pattern. EBin o l r (and PBin): after resolving the fixities (fixity.spp).
+// ERec e fs: e { f = x, ... } with fs [(field, x, line, column)]: constructing
+// (e a constructor) or updating a record; PRec q n fps: C { f = p, ... }.
+// desugar.spp turns them into ordinary constructors and case.
+::Expr = EVar q n l c | ECon q n l c | ELit x | EApp f a | EOps e rest
+       | ENeg e | EParen e | ETuple es | EList es | EEnum a b c l k | EComp e qs
+       | ELam ps e | ELet ds e | EIf c t e | ECase e alts | EDo ss l c
+       | ESectL e o | ESectR o e | ETyped e t
+       | EAs n l c e | ELazy e | EBang e | ENone
+       | EBin o l r | ERec e fs
+
+::Pat = PVar n l c | PWild | PCon q n ps | PLit x | PNegLit x | PAs n l c p
+      | PLazy p | PBang p | PTuple ps | PList ps | PParen p | POps p rest
+      | PBin o l r | PRec q n fps | PNPlusK n k l c
+
+// TQual ctx t: ctx => t. TBangT: a strict field (!t) in a data declaration.
+::Type = TCon q n | TVar n | TApp f a | TFun a b | TList t | TTuple ts
+       | TParen t | TQual c t | TBangT t
+
+// DClause n l c inf args rhs: a clause (inf = 1: written infix, x op y).
+// DData n vars cons derivs: derivs are the tokens after deriving (Nil: none).
+// DImport toks: the tokens after import.
+::Decl = DSig names t | DClause n l c inf args rhs | DPatBind p rhs
+       | DData n vars cons derivs | DType n vars t | DImport toks
+       | DClass ctx cls var ds | DInst ctx cls ty ds
+       | DFix assoc prec names | DNewtype n vars cons derivs
+       | DDefault types
+
+// Rhs body wh hw: hw = 1 when there is a where (wh the declarations).
+::Rhs = Rhs body wh hw
+::Body = BExpr e | BGuards gs
+// RCon: a record (field names fs); desugar.spp makes a Con of it, with
+// selector functions.
+::Con = Con n ts | RCon n ts fs
+::Stmt = SBind p e | SLet ds | SExpr e
+::Alt = Alt p rhs
+
+// Module name exports decls: name "" without a header; exports: the tokens of
+// the export list (with parentheses), Nil without a list.
+::Module = Module nm exps ds
+
+// == Token helpers ================================================================
+
+isSp ch (Lx.TSpec c l k) = c == ch
+isSp ch t = False
+
+isKw nm (Lx.TId q n l c) = q == "" /\ n == nm
+isKw nm t = False
+
+spH ch [] = False
+spH ch (t : ts) = isSp ch t
+
+kwH nm [] = False
+kwH nm (t : ts) = isKw nm t
+
+openH ts = spH '{' ts \/ spH '<' ts
+closeH ts = spH '}' ts \/ spH '>' ts
+
+tl [] = Nil
+tl (t : ts) = ts
+
+skipSemi ts = if (spH ';' ts) (tl ts) ts
+
+expectSp ch ts = if (spH ch ts) (tl ts) (perr (strappend "expected " (T.bytes (Cons ch Nil))) ts)
+expectKw nm ts = if (kwH nm ts) (tl ts) (perr (strappend "expected " nm) ts)
+
+perr msg [] = error msg
+perr msg (t : ts) = error (strappend msg (strappend ", not " (strappend (T.bytes (T.tokText t)) (strappend " (line " (strappend (T.itoa (Lx.tokLine t)) (strappend ":" (strappend (T.itoa (Lx.tokCol t)) ")")))))))
+
+reservedId n = n == "case" \/ n == "class" \/ n == "data" \/ n == "default" \/ n == "deriving"
+  \/ n == "do" \/ n == "else" \/ n == "foreign" \/ n == "if" \/ n == "import" \/ n == "in"
+  \/ n == "infix" \/ n == "infixl" \/ n == "infixr" \/ n == "instance" \/ n == "let"
+  \/ n == "module" \/ n == "newtype" \/ n == "of" \/ n == "then" \/ n == "type" \/ n == "where"
+  \/ n == "mdo"
+
+reservedOp n = n == ".." \/ n == "::" \/ n == "<-" \/ n == "->" \/ n == "=>"
+
+// A name of symbol characters (no letter, _ or Unicode at the start).
+isSymName n = let ch = strat 0 n in not (Lx.isLower_ ch \/ Lx.isUpper ch \/ ch >= 128 \/ ch == '(' \/ ch == '[')
+isConName n = let ch = strat 0 n in Lx.isUpper ch \/ ch == ':' \/ ch == '(' \/ ch == '['
+
+not b = if b False True
+
+rev xs = revA xs Nil
+revA [] acc = acc
+revA (x : xs) acc = revA xs (Cons x acc)
+
+// An operator at the start: a name of symbol characters (not reserved) or `x`.
+getOp ((Lx.TId q n l c) : rest) = if (isSymName n /\ not (q == "" /\ reservedOp n)) (MOp (Op q n l c) rest) NoOp
+getOp ((Lx.TSpec '`' l c) : (Lx.TId q n l2 c2) : (Lx.TSpec '`' l3 c3) : rest) = MOp (Op q n l2 c2) rest
+getOp ts = NoOp
+
+isMinus ((Lx.TId q n l c) : rest) = q == "" /\ n == "-"
+isMinus ts = False
+
+// Can an aexp start here (an argument of an application)?
+startsAExp ((Lx.TId q n l c) : r) = not (isSymName n) /\ not (q == "" /\ reservedId n)
+startsAExp ((Lx.TInt v l c) : r) = True
+startsAExp ((Lx.TRat a b l c) : r) = True
+startsAExp ((Lx.TStr s l c) : r) = True
+startsAExp ((Lx.TChr x l c) : r) = True
+startsAExp ((Lx.TSpec ch l c) : r) = ch == '(' \/ ch == '[' \/ ch == '~' \/ ch == '!'
+startsAExp ts = False
+
+// == Expressions ==================================================================
+
+// exp = infixexp [:: type]
+pExp ts = let !(e, ts1) = pInfix ts in
+  if (kwH "::" ts1) (let !(t, ts2) = pSigType (tl ts1) in (ETyped e t, ts2)) (e, ts1)
+
+// Operands with operators between them, flat. An operator followed by ) is
+// left: that is a left section (e op).
+pInfix ts = let !(e, ts1) = pOperand ts in pOpsRest e Nil ts1
+
+pOpsRest e acc ts = case (getOp ts)
+  (NoOp -> (mkOps e (rev acc), ts))
+  (MOp o ts1 -> if (spH ')' ts1) (mkOps e (rev acc), ts)
+                   (let !(e2, ts2) = pOperand ts1 in pOpsRest e (Cons (o, e2) acc) ts2))
+
+mkOps e [] = e
+mkOps e rest = EOps e rest
+
+// An operand, possibly with a - before it (negation).
+pOperand ts = if (isMinus ts) (let !(e, ts1) = pExp10 (tl ts) in (ENeg e, ts1)) (pExp10 ts)
+
+pExp10 [] = perr "expected an expression" Nil
+pExp10 (t : ts)
+  | isSp '\\' t = pLambda ts
+  | isKw "let" t = let !(ds, ts1) = pDeclBlock ts in
+                   let !(e, ts2) = pExp (expectKw "in" ts1) in (ELet ds e, ts2)
+  | isKw "if" t = pIf ts
+  | isKw "case" t = let !(e, ts1) = pExp ts in
+                    let !(alts, ts2) = pBlock pAlt (expectKw "of" ts1) in (ECase e alts, ts2)
+  | isKw "do" t = let !(ss, ts1) = pBlock pStmt ts in (EDo ss (Lx.tokLine t) (Lx.tokCol t), ts1)
+  | otherwise = pFExp (Cons t ts)
+
+pLambda ts = let !(ps, ts1) = pAPats ts Nil in
+  let !(e, ts2) = pExp (expectKw "->" ts1) in (ELam ps e, ts2)
+
+pAPats ts acc = if (startsAExp ts) (let !(e, ts1) = pAExp ts in pAPats ts1 (Cons (toPat e) acc)) (rev acc, ts)
+
+// if c [;] then t [;] else e (DoAndIfThenElse: a ; before them is allowed).
+pIf ts = let !(c, ts1) = pExp ts in
+  let !(t, ts2) = pExp (expectKw "then" (skipSemi ts1)) in
+  let !(e, ts3) = pExp (expectKw "else" (skipSemi ts2)) in (EIf c t e, ts3)
+
+// Application: aexp aexp ...
+pFExp ts = let !(f, ts1) = pAExp ts in pFExpRest f ts1
+pFExpRest f ts = if (startsAExp ts) (let !(a, ts1) = pAExp ts in pFExpRest (EApp f a) ts1) (f, ts)
+
+// An aexp, possibly followed by { field = e, ... } (constructing or updating
+// a record; binds tighter than application).
+pAExp ts = let !(e, ts1) = pAExp0 ts in recMaybe e ts1
+
+recMaybe e ts = if (spH '{' ts) (let !(fs, ts1) = recFields (tl ts) Nil in recMaybe (ERec e fs) ts1) (e, ts)
+
+recFields ts acc = if (spH '}' ts) (rev acc, tl ts) (recField ts acc)
+recField ((Lx.TId q n l c) : rest) acc = if (isSymName n \/ isConName n) (perr "expected a field name" (Cons (Lx.TId q n l c) rest))
+  (if (spH '=' rest) (let !(e, ts1) = pExp (tl rest) in recNext ts1 (Cons (n, e, l, c) acc))
+   (perr "not in Haskell lite: a field without = (NamedFieldPuns or {..})" rest))
+recField ts acc = perr "expected a field name" ts
+recNext ts acc = if (spH ',' ts) (recFields (tl ts) acc) (if (spH '}' ts) (rev acc, tl ts) (perr "expected , or }" ts))
+
+pAExp0 [] = perr "expected an expression" Nil
+pAExp0 ((Lx.TId q n l c) : ts)
+  | (q == "" /\ reservedId n) \/ isSymName n = perr "expected an expression" (Cons (Lx.TId q n l c) ts)
+  | isConName n = (ECon q n l c, ts)
+  | spH '@' ts = let !(p, ts1) = pAExp (tl ts) in (EAs n l c p, ts1)
+  | otherwise = (EVar q n l c, ts)
+pAExp0 ((Lx.TInt v l c) : ts) = (ELit (LInt v l c), ts)
+pAExp0 ((Lx.TRat a b l c) : ts) = (ELit (LRat a b l c), ts)
+pAExp0 ((Lx.TStr s l c) : ts) = (ELit (LStr s), ts)
+pAExp0 ((Lx.TChr x l c) : ts) = (ELit (LChr x), ts)
+pAExp0 (t : ts)
+  | isSp '~' t = let !(e, ts1) = pAExp ts in (ELazy e, ts1)
+  | isSp '!' t = let !(e, ts1) = pAExp ts in (EBang e, ts1)
+  | isSp '(' t = pParen ts
+  | isSp '[' t = pBracket ts (Lx.tokLine t) (Lx.tokCol t)
+  | otherwise = perr "expected an expression" (Cons t ts)
+
+
+// After (: (), (,,), (op), (op e), (e op), (e), (e, e, ...).
+pParen ts
+  | spH ')' ts = (ECon "" "()" 0 0, tl ts)
+  | spH ',' ts = tupleCon ts 1
+  | otherwise = pParenOp ts (getOp ts)
+
+tupleCon ts !k = if (spH ',' ts) (tupleCon (tl ts) (k + 1)) (ECon "" (strappend "(" (strappend (commas k) ")")) 0 0, expectSp ')' ts)
+commas !k = if (k <= 1) "" (strappend "," (commas (k - 1)))
+
+pParenOp ts NoOp = pParenExp ts
+pParenOp ts (MOp (Op q n l c) ts1)
+  | spH ')' ts1 = (if (isConName n) (ECon q n l c) (EVar q n l c), tl ts1)
+  | q == "" /\ n == "-" = pParenExp ts
+  | otherwise = let !(e, ts2) = pExp ts1 in (ESectR (Op q n l c) e, expectSp ')' ts2)
+
+pParenExp ts = let !(e, ts1) = pExp ts in
+  if (spH ')' ts1) (EParen e, tl ts1)
+  (if (spH ',' ts1) (pTupleRest (tl ts1) (Cons e Nil))
+  (case (getOp ts1)
+     (MOp o ts2 -> (ESectL e o, expectSp ')' ts2))
+     (NoOp -> perr "expected )" ts1)))
+
+pTupleRest ts acc = let !(e, ts1) = pExp ts in
+  if (spH ',' ts1) (pTupleRest (tl ts1) (Cons e acc)) (ETuple (rev (Cons e acc)), expectSp ')' ts1)
+
+// After [: [], [e, ...], [e ..], [e, e2 .. e3], [e | quals].
+// l, k: the position of [ (for the type checker: [a ..] is enumFrom a).
+pBracket ts l k
+  | spH ']' ts = (ECon "" "[]" 0 0, tl ts)
+  | otherwise = let !(e, ts1) = pExp ts in pBracket2 e ts1 l k
+
+pBracket2 e ts l k
+  | spH ']' ts = (EList (Cons e Nil), tl ts)
+  | kwH ".." ts = pEnumTo e ENone (tl ts) l k
+  | spH '|' ts = let !(qs, ts1) = pQuals (tl ts) Nil in (EComp e qs, expectSp ']' ts1)
+  | spH ',' ts = let !(e2, ts1) = pExp (tl ts) in
+                 if (kwH ".." ts1) (pEnumTo e e2 (tl ts1) l k) (pListRest ts1 (Cons e2 (Cons e Nil)))
+  | otherwise = perr "expected ]" ts
+
+pEnumTo a b ts l k = if (spH ']' ts) (EEnum a b ENone l k, tl ts)
+  (let !(c, ts1) = pExp ts in (EEnum a b c l k, expectSp ']' ts1))
+
+pListRest ts acc
+  | spH ',' ts = let !(e, ts1) = pExp (tl ts) in pListRest ts1 (Cons e acc)
+  | otherwise = (EList (rev acc), expectSp ']' ts)
+
+// Qualifiers (list comprehension, guard), separated by commas.
+pQuals ts acc = let !(s, ts1) = pStmt ts in
+  if (spH ',' ts1) (pQuals (tl ts1) (Cons s acc)) (rev (Cons s acc), ts1)
+
+// A step in do, a qualifier or a guard: let decls, p <- e, or e.
+pStmt ts
+  | kwH "let" ts = let !(ds, ts1) = pDeclBlock (tl ts) in
+                   if (kwH "in" ts1) (let !(e, ts2) = pExp (tl ts1) in (SExpr (ELet ds e), ts2)) (SLet ds, ts1)
+  | otherwise = let !(e, ts1) = pExp ts in
+                if (kwH "<-" ts1) (let !(e2, ts2) = pExp (tl ts1) in (SBind (toPat e) e2, ts2)) (SExpr e, ts1)
+
+// A case alternative: p -> e, or p | g -> e ..., possibly with where.
+pAlt ts = let !(e, ts1) = pInfix ts in
+  let !(rhs, ts2) = pRhs 1 ts1 in (Alt (toPat e) rhs, ts2)
+
+// == Blocks =======================================================================
+
+// { item ; item ... } (or < >), empty items are allowed.
+pBlock f ts = if (openH ts) (pItems f (tl ts) Nil) (perr "expected {" ts)
+
+pItems f ts acc
+  | closeH ts = (rev acc, tl ts)
+  | spH ';' ts = pItems f (tl ts) acc
+  | otherwise = let !(x, ts1) = f ts in pItemsNext f ts1 (Cons x acc)
+
+pItemsNext f ts acc
+  | closeH ts = (rev acc, tl ts)
+  | spH ';' ts = pItems f (tl ts) acc
+  | otherwise = perr "expected ; or }" ts
+
+pDeclBlock ts = pBlock pDecl ts
+
+// == Right-hand sides =============================================================
+
+// sep 0: =, sep 1: ->.
+isSepH 0 ts = spH '=' ts
+isSepH s ts = kwH "->" ts
+
+pRhs s ts = let !(b, ts1) = pBody s ts in
+  if (kwH "where" ts1) (let !(ds, ts2) = pDeclBlock (tl ts1) in (Rhs b ds 1, ts2)) (Rhs b Nil 0, ts1)
+
+pBody s ts
+  | isSepH s ts = let !(e, ts1) = pExp (tl ts) in (BExpr e, ts1)
+  | spH '|' ts = pGuards s ts Nil
+  | otherwise = perr (if (s == 0) "expected = or |" "expected -> or |") ts
+
+pGuards s ts acc = if (spH '|' ts)
+  (let !(qs, ts1) = pQuals (tl ts) Nil in
+   let !(e, ts2) = pExp (if (isSepH s ts1) (tl ts1) (perr (if (s == 0) "expected =" "expected ->") ts1)) in
+   pGuards s ts2 (Cons (qs, e) acc))
+  (BGuards (rev acc), ts)
+
+// == Declarations =================================================================
+
+pDecl [] = perr "expected a declaration" Nil
+pDecl (t : ts)
+  | isKw "data" t = pData ts
+  | isKw "type" t = pTypeDecl ts
+  | isKw "import" t = pImport ts
+  | isKw "class" t = pClass ts
+  | isKw "instance" t = pInst ts
+  | isKw "infixl" t = pFixity 0 ts
+  | isKw "infixr" t = pFixity 1 ts
+  | isKw "infix" t = pFixity 2 ts
+  | isKw "newtype" t = let !(d, ts1) = pData ts in (asNewtype d (Cons t ts), ts1)
+  | isKw "default" t = pDefault ts
+  | isKw "foreign" t \/ isKw "deriving" t
+    = perr "not in Haskell lite (H0)" (Cons t ts)
+  | otherwise = pBind (Cons t ts)
+
+// default (t1, ..., tn) (report 4.3.4): DDefault [t1, ..., tn]; default ()
+// gives DDefault Nil (no defaulting).
+pDefault ts = if (spH '(' ts) (let !(t, ts1) = pAType ts in (DDefault (defaultTypes t), ts1)) (perr "expected ( after default" ts)
+defaultTypes (TCon q n) = if (n == "()") Nil (Cons (TCon q n) Nil)
+defaultTypes (TTuple ts) = ts
+defaultTypes (TParen t) = Cons t Nil
+defaultTypes t = Cons t Nil
+
+// newtype: like data, with exactly one constructor with one field.
+asNewtype (DData n vs cs dr) ts = if (oneField cs) (DNewtype n vs cs dr) (perr "a newtype has exactly one constructor with one field" ts)
+
+oneField ((Con n (t : [])) : []) = True
+oneField ((RCon n (t : []) fs) : []) = True
+oneField cs = False
+
+// infixl/infixr/infix [precedence] op1, op2, ... (an operator or `name`).
+pFixity a ts = let !(p, ts1) = pFixPrec ts in let !(ns, ts2) = pFixOps ts1 in (DFix a p ns, ts2)
+
+pFixPrec ((Lx.TInt v l c) : rest) = if (strlen v == 1) (strat 0 v - '0', rest) (perr "a precedence is 0..9" (Cons (Lx.TInt v l c) rest))
+pFixPrec ts = (9, ts)
+
+pFixOps ts = case (getOp ts)
+  (MOp (Op q n l c) rest -> if (spH ',' rest) (let !(ns, r2) = pFixOps (tl rest) in (Cons n ns, r2)) (Cons n Nil, rest))
+  (NoOp -> perr "expected an operator" ts)
+
+// A signature (x, y :: t) or a binding (lhs = rhs, lhs | g = e ...).
+pBind ts = let !(lhs, ts1) = pInfix ts in
+  if (spH ',' ts1 \/ kwH "::" ts1) (pSig (Cons (sigName lhs ts) Nil) ts1)
+  (let !(rhs, ts2) = pRhs 0 ts1 in (mkBind lhs rhs ts, ts2))
+
+pSig acc ts
+  | spH ',' ts = let !(e, ts1) = pInfix (tl ts) in pSig (Cons (sigName e ts) acc) ts1
+  | otherwise = let !(t, ts1) = pSigType (expectKw "::" ts) in (DSig (rev acc) t, ts1)
+
+sigName (EVar q n l c) ts = n
+sigName (ECon q n l c) ts = n
+sigName e ts = perr "expected a name in a signature" ts
+
+// What kind of binding is it? f p1 p2 = ..., x op y = ..., x = ..., or a pattern.
+mkBind (EVar q n l c) rhs ts = if (n == "_") (DPatBind PWild rhs) (DClause n l c 0 Nil rhs)
+mkBind (EApp f a) rhs ts = appBind f (Cons a Nil) rhs ts
+mkBind (EOps a (((Op q n l c), b) : [])) rhs ts = if (isConName n) (DPatBind (toPat (EOps a (Cons ((Op q n l c), b) Nil))) rhs) (DClause n l c 1 (Cons (toPat a) (Cons (toPat b) Nil)) rhs)
+mkBind e rhs ts = DPatBind (toPat e) rhs
+
+appBind (EApp f a) args rhs ts = appBind f (Cons a args) rhs ts
+appBind (EVar q n l c) args rhs ts = DClause n l c 0 (mapPat args) rhs
+appBind e args rhs ts = DPatBind (toPat (mkApp e args)) rhs
+
+mkApp e [] = e
+mkApp e (a : as) = mkApp (EApp e a) as
+
+mapPat [] = Nil
+mapPat (e : es) = Cons (toPat e) (mapPat es)
+
+// data T a b = C t1 t2 | D ... deriving (...)
+pData ts = let !(n, ts1) = pConName ts in
+  let !(vs, ts2) = pTyVars ts1 Nil in
+  let !(cs, ts3) = if (spH '=' ts2) (pCons (tl ts2) Nil) (Nil, ts2) in
+  let !(ds, ts4) = pDeriving ts3 in (DData n vs cs ds, ts4)
+
+pConName ((Lx.TId q n l c) : ts) = if (q == "" /\ isConName n /\ not (isSymName n)) (n, ts) (perr "expected a type name" (Cons (Lx.TId q n l c) ts))
+pConName ts = perr "expected a type name" ts
+
+pTyVars ((Lx.TId q n l c) : ts) acc = if (q == "" /\ not (isConName n) /\ not (isSymName n) /\ not (reservedId n)) (pTyVars ts (Cons n acc)) (rev acc, Cons (Lx.TId q n l c) ts)
+pTyVars ts acc = (rev acc, ts)
+
+pCons ts acc = let !(con, ts2) = (if (infixConAhead ts) (pInfixCon ts) (pPrefixCon ts)) in
+  if (spH '|' ts2) (pCons (tl ts2) (Cons con acc)) (rev (Cons con acc), ts2)
+
+pPrefixCon ts = let !(n, ts1) = pConName ts in
+  if (spH '{' ts1) (pRecord n (tl ts1) Nil Nil) (let !(fs, ts3) = pFields ts1 Nil in (Con n fs, ts3))
+
+// A constructor written as an operator (Haskell 98, 30 November 2026):
+// `atype conop atype`, the operator a symbol starting with ':' or a
+// backquoted constructor name (`Int :+: Int`, ``a `Pair` b``).
+infixConAhead ts = isConOpH (skipAType ts)
+
+skipAType [] = Nil
+skipAType ((Lx.TId q n l c) : ts) = ts
+skipAType (t : ts) = if (isSp '!' t) (skipAType ts) (if (isSp '(' t \/ isSp '[' t) (skipBal ts 1) Nil)
+
+skipBal [] !d = Nil
+skipBal (t : ts) !d
+  | isSp '(' t \/ isSp '[' t = skipBal ts (d + 1)
+  | isSp ')' t \/ isSp ']' t = if (d == 1) ts (skipBal ts (d - 1))
+  | otherwise = skipBal ts d
+
+isConOpH ((Lx.TId q n l c) : ts) = isSymName n /\ strat 0 n == ':' /\ not (n == "::")
+isConOpH ((Lx.TSpec '`' l c) : (Lx.TId q n l2 c2) : rest) = isConName n
+isConOpH ts = False
+
+pInfixCon ts = let !(a, ts1) = pFieldOne ts in let !(op, ts2) = pConOp ts1 in let !(b, ts3) = pFieldOne ts2 in (Con op (Cons a (Cons b Nil)), ts3)
+
+pFieldOne ts = if (spH '!' ts) (let !(t, ts1) = pAType (tl ts) in (TBangT t, ts1)) (pAType ts)
+
+pConOp ((Lx.TId q n l c) : ts) = (n, ts)
+pConOp ((Lx.TSpec '`' l c) : (Lx.TId q n l2 c2) : (Lx.TSpec '`' l3 c3) : ts) = (n, ts)
+pConOp ts = perr "expected a constructor operator" ts
+
+// The Sapl name of a constructor: H_Name, or for an operator (`:+:`)
+// H_op and the codes of its characters (H_op_58_43_58).
+conSapl n
+  | n == "True" \/ n == "False" = n
+  | n == "()" = "HUnit"
+  | isSymName n = strappend "H_op" (conCodes (T.chars n))
+  | otherwise = strappend "H_" n
+
+conCodes [] = ""
+conCodes (c : cs) = strappend "_" (strappend (T.itoa c) (conCodes cs))
+
+// After C {: fields f1, f2 :: t, f3 :: !t, ... }.
+pRecord n ts tys fns = let !(ns, ts1) = pFieldNames ts Nil in
+  let !(t, ts2) = (if (spH '!' (expectKw "::" ts1)) (let !(a, ts3) = pAType (tl (expectKw "::" ts1)) in (TBangT a, ts3)) (pType (expectKw "::" ts1))) in
+  let tys2 = appendTimes ns t tys, fns2 = appendNames ns fns in
+  if (spH ',' ts2) (pRecord n (tl ts2) tys2 fns2) (RCon n (rev tys2) (rev fns2), expectSp '}' ts2)
+
+pFieldNames ((Lx.TId q nm l c) : ts) acc = if (spH ',' ts) (pFieldNames (tl ts) (Cons nm acc)) (rev (Cons nm acc), ts)
+pFieldNames ts acc = perr "expected a field name" ts
+
+appendTimes [] t acc = acc
+appendTimes (n : ns) t acc = appendTimes ns t (Cons t acc)
+appendNames [] acc = acc
+appendNames (n : ns) acc = appendNames ns (Cons n acc)
+
+// class [ctx =>] C a [where { decls }]
+pClass ts = let !(t, ts1) = pSigType ts in
+  let !(ds, ts2) = pWhereDecls ts1 in classHead (ctxOf t) (headOf t) ds ts2
+classHead ctx (TApp (TCon q c) (TVar v)) ds ts = (DClass ctx c v ds, ts)
+classHead ctx (TParen t) ds ts = classHead ctx t ds ts
+classHead ctx t ds ts = perr "not in Haskell lite (H3): this class head" ts
+
+// instance [ctx =>] C type [where { decls }]
+pInst ts = let !(t, ts1) = pSigType ts in
+  let !(ds, ts2) = pWhereDecls ts1 in instHead (ctxOf t) (headOf t) ds ts2
+instHead ctx (TApp (TCon q c) ty) ds ts = (DInst ctx c ty ds, ts)
+instHead ctx (TParen t) ds ts = instHead ctx t ds ts
+instHead ctx t ds ts = perr "not in Haskell lite (H3): this instance head" ts
+
+pWhereDecls ts = if (kwH "where" ts) (pDeclBlock (tl ts)) (Nil, ts)
+
+ctxOf (TQual c t) = ctxList c
+ctxOf t = Nil
+ctxList (TTuple cs) = cs
+ctxList (TParen c) = ctxList c
+ctxList c = Cons c Nil
+headOf (TQual c t) = t
+headOf t = t
+
+pFields ts acc
+  | spH '!' ts = let !(t, ts1) = pAType (tl ts) in pFields ts1 (Cons (TBangT t) acc)
+  | startsAType ts = let !(t, ts1) = pAType ts in pFields ts1 (Cons t acc)
+  | otherwise = (rev acc, ts)
+
+pDeriving ts = if (kwH "deriving" ts)
+  (if (spH '(' (tl ts)) (balanced (tl ts)) (Cons (head1 (tl ts)) Nil, tl (tl ts)))
+  (Nil, ts)
+
+head1 [] = perr "expected something after deriving" Nil
+head1 (t : ts) = t
+
+// type T a = t
+pTypeDecl ts = let !(n, ts1) = pConName ts in
+  let !(vs, ts2) = pTyVars ts1 Nil in
+  let !(t, ts3) = pType (expectSp '=' ts2) in (DType n vs t, ts3)
+
+// import ...: the tokens up to ; or the end of the block (outside parentheses).
+pImport ts = let !(toks, ts1) = untilSemi ts 0 Nil in (DImport toks, ts1)
+
+untilSemi [] !d acc = (rev acc, Nil)
+untilSemi (t : ts) !d acc
+  | d == 0 /\ (isSp ';' t \/ isSp '}' t \/ isSp '>' t) = (rev acc, Cons t ts)
+  | isSp '(' t = untilSemi ts (d + 1) (Cons t acc)
+  | isSp ')' t = untilSemi ts (d - 1) (Cons t acc)
+  | otherwise = untilSemi ts d (Cons t acc)
+
+// ( ... ) with everything inside, up to the matching parenthesis.
+balanced ts = balancedD ts 0 Nil
+balancedD [] !d acc = perr "expected )" Nil
+balancedD (t : ts) !d acc
+  | isSp '(' t = balancedD ts (d + 1) (Cons t acc)
+  | isSp ')' t = if (d == 1) (rev (Cons t acc), ts) (balancedD ts (d - 1) (Cons t acc))
+  | otherwise = balancedD ts d (Cons t acc)
+
+// == Types ========================================================================
+
+// [context =>] type
+pSigType ts = let !(t, ts1) = pType ts in
+  if (kwH "=>" ts1) (let !(t2, ts2) = pType (tl ts1) in (TQual t t2, ts2)) (t, ts1)
+
+pType ts = let !(t, ts1) = pBType ts in
+  if (kwH "->" ts1) (let !(t2, ts2) = pType (tl ts1) in (TFun t t2, ts2)) (t, ts1)
+
+pBType ts = let !(t, ts1) = pAType ts in pBTypeRest t ts1
+pBTypeRest t ts = if (startsAType ts) (let !(a, ts1) = pAType ts in pBTypeRest (TApp t a) ts1) (t, ts)
+
+startsAType ((Lx.TId q n l c) : r) = not (isSymName n) /\ not (q == "" /\ reservedId n)
+startsAType ((Lx.TSpec ch l c) : r) = ch == '(' \/ ch == '['
+startsAType ts = False
+
+pAType [] = perr "expected a type" Nil
+pAType ((Lx.TId q n l c) : ts)
+  | (q == "" /\ reservedId n) \/ isSymName n = perr "expected a type" (Cons (Lx.TId q n l c) ts)
+  | isConName n = (TCon q n, ts)
+  | otherwise = (TVar n, ts)
+pAType (t : ts)
+  | isSp '(' t = pTParen ts
+  | isSp '[' t = if (spH ']' ts) (TCon "" "[]", tl ts) (let !(a, ts1) = pType ts in (TList a, expectSp ']' ts1))
+  | otherwise = perr "expected a type" (Cons t ts)
+
+pTParen ts
+  | spH ')' ts = (TCon "" "()", tl ts)
+  | spH ',' ts = tupleTCon ts 1
+  | kwH "->" ts = (TCon "" "(->)", expectSp ')' (tl ts))
+  | otherwise = let !(t, ts1) = pSigType ts in
+                if (spH ')' ts1) (TParen t, tl ts1)
+                (if (spH ',' ts1) (pTTupleRest (tl ts1) (Cons t Nil)) (perr "expected )" ts1))
+
+tupleTCon ts !k = if (spH ',' ts) (tupleTCon (tl ts) (k + 1)) (TCon "" (strappend "(" (strappend (commas k) ")")), expectSp ')' ts)
+
+pTTupleRest ts acc = let !(t, ts1) = pSigType ts in
+  if (spH ',' ts1) (pTTupleRest (tl ts1) (Cons t acc)) (TTuple (rev (Cons t acc)), expectSp ')' ts1)
+
+// == Patterns =====================================================================
+
+toPat (EVar q n l c) = if (n == "_") PWild (PVar n l c)
+toPat (ECon q n l c) = PCon q n Nil
+toPat (EApp f a) = conApp f (Cons (toPat a) Nil)
+toPat (ELit x) = PLit x
+toPat (ENeg (ELit x)) = PNegLit x
+toPat (EParen e) = PParen (toPat e)
+toPat (ETuple es) = PTuple (mapPat es)
+toPat (EList es) = PList (mapPat es)
+// n+k (Haskell 98, 30 November 2026): a variable plus an integer literal;
+// desugar.spp makes a guard and a binding of it (only in a clause head).
+toPat (EOps (EVar q n l c) (((Op q2 o l2 c2), (ELit (LInt k l3 c3))) : [])) = if (o == "+" /\ q == "" /\ q2 == "") (PNPlusK n k l c) (POps (toPat (EVar q n l c)) (opsPat (Cons ((Op q2 o l2 c2), ELit (LInt k l3 c3)) Nil)))
+toPat (EOps e rest) = POps (toPat e) (opsPat rest)
+toPat (EAs n l c e) = PAs n l c (toPat e)
+toPat (ELazy e) = PLazy (toPat e)
+toPat (EBang e) = PBang (toPat e)
+toPat (ERec (ECon q n l c) fs) = PRec q n (recPats fs)
+toPat e = error "not a pattern (an expression where a pattern belongs)"
+
+recPats [] = Nil
+recPats ((f, e, l, c) : fs) = Cons (f, toPat e) (recPats fs)
+
+conApp (EApp f a) args = conApp f (Cons (toPat a) args)
+conApp (ECon q n l c) args = PCon q n args
+conApp e args = error "not a pattern (an application without a constructor)"
+
+opsPat [] = Nil
+opsPat (((Op q n l c), e) : rest) = if (isConName n) (Cons ((Op q n l c), toPat e) (opsPat rest)) (error (strappend "not a pattern: operator " n))
+
+// == A module =====================================================================
+
+// [module M [(exports)] where] { topdecls }
+pModule ts = if (kwH "module" ts) (pModHead (tl ts)) (pModBody "" Nil ts)
+
+pModHead ((Lx.TId q n l c) : ts) =
+  let !(exps, ts1) = if (spH '(' ts) (balanced ts) (Nil, ts) in
+  pModBody (strappend q n) exps (expectKw "where" ts1)
+pModHead ts = perr "expected a module name" ts
+
+pModBody nm exps ts = let !(ds, ts1) = pDeclBlock ts in
+  if (atEnd ts1) (Module nm exps ds) (perr "expected the end" ts1)
+
+atEnd [] = True
+atEnd ((Lx.TEnd l c) : ts) = True
+atEnd ts = False
+
+parseModule ts = pModule ts

@@ -1,0 +1,82 @@
+//%% [instellingen] engine=auto
+//%% [markdown]
+// # Auto-Engine Animation: Automatically Switching from JMVM to Wasm (`?engine=auto`)
+//
+// This notebook opens on **Engine: Auto (JMVM + Wasm per cell)**: lightweight
+// cells stay on the JMVM, and as soon as an animation step exceeds **8 ms per
+// tick** on the JMVM, the engine automatically promotes **only that cell** to
+// **WebAssembly (`⚡` in the gutter)** on the next update.
+//
+// Watch it switch on this rotating **Julia fractal**:
+// 1. It starts at `resolution = 8` (`64` tiles): each tick takes well under
+//    `8 ms`, so below the canvas you see `… ms/event · JMVM` (no `⚡` yet).
+// 2. Drag the slider up to **`18`–`24`**: the timing below the canvas rises
+//    above `8 ms/event` and shows `hot → next run: ⚡ Wasm`.
+// 3. Nudge the slider one more step (or press `Shift+Enter`): only the
+//    animation cell gets **`⚡`** in the gutter and **`· ⚡ Wasm`** below the
+//    canvas, and switches to Wasm (3–6× faster per tick!), while the slider and
+//    counter cell stay on the JMVM.
+//
+// Controls: **click** inside the canvas to jump to that angle ·
+// **Space** = pause/resume · **`r`** = reset.
+//%%
+resolution = 8
+//%%
+D.slider 6 28 resolution
+//%%
+T.concat [T.showInt (resolution * resolution), " tiles per frame"]
+//%% [ingeklapt]
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+
+::Julia = { !angle : Float, !running : Bool }
+
+juliaStart = Julia 0.0 True
+
+juliaStep ev m = case ev
+  (D.Tick dt ->
+    if (running m) (Julia (angle m + 0.09) True) m)
+  (D.Click x y ->
+    Julia (atan2 y x) (running m))
+  (D.Key k ->
+    if (k == " ") (Julia (angle m) (running m == False))
+    (if (k == "r") juliaStart m))
+  (_ -> m)
+
+juliaIter !cx !cy !zx !zy !k !maxK =
+  if (k >= maxK) maxK
+  (let zx2 = zx * zx, zy2 = zy * zy in
+   if (zx2 + zy2 > 4.0) k
+   (juliaIter cx cy (zx2 - zy2 + cx) (2.0 * zx * zy + cy) (k + 1) maxK))
+
+juliaColor !k !maxK =
+  if (k == maxK) 0
+  (let r = k % 6 in
+   if (r == 0) 1
+   (if (r == 1) 9
+   (if (r == 2) 3
+   (if (r == 3) 11
+   (if (r == 4) 14 12)))))
+
+juliaTile !n !cx !cy !ix !iy =
+  let step = 1.8 / itof n,
+      x0 = (0.0 - 0.9) + itof ix * step,
+      y0 = 0.9 - itof iy * step,
+      zx = (0.0 - 1.05) + (itof ix + 0.5) / itof n * 2.1,
+      zy = 1.05 - (itof iy + 0.5) / itof n * 2.1,
+      k = juliaIter cx cy zx zy 0 160 in
+  G.GraphRectangle (juliaColor k 160) (G.Pt x0 (y0 - step)) (G.Pt (x0 + step) y0)
+
+juliaField m =
+  let !n = resolution,
+      !a = angle m,
+      !cx = (0.0 - 0.35) + 0.35 * cos a,
+      !cy = 0.45 * sin a in
+  [ juliaTile n cx cy ix iy | iy <- L.range 0 (n - 1), ix <- L.range 0 (n - 1) ]
+
+juliaView m = D.column
+  [ D.text (T.concat ["Julia fractal (", T.showInt resolution, "x", T.showInt resolution, if (running m) ") · running (Space = pause)" ") · paused"])
+  , D.picture (juliaField m)
+  ]
+//%%
+D.animated 40 juliaStart juliaStep juliaView

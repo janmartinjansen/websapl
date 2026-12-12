@@ -1,0 +1,18 @@
+:import "lib/values.spp" as W
+:def ::Counts = { !clicks : Int, !keys : Int }
+:def s = W.packT "[Int]" [1, 2, 3]
+:def st = W.packT "Counts" (Counts 3 4)
+W.unpackT "[Int]" s
+W.unpackT "[ Num ]" s
+W.typeOf s
+clicks (W.unpackT "Counts" st)
+W.unpackT "[Str]" s
+W.unpackT "[Int]" (pack [1, 2])
+try (W.unpackT "Counts" s) (\m -> m)
+:type W.unpackT "[Int]"
+:type W.unpackT "Counts" st
+:type W.packT "[Int]"
+:type W.unpackT "[Itn]" s
+:type W.unpackT "[Int" s
+:type W.packT "[Int]" "x"
+:type W.unpackT "D.Event" s

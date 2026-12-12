@@ -1,0 +1,707 @@
+// Structured C emitter for Toolchain v2.
+// Targets experiments/sapl2c/rt.h directly from LowProg (no string-hacked IR).
+module TcEmitC
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+import "toolchain/backend/low_ir.spp" as L
+
+::list = Nil | Cons !x xs
+
+::COut = COut !cText !cTails
+
+cOutText (COut t _) = t
+cOutTails (COut _ ts) = ts
+
+boolNot True = False
+boolNot False = True
+
+// == Fast Line Packer ========================================================
+
+linesByteLen Nil !acc = acc
+linesByteLen (Cons l r) !acc = linesByteLen r (acc + C.length l + 1)
+
+packLines ls = fillLines ls 0 (strcreate (linesByteLen ls 0))
+
+fillLines Nil _ arr = arr
+fillLines (Cons l r) !i arr = fillLineChars l r i arr
+
+fillLineChars Nil r !i arr = fillLines r (i + 1) (update (chr 10) i arr)
+fillLineChars (Cons c rcs) r !i arr = fillLineChars rcs r (i + 1) (update (chr c) i arr)
+
+// == Small Char-List Helpers =================================================
+
+spaces !n = if (n <= 0) Nil (Cons 32 (spaces (n - 1)))
+
+qstr s = Cons 34 (C.append s (Cons 34 Nil))
+
+cJoin _ Nil = Nil
+cJoin sep (Cons x Nil) = x
+cJoin sep (Cons x r) = C.append x (C.append sep (cJoin sep r))
+
+addLine acc p l = Cons (C.append p l) acc
+addLineIf acc p l = if (C.isNil l) acc (Cons (C.append p l) acc)
+
+// == Operands, Expressions, Conditions =======================================
+
+opTxt (L.OpVar _ n _ _) = n
+opTxt (L.OpInt n) = C.append ['SL('] (C.append (T.intToChars n) [')'])
+opTxt (L.OpChar c) = C.append ['SLC('] (C.append (T.intToChars c) [')'])
+opTxt (L.OpFloat s) = C.append ['setflt('] (C.append s ['f)'])
+opTxt (L.OpCon0 k) = C.append ['CON('] (C.append (T.intToChars k) [')'])
+opTxt L.OpZero = ['SL(0)']
+
+needMaskExpr !m a b =
+  let ta = opTxt a, tb = opTxt b in
+  if (eqnum m 1) ta
+    (if (eqnum m 2) tb
+      (C.append ta (C.append [' | '] tb)))
+
+fastArithC o ta tb =
+  if (T.charsEq o ['+']) (C.append ['('] (C.append ta (C.append [' + '] (C.append tb [')']))))
+    (if (T.charsEq o ['-']) (C.append ['('] (C.append ta (C.append [' - '] (C.append tb [')']))))
+      (let inner = C.append ['SL(NUM('] (C.append ta (C.append [') '] (C.append o (C.append [' NUM('] (C.append tb ['))']))))) in
+       inner))
+
+cmpSlowCode o =
+  if (T.charsEq o ['<=']) ['l']
+    (if (T.charsEq o ['>=']) ['g'] o)
+
+exprToC (L.LeOp o) = opTxt o
+exprToC (L.LeCaf idx) = C.append ['caf_tab['] (C.append (T.intToChars idx) [']'])
+exprToC (L.LeField sc idx) =
+  C.append ['PTR('] (C.append (opTxt sc) (C.append [')['] (C.append (T.intToChars idx) [']'])))
+exprToC (L.LeFastArith o a b) = fastArithC o (opTxt a) (opTxt b)
+exprToC (L.LeSlowArith o a b !m) =
+  let ta = opTxt a, tb = opTxt b,
+      need = needMaskExpr m a b,
+      fast = fastArithC o ta tb,
+      slow = C.append ['arith_slow('] (C.append (Cons 39 (C.append o (Cons 39 [', ']))) (C.append ta (C.append [', '] (C.append tb [')'])))) in
+  C.append ['(LIKELY(!(('] (C.append need (C.append [') & 3)) ? '] (C.append fast (C.append [' : '] (C.append slow [')'])))))
+exprToC (L.LeFastCmp o a b) =
+  C.append ['SL('] (C.append (opTxt a) (C.append [' '] (C.append o (C.append [' '] (C.append (opTxt b) [')'])))))
+exprToC (L.LeSlowEq !isNe a b) =
+  C.append ['SL('] (C.append (slowEqInner isNe (opTxt a) (opTxt b)) [')'])
+exprToC (L.LeSlowOrd o a b !m) =
+  C.append ['SL('] (C.append (slowOrdInner o a b m) [')'])
+exprToC (L.LePurePrim nm ops) = purePrimC nm (C.map opTxt ops)
+
+slowEqInner !isNe ta tb =
+  let opS = if isNe [' != '] [' == '],
+      negS = if isNe ['!'] Nil in
+  C.append ['(UNLIKELY((('] (C.append ta (C.append [') | ('] (C.append tb (C.append [')) & 2) ? ']
+    (C.append negS (C.append ['eq_slow('] (C.append ta (C.append [', '] (C.append tb (C.append [') : ']
+      (C.append ta (C.append opS (C.append tb [')'])))))))))))))
+
+slowOrdInner o a b !m =
+  let ta = opTxt a, tb = opTxt b,
+      need = needMaskExpr m a b,
+      fast = C.append ['('] (C.append ta (C.append [' '] (C.append o (C.append [' '] (C.append tb [')']))))),
+      slow = C.append ['cmp_slow('] (C.append (Cons 39 (C.append (cmpSlowCode o) (Cons 39 [', ']))) (C.append ta (C.append [', '] (C.append tb [')'])))) in
+  C.append ['(LIKELY(!(('] (C.append need (C.append [') & 3)) ? '] (C.append fast (C.append [' : '] (C.append slow [')'])))))
+
+condToC (L.LcExpr v !provenInt) =
+  let tv = opTxt v in
+  if provenInt
+    (C.append ['('] (C.append tv [' != SL(0))']))
+    (C.append ['(truth('] (C.append tv ['))']))
+condToC (L.LcCmp o a b !cmpMode) =
+  if (eqnum cmpMode 0)
+    (C.append ['(('] (C.append (opTxt a) (C.append [' '] (C.append o (C.append [' '] (C.append (opTxt b) ['))']))))))
+    (if (eqnum cmpMode 1)
+      (C.append ['('] (C.append (slowEqInner (T.charsEq o ['!=']) (opTxt a) (opTxt b)) [')']))
+      (C.append ['('] (C.append (slowOrdInner o a b (cmpMode - 1)) [')'])))
+
+purePrimC nm as =
+  let a0 = headOr Nil as,
+      a1 = nthOr Nil 1 as,
+      a2 = nthOr Nil 2 as in
+  if (T.charsEq nm ['strlen']) (C.append ['P_STRLEN('] (C.append a0 [')']))
+  (if (T.charsEq nm ['strat'] \/ T.charsEq nm ['get']) (C.append ['P_STRAT('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['update']) (C.append ['P_UPDATE('] (C.append a0 (C.append [', '] (C.append a1 (C.append [', '] (C.append a2 [')']))))))
+  (if (T.charsEq nm ['writeFile']) (C.append ['P_WRITEFILE('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['printString']) (C.append ['P_PRINTSTRING('] (C.append a0 [')']))
+  (if (T.charsEq nm ['openFile']) (C.append ['P_OPENFILE('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['closeFile']) (C.append ['sys_closefile('] (C.append a0 [')']))
+  (if (T.charsEq nm ['readChar']) (C.append ['sys_readchar('] (C.append a0 [')']))
+  (if (T.charsEq nm ['writeChar']) (C.append ['sys_writechar('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['sysClock']) (C.append ['sys_clock('] (C.append a0 [')']))
+  (if (T.charsEq nm ['itof']) (C.append ['f_itof('] (C.append a0 [')']))
+  (if (T.charsEq nm ['ftoi']) (C.append ['f_ftoi('] (C.append a0 [')']))
+  (if (T.charsEq nm ['atof']) (C.append ['f_atof('] (C.append a0 [')']))
+  (if (T.charsEq nm ['atan2']) (C.append ['f_atan2('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['ord']) (C.append ['SL(NUM('] (C.append a0 ['))']))
+  (if (T.charsEq nm ['chr']) (C.append ['SLC(NUM('] (C.append a0 ['))']))
+  (if (T.charsEq nm ['typeId']) (C.append ['r_typeid('] (C.append a0 [')']))
+  (if (T.charsEq nm ['funcArity']) (C.append ['r_arity('] (C.append a0 [')']))
+  (if (T.charsEq nm ['funcRemaining']) (C.append ['r_remaining('] (C.append a0 [')']))
+  (if (T.charsEq nm ['getField']) (C.append ['r_getfield('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['setField']) (C.append ['r_setfield('] (C.append a0 (C.append [', '] (C.append a1 (C.append [', '] (C.append a2 [')']))))))
+  (if (T.charsEq nm ['fieldIsValue']) (C.append ['r_fieldisvalue('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['readMArray']) (C.append ['r_readm('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['writeMArray']) (C.append ['r_writem('] (C.append a0 (C.append [', '] (C.append a1 (C.append [', '] (C.append a2 [')']))))))
+  (if (T.charsEq nm ['sizeMArray']) (C.append ['r_sizem('] (C.append a0 [')']))
+  (if (T.charsEq nm ['strcmp']) (C.append ['P_STRCMP('] (C.append a0 (C.append [', '] (C.append a1 [')']))))
+  (if (T.charsEq nm ['abs']) (C.append ['f_fabs('] (C.append a0 [')']))
+  (C.append ['f_'] (C.append nm (C.append ['('] (C.append a0 [')']))))))))))))))))))))))))))))))
+
+runtimePrimCFn nm =
+  if (T.charsEq nm ['strappend']) ['str_append']
+  (if (T.charsEq nm ['strslice']) ['str_slice']
+  (if (T.charsEq nm ['strcpy']) ['str_copy']
+  (if (T.charsEq nm ['strcreate']) ['str_create']
+  (if (T.charsEq nm ['readFile']) ['sys_readfile']
+  (if (T.charsEq nm ['readLine']) ['sys_readline']
+  (if (T.charsEq nm ['sysArg']) ['r_sys_arg']
+  (if (T.charsEq nm ['ftoa']) ['f_ftoa']
+  (if (T.charsEq nm ['constrName'] \/ T.charsEq nm ['funcName']) ['r_name']
+  (if (T.charsEq nm ['applyDynamic']) ['r_applydyn']
+  (if (T.charsEq nm ['lookup']) ['r_lookup']
+  (if (T.charsEq nm ['newMArray']) ['r_newmarr']
+  (if (T.charsEq nm ['pack']) ['r_pack']
+  (if (T.charsEq nm ['packMax']) ['r_packmax']
+  (if (T.charsEq nm ['unpack']) ['r_unpack']
+  (error (T.charsToStr (C.append ['emitC: unknown runtime primitive '] nm)))))))))))))))))
+
+headOr dflt Nil = dflt
+headOr _ (Cons x _) = x
+
+nthOr dflt _ Nil = dflt
+nthOr dflt !i (Cons x r) = if (eqnum i 0) x (nthOr dflt (i - 1) r)
+
+// == Shadow-Stack Saves & Call Formatting ====================================
+
+::EmitEnv = EmitEnv !eeCurFn !eeKinds !eeHasTry !eeParams
+
+eeCur (EmitEnv c _ _ _) = c
+eeKinds (EmitEnv _ k _ _) = k
+eeTry (EmitEnv _ _ t _) = t
+eeParams (EmitEnv _ _ _ p) = p
+
+finalKind env o =
+  let cal = L.opCallee o in
+  if (C.isNil cal) (L.opKind o) (C.cmGetOr cal 2 (eeKinds env))
+
+inPV (L.PV p q) o = C.imHas (L.opId o) p \/ C.imHas (L.opId o) q
+
+mustSave env pv o =
+  if (L.opIsVar o)
+    (if (eqnum (finalKind env o) 2) (boolNot (inPV pv o)) False)
+    False
+
+mergeOps xs ys =
+  case xs
+    (Nil -> ys)
+    (Cons x xr -> case ys
+      (Nil -> xs)
+      (Cons y yr ->
+        if (T.charsCmp (opTxt x) (opTxt y) <= 0)
+          (Cons x (mergeOps xr ys))
+          (Cons y (mergeOps xs yr))))
+
+msortOps os !n =
+  if (n <= 1) os
+    (let !h = n / 2 in mergeOps (msortOps (C.take h os) h) (msortOps (C.drop h os) (n - h)))
+
+savedVarNames env pv live =
+  let vs = C.filter (mustSave env pv) (C.imVals live) in
+  C.map opTxt (msortOps vs (C.length vs))
+
+saveSv ns = cJoin [' '] (saveSvL ns 0)
+saveSvL Nil _ = Nil
+saveSvL (Cons n r) !i =
+  Cons (C.append ['sp['] (C.append (T.intToChars i) (C.append ['] = '] (C.append n [';']))))
+       (saveSvL r (i + 1))
+
+saveRs ns = cJoin [' '] (saveRsL ns 0)
+saveRsL Nil _ = Nil
+saveRsL (Cons n r) !i =
+  Cons (C.append n (C.append [' = sp['] (C.append (T.intToChars i) ['];'])))
+       (saveRsL r (i + 1))
+
+spAssign !k vals = cJoin [' '] (spAssignL k vals)
+spAssignL _ Nil = Nil
+spAssignL !k (Cons v r) =
+  Cons (C.append ['sp['] (C.append (T.intToChars k) (C.append ['] = '] (C.append v [';']))))
+       (spAssignL (k + 1) r)
+
+callPre !k vals = spAssign k (C.drop 6 vals)
+
+zeros !n = if (n <= 0) Nil (Cons ['0'] (zeros (n - 1)))
+
+argsC vals =
+  let padded = C.append vals (zeros (6 - C.length vals)) in
+  C.concatMap (\t -> C.append [', '] t) padded
+
+callExpr fc !k vals =
+  let !spOff = k + C.length (C.drop 6 vals) in
+  C.append fc (C.append ['(hp, sp + '] (C.append (T.intToChars spOff) (C.append (argsC (C.take 6 vals)) [')'])))
+
+tailKw env = if (eeTry env) ['return'] ['MUSTTAIL return']
+
+// == Statement Emission ======================================================
+
+emitStmts _ Nil _ acc = acc
+emitStmts env (Cons s r) !ind acc =
+  emitStmts env r ind (emitStm env s ind (spaces (2 * ind)) acc)
+
+emitStm env (L.LsAssign d ex _ _ !dead) _ p acc =
+  if dead acc (addLine acc p (C.append (opTxt d) (C.append [' = '] (C.append (exprToC ex) [';']))))
+emitStm _ (L.LsPrint v !fmt) _ p acc =
+  addLine acc p (emitPrintC (opTxt v) fmt)
+emitStm env (L.LsPrim d prim _ pv af) _ p acc =
+  emitPrim env (savedVarNames env pv af) d prim p acc
+emitStm env (L.LsEval d src pv af) _ p acc =
+  emitEval (savedVarNames env pv af) d src p acc
+emitStm env (L.LsCall d fc vs pv af) _ p acc =
+  emitCall (savedVarNames env pv af) d fc (C.map opTxt vs) p acc
+emitStm _ (L.LsDynCall _ nm _ _ _) _ _ _ =
+  error (T.charsToStr (C.append ['emitC: dyncall not supported in standalone C: '] nm))
+emitStm env (L.LsApply d f vs pv af) _ p acc =
+  emitApply (savedVarNames env pv af) d (opTxt f) (C.map opTxt vs) p acc
+emitStm env (L.LsAlloc ns pv li _ !ck) _ p acc =
+  emitAlloc env ns pv li ck p acc
+emitStm env (L.LsIf cond _ thn els) !ind p acc =
+  let a1 = addLine acc p (C.append ['if '] (C.append (condToC cond) [' {'])),
+      a2 = emitStmts env thn (ind + 1) a1,
+      a3 = addLine a2 p ['} else {'],
+      a4 = emitStmts env els (ind + 1) a3 in
+  addLine a4 p ['}']
+emitStm env (L.LsSwitch scrut alts) !ind p acc =
+  addLine (emitAlts env (opTxt scrut) alts ind p True acc) p ['}']
+emitStm _ (L.LsRet v) _ p acc =
+  addLine acc p (C.append ['RET('] (C.append (opTxt v) [');']))
+emitStm env (L.LsGoto vs) _ p acc =
+  addLine acc p (emitGoto env (C.map opTxt vs))
+emitStm env (L.LsTail fc vs) _ p acc =
+  let vals = C.map opTxt vs,
+      a1 = addLineIf acc p (callPre 0 vals) in
+  addLine a1 p (C.append (tailKw env) (C.append [' '] (C.append (callExpr fc 0 vals) [';'])))
+emitStm _ (L.LsTailDyn nm _) _ _ _ =
+  error (T.charsToStr (C.append ['emitC: tailDyn not supported in standalone C: '] nm))
+emitStm env (L.LsTailAp f vs) _ p acc =
+  emitTailAp env (opTxt f) (C.map opTxt vs) p acc
+emitStm env L.LsFail _ p acc =
+  let nm = L.shownUser (L.fnName (eeCur env)) in
+  addLine acc p (C.append ['nomatch_in('] (C.append (qstr nm) [');']))
+emitStm _ (L.LsRaiseError m) _ p acc =
+  addLine acc p (C.append ['sapl_error(hp, '] (C.append (opTxt m) [');']))
+emitStm _ (L.LsRaiseThrow nr pl) _ p acc =
+  addLine acc p (C.append ['sapl_throw(hp, '] (C.append (opTxt nr) (C.append [', '] (C.append (opTxt pl) [');']))))
+emitStm env (L.LsTry !nr b v h pl pv hs) !ind p acc =
+  emitTry env nr b (opTxt v) h (opTxt pl) (savedVarNames env pv hs) ind p acc
+
+emitPrintC v !fmt =
+  if (eqnum fmt 2) (C.append ['print_s('] (C.append v [');']))
+    (if (eqnum fmt 1) (C.append ['putchar((int)(NUM('] (C.append v [') % 256));']))
+      (C.append ['printf('] (C.append (qstr ['%lld ']) (C.append [', (long long)NUM('] (C.append v ['));'])))))
+
+emitPrim _ vs d (L.ApMkStr raw) p acc =
+  let !k = C.length vs,
+      es = T.escapeCString raw,
+      qs = qstr es,
+      a1 = addLineIf acc p (saveSv vs),
+      call = C.append ['mkstr(hp, sp + '] (C.append (T.intToChars k) (C.append [', '] (C.append qs (C.append [', sizeof('] (C.append qs [') - 1)']))))),
+      a2 = addLine a1 p (C.append ['CALL('] (C.append (opTxt d) (C.append [', '] (C.append call [');'])))) in
+  addLineIf a2 p (saveRs vs)
+emitPrim _ vs d (L.ApRuntime nm ops) p acc =
+  let !k = C.length vs,
+      cfn = runtimePrimCFn nm,
+      vtxts = C.map opTxt ops,
+      args = C.concatMap (\t -> C.append [', '] t) vtxts,
+      a1 = addLineIf acc p (saveSv vs),
+      call = C.append cfn (C.append ['(hp, sp + '] (C.append (T.intToChars k) (C.append args [')']))),
+      a2 = addLine a1 p (C.append ['CALL('] (C.append (opTxt d) (C.append [', '] (C.append call [');'])))) in
+  addLineIf a2 p (saveRs vs)
+
+emitEval vs d src p acc =
+  let a1 = addLine acc p (C.append (opTxt d) (C.append [' = '] (C.append (opTxt src) [';']))) in
+  addLine a1 p (C.append ['EVALK('] (C.append (opTxt d) (C.append [', '] (C.append (T.intToChars (C.length vs))
+    (C.append [', {'] (C.append (saveSv vs) (C.append ['}, {'] (C.append (saveRs vs) ['});']))))))))
+
+emitCall vs d fc vals p acc =
+  let !k = C.length vs,
+      a1 = addLineIf acc p (saveSv vs),
+      a2 = addLineIf a1 p (callPre k vals),
+      a3 = addLine a2 p (C.append ['CALL('] (C.append (opTxt d) (C.append [', '] (C.append (callExpr fc k vals) [');'])))) in
+  addLineIf a3 p (saveRs vs)
+
+emitApply vs d f vals p acc =
+  let !k = C.length vs,
+      !n = C.length vals,
+      a1 = addLineIf acc p (saveSv vs),
+      a2 = if (eqnum n 1)
+             (addLine a1 p (C.append ['CALL('] (C.append (opTxt d) (C.append [', ap1(hp, sp + '] (C.append (T.intToChars k)
+               (C.append [', '] (C.append f (C.append [', '] (C.append (headOr Nil vals) ['));'])))))))))
+             (let a1b = addLine a1 p (spAssign k (Cons f vals)) in
+              addLine a1b p (C.append ['CALL('] (C.append (opTxt d) (C.append [', APPLY_N(hp, sp + ']
+                (C.append (T.intToChars (k + n + 1)) (C.append [', '] (C.append (T.intToChars n) ['));']))))))) in
+  addLineIf a2 p (saveRs vs)
+
+emitAlloc env ns pv li !ck p acc =
+  let !sz = L.nodesSize ns,
+      a1 = if (neqnum ck 0) (emitHeapCheck (savedVarNames env pv li) ck p acc) acc,
+      a2 = addLine a1 p (C.append ['{ cell* r_ = hp; hp += '] (C.append (T.intToChars sz)
+        (C.append ['; CNT_CREATE('] (C.append (T.intToChars (C.length ns)) [');'])))),
+      a3 = emitNodeAddrs ns 0 p a2,
+      a4 = emitNodeFields ns 0 p a3 in
+  addLine a4 p ['}']
+
+emitHeapCheck vs !ck p acc =
+  addLine acc p (C.append ['if (HEAPFULL('] (C.append (T.intToChars ck) (C.append [')) { ']
+    (C.append (saveSv vs) (C.append [' GC('] (C.append (T.intToChars (C.length vs)) (C.append ['); ']
+      (C.append (saveRs vs) [' }']))))))))
+
+emitNodeAddrs Nil _ _ acc = acc
+emitNodeAddrs (Cons nd r) !off p acc =
+  case nd (L.LowNode d _ _ ->
+    let !step = L.nodeSize nd,
+        line = C.append ['  '] (C.append (opTxt d) (C.append [' = TAGP(r_ + '] (C.append (T.intToChars off) [');']))) in
+    emitNodeAddrs r (off + step) p (addLine acc p line))
+
+admToC (L.AdmConstr tid idx nFields) =
+  C.append ['ADM(T_CONSTR, '] (C.append (T.intToChars tid) (C.append [', ']
+    (C.append (T.intToChars idx) (C.append [', '] (C.append (T.intToChars nFields) [')'])))))
+admToC (L.AdmThunk _ !nar) =
+  C.append ['ADM_THUNK('] (C.append (T.intToChars nar) [')'])
+admToC (L.AdmCurried _ !nar) =
+  C.append ['ADM_CURR('] (C.append (T.intToChars nar) [')'])
+
+emitNodeFields Nil _ _ acc = acc
+emitNodeFields (Cons nd r) !off p acc =
+  case nd (L.LowNode _ adm fs ->
+    let !step = L.nodeSize nd,
+        hdr = C.append ['  r_['] (C.append (T.intToChars off) (C.append ['] = '] (C.append (admToC adm) [';']))),
+        flds = emitFieldsC fs (off + 1),
+        fnd = emitExtraFnCell adm (off + C.length fs + 1) in
+    emitNodeFields r (off + step) p (addLine acc p (C.append hdr (C.append flds fnd))))
+
+emitFieldsC Nil _ = Nil
+emitFieldsC (Cons f r) !i =
+  C.append (C.append [' r_['] (C.append (T.intToChars i) (C.append ['] = '] (C.append (opTxt f) [';']))))
+           (emitFieldsC r (i + 1))
+
+emitExtraFnCell (L.AdmConstr _ _ _) _ = Nil
+emitExtraFnCell (L.AdmThunk fnm _) !i = fnCellAssign fnm i
+emitExtraFnCell (L.AdmCurried fnm _) !i = fnCellAssign fnm i
+
+fnCellAssign fnm !i =
+  C.append [' r_['] (C.append (T.intToChars i) (C.append ['] = FNCELL(d_'] (C.append (T.mangleIdent fnm) [');'])))
+
+emitAlts _ _ Nil _ _ _ acc = acc
+emitAlts env sc (Cons (L.LowAlt !i c b) r) !ind p !first acc =
+  let headL = emitAltHead sc i c first (C.isNil r),
+      a1 = addLine acc p headL,
+      a2 = emitStmts env b (ind + 1) a1 in
+  emitAlts env sc r ind p False a2
+
+emitAltHead sc !i c !first !last =
+  if (last /\ boolNot first)
+    (C.append ['} else {   /* '] (C.append c [' */']))
+    (if last
+      (C.append ['{   /* '] (C.append c [' */']))
+      (let pfx = if first Nil ['} else '] in
+       C.append pfx (C.append ['if (AUXF(*PTR('] (C.append sc (C.append [')) == '] (C.append (T.intToChars i)
+         (C.append [') {   /* '] (C.append c [' */']))))))))
+
+emitGoto env vals =
+  let tmps = gotoTmps 0 (C.length vals),
+      regs = C.take 6 (zipAssign (eeParams env) tmps),
+      ext = C.drop 6 tmps in
+  C.append ['{ '] (C.append (cJoin [' '] (zipCell tmps vals)) (C.append [' ']
+    (C.append (cJoin [' '] regs) (C.append [' '] (C.append (gotoExt ext) [' } goto top;'])))))
+
+gotoTmps !i !n = if (i >= n) Nil (Cons (C.append ['n'] (C.append (T.intToChars i) ['_'])) (gotoTmps (i + 1) n))
+
+zipCell (Cons t tr) (Cons v vr) =
+  Cons (C.append ['cell '] (C.append t (C.append [' = '] (C.append v [';'])))) (zipCell tr vr)
+zipCell _ _ = Nil
+
+zipAssign (Cons pp pr) (Cons t tr) =
+  Cons (C.append pp (C.append [' = '] (C.append t [';']))) (zipAssign pr tr)
+zipAssign _ _ = Nil
+
+gotoExt Nil = Nil
+gotoExt ext =
+  C.append (spAssign 0 ext) (C.append [' sp += '] (C.append (T.intToChars (C.length ext)) [';']))
+
+emitTailAp env f vals p acc =
+  if (eqnum (C.length vals) 1)
+    (let v0 = headOr Nil vals in
+     if (eeTry env)
+       (addLine acc p (C.append ['return ap1(hp, sp, '] (C.append f (C.append [', '] (C.append v0 [');'])))))
+       (addLine acc p (C.append ['TAIL_AP1('] (C.append f (C.append [', '] (C.append v0 [');']))))))
+    (let a1 = addLine acc p (spAssign 0 (Cons f vals)),
+         !spOff = C.length vals + 1,
+         !nar = C.length vals in
+     addLine a1 p (C.append (tailKw env) (C.append [' APPLY_N(hp, sp + ']
+       (C.append (T.intToChars spOff) (C.append [', '] (C.append (T.intToChars nar) [');']))))))
+
+emitTry env !nr b v h pl vs !ind p acc =
+  let k = T.intToChars (C.length vs),
+      a1 = addLine acc p (C.append ['{ '] (saveSv vs)),
+      a2 = addLine a1 p (C.append ['  Handler* H_ = push_handler('] (C.append (T.intToChars nr) (C.append [', sp + '] (C.append k [');'])))),
+      a3 = addLine a2 p ['  if (_setjmp(H_->jb) == 0) {'],
+      a4 = addLine a3 p (C.append ['    sp += '] (C.append k [';'])),
+      a5 = emitStmts env b (ind + 2) a4,
+      a6 = addLine a5 p ['    hsp--;'],
+      a7 = addLine a6 p (C.append ['    RET('] (C.append v [');'])),
+      a8 = addLine a7 p ['  } else {'],
+      a9 = addLine a8 p (C.append ['    sp = H_->sp - '] (C.append k (C.append ['; hp = g_hp; ']
+        (C.append pl (C.append [' = g_payload; g_payload = 0; '] (saveRs vs)))))),
+      a10 = emitStmts env h (ind + 2) a9,
+      a11 = addLine a10 p ['  }'] in
+  addLine a11 p ['}']
+
+// == Functions, Wrappers, Metadata Tables, Entry Point =======================
+
+fnParamNames f = C.map (\(A.Param nm _) -> C.append ['p_'] (T.mangleIdent nm)) (L.fnParams f)
+
+fnSigPs f =
+  let ps = C.take 6 (fnParamNames f) in
+  C.append ps (uArgs (C.length ps))
+
+uArgs !i = if (i >= 6) Nil (Cons (C.append ['u'] (C.append (T.intToChars i) ['_'])) (uArgs (i + 1)))
+
+fnSig f =
+  let args = C.concatMap (\x -> C.append [', cell '] x) (fnSigPs f) in
+  C.append ['static R '] (C.append (L.fnCName f) (C.append ['(cell* hp, cell* sp'] (C.append args [')'])))
+
+needsDesc f needT needA =
+  let nm = L.fnName f in
+  C.cmHas nm needT \/ C.cmHas nm needA
+
+declLines Nil _ _ acc = acc
+declLines (Cons f r) needT needA acc =
+  let a1 = Cons (C.append (fnSig f) [';']) acc,
+      a2 = if (needsDesc f needT needA)
+             (Cons (C.append ['static FnDesc d_'] (C.append (T.mangleIdent (L.fnName f)) [';'])) a1)
+             a1 in
+  declLines r needT needA a2
+
+extLoad Nil _ = Nil
+extLoad (Cons x r) !i =
+  Cons (C.append x (C.append [' = sp['] (C.append (T.intToChars i) ['];']))) (extLoad r (i + 1))
+
+emitFunc kinds needT needA (L.LowFunc f _ stmts temps !hasTry _ _) =
+  let pnames = fnParamNames f,
+      env = EmitEnv f kinds hasTry pnames,
+      ext = C.drop 6 pnames,
+      locs = C.append ext (C.map opTxt temps),
+      a0 = Cons (C.append (fnSig f) [' {']) Nil,
+      a1 = if (C.isNil locs) a0 (Cons (C.append ['  cell '] (C.append (cJoin [', '] locs) [';'])) a0),
+      a2 = Cons [' top: ;'] a1,
+      a3 = if (C.isNil ext) a2
+             (Cons (C.append ['  '] (C.append (cJoin [' '] (extLoad ext (0 - C.length ext)))
+               (C.append [' sp -= '] (C.append (T.intToChars (C.length ext)) [';'])))) a2),
+      a4 = emitStmts env stmts 1 a3,
+      a5 = Cons ['}'] a4,
+      !(linesRev, entryTails) = emitEntries f needT needA a5 in
+  (C.reverse linesRev, entryTails)
+
+eArgs !i !n = if (i >= n) Nil (Cons (C.append ['e'] (T.intToChars i)) (eArgs (i + 1) n))
+
+preLine pre acc = if (C.isNil pre) acc (Cons (C.append ['  '] pre) acc)
+
+emitEntries f needT needA acc =
+  let nm = L.fnName f,
+      mangled = T.mangleIdent nm,
+      !ar = L.fnArity f,
+      args = eArgs 0 ar,
+      pre = callPre 0 args,
+      call = callExpr (L.fnCName f) 0 args,
+      !nt = C.cmHas nm needT,
+      !na = C.cmHas nm needA,
+      a1 = if nt (emitThunkEntry f mangled args pre call acc) acc,
+      a2 = if na (emitApEntries f mangled ar args pre call a1) a1,
+      a3 = if (nt \/ na) (Cons (emitFnDesc f mangled ar nt na) a2) a2,
+      tails = if na (Cons (C.append ['a_'] mangled, L.fnCName f) (Cons (C.append ['s_'] mangled, L.fnCName f) Nil)) Nil in
+  (Cons Nil a3, tails)
+
+thunkArgs Nil _ = Nil
+thunkArgs (Cons a r) !i =
+  Cons (C.append a (C.append [' = PTR(self)['] (C.append (T.intToChars i) [']']))) (thunkArgs r (i + 1))
+
+emitThunkEntry f n args pre call acc =
+  let a1 = Cons (C.append ['static R t_'] (C.append n ['(KP) {'])) acc,
+      a2 = Cons ['  cell self = a0;'] a1,
+      a3 = if (C.isNil args) a2 (Cons (C.append ['  cell '] (C.append (cJoin [', '] (thunkArgs args 1)) [';'])) a2),
+      a4 = Cons ['  *sp++ = self;'] a3,
+      a5 = preLine pre (emitEntryBody f args a4),
+      a6 = Cons (C.append ['  R r = '] (C.append call [';'])) a5,
+      a7 = Cons ['  UPDATE(sp[-1], r.v);'] a6,
+      a8 = Cons ['  return r;'] a7 in
+  Cons ['}'] a8
+
+apArgs Nil _ = Nil
+apArgs (Cons a Nil) _ = Cons (C.append a [' = xl_']) Nil
+apArgs (Cons a r) !i =
+  Cons (C.append a (C.append [' = PTR(fn_)['] (C.append (T.intToChars i) [']']))) (apArgs r (i + 1))
+
+stackArgs Nil _ = Nil
+stackArgs (Cons a r) !i =
+  Cons (C.append a (C.append [' = sp['] (C.append (T.intToChars i) [']']))) (stackArgs r (i + 1))
+
+emitApEntries f n !ar args pre call acc =
+  let a1 = Cons (C.append ['static R a_'] (C.append n ['(KP) {'])) acc,
+      a2 = Cons ['  cell fn_ = a0, xl_ = a1;'] a1,
+      a3 = Cons (C.append ['  cell '] (C.append (cJoin [', '] (apArgs args 1)) [';'])) a2,
+      a4 = preLine pre (emitEntryBody f args a3),
+      a5 = Cons (C.append ['  MUSTTAIL return '] (C.append call [';'])) a4,
+      a6 = Cons ['}'] a5,
+      b1 = Cons (C.append ['static R s_'] (C.append n ['(KP) {'])) a6,
+      b2 = if (C.isNil args) b1 (Cons (C.append ['  cell '] (C.append (cJoin [', '] (stackArgs args (0 - ar))) [';'])) b1),
+      b3 = Cons (C.append ['  sp -= '] (C.append (T.intToChars ar) [';'])) b2,
+      b4 = preLine pre (emitEntryBody f args b3),
+      b5 = Cons (C.append ['  MUSTTAIL return '] (C.append call [';'])) b4 in
+  Cons ['}'] b5
+
+emitEntryBody f args acc = emitEntryBodyLoop (L.fnParams f) 0 args acc
+
+emitEntryBodyLoop Nil _ _ acc = acc
+emitEntryBodyLoop (Cons (A.Param _ !strict) r) !i args acc =
+  let acc2 = if strict (Cons (emitEntryEval args i) acc) acc in
+  emitEntryBodyLoop r (i + 1) args acc2
+
+emitEntryEval args !i =
+  let others = withoutIdx args i 0 in
+  C.append ['  EVALK('] (C.append (nthOr Nil i args) (C.append [', '] (C.append (T.intToChars (C.length others))
+    (C.append [', {'] (C.append (saveSv others) (C.append ['}, {'] (C.append (saveRs others) ['});'])))))))
+
+withoutIdx Nil _ _ = Nil
+withoutIdx (Cons x r) !i !j =
+  if (eqnum i j) (withoutIdx r i (j + 1)) (Cons x (withoutIdx r i (j + 1)))
+
+emitFnDesc f n !ar !nt !na =
+  let tf = if nt (C.append ['t_'] n) ['0'],
+      af = if na (C.append ['a_'] n) ['0'],
+      sf = if na (C.append ['s_'] n) ['0'] in
+  C.append ['static FnDesc d_'] (C.append n (C.append [' = { '] (C.append (T.intToChars ar) (C.append [', ']
+    (C.append tf (C.append [', '] (C.append af (C.append [', '] (C.append sf (C.append [', ']
+      (C.append (qstr (L.shownName (L.fnName f))) [' };'])))))))))))
+
+conNameOf cis acc =
+  let a1 = Cons ['static const char* con_name_of(int tid, int aux) {'] acc,
+      a2 = Cons ['  switch (tid * 256 + aux) {'] a1,
+      a3 = conNameCases cis a2,
+      a4 = Cons ['  }'] a3,
+      a5 = Cons (C.append ['  return '] (C.append (qstr ['?']) [';'])) a4 in
+  Cons ['}'] a5
+
+conNameCases Nil acc = acc
+conNameCases (Cons (L.ConInfo nm (L.AdtInfo !tid !idx _ _) _) r) acc =
+  let line = C.append ['    case '] (C.append (T.intToChars (256 * tid + idx)) (C.append [': return '] (C.append (qstr nm) [';']))) in
+  conNameCases r (Cons line acc)
+
+lookupFind ctx needT needA acc =
+  let a1 = Cons ['static int lookup_find(const char* name, FnDesc** d, int* tid, int* aux, int* ar) {'] acc,
+      a2 = if (L.ctxUsesLookup ctx)
+             (lookupCons (L.ctxCons ctx) (lookupFuncs (L.ctxFuncs ctx) needT needA a1))
+             a1,
+      a3 = Cons ['  (void)name; (void)d; (void)tid; (void)aux; (void)ar; return 0;'] a2 in
+  Cons ['}'] a3
+
+lookupFuncs Nil _ _ acc = acc
+lookupFuncs (Cons f r) needT needA acc =
+  let nm = L.fnName f,
+      !skip = T.charsStartsWith ['__con_'] nm \/ boolNot (needsDesc f needT needA),
+      acc2 = if skip acc
+               (Cons (C.append ['  if (!strcmp(name, '] (C.append (qstr (L.shownUser nm))
+                 (C.append [')) { *d = &d_'] (C.append (T.mangleIdent nm) ['; return 1; }'])))) acc) in
+  lookupFuncs r needT needA acc2
+
+lookupCons Nil acc = acc
+lookupCons (Cons (L.ConInfo nm (L.AdtInfo !tid !idx !ar _) _) r) acc =
+  let line = if (eqnum ar 0)
+               (C.append ['  if (!strcmp(name, '] (C.append (qstr nm) (C.append [')) { *d = NULL; *tid = ']
+                 (C.append (T.intToChars tid) (C.append ['; *aux = '] (C.append (T.intToChars idx) ['; *ar = 0; return 1; }']))))))
+               (C.append ['  if (!strcmp(name, '] (C.append (qstr nm)
+                 (C.append [')) { *d = &d_'] (C.append (T.mangleIdent (C.append ['__con_'] nm)) ['; return 1; }'])))) in
+  lookupCons r (Cons line acc)
+
+strictMaskExpr ps =
+  let idxs = strictBitIdxs ps 0 in
+  if (C.isNil idxs)
+    ['0ull']
+    (C.append ['('] (C.append (cJoin [' | '] (C.map (\i -> C.append ['(1ull << '] (C.append (T.intToChars i) [')'])) idxs)) [')']))
+
+strictBitIdxs Nil _ = Nil
+strictBitIdxs (Cons (A.Param _ !strict) r) !i =
+  if (strict /\ i < 64) (Cons i (strictBitIdxs r (i + 1))) (strictBitIdxs r (i + 1))
+
+dynTabel ctx acc =
+  if (L.ctxUsesDyn ctx)
+    (let a1 = Cons ['static const DynFn dyn_fns[] = {'] acc,
+         a2 = dynFuncs (L.ctxFuncs ctx) a1,
+         a3 = dynCons (L.ctxCons ctx) a2,
+         a4 = Cons ['};'] a3 in
+     Cons ['static int dyn_tabel(const DynFn** t) { *t = dyn_fns; return (int)(sizeof dyn_fns / sizeof dyn_fns[0]); }'] a4)
+    (Cons ['static int dyn_tabel(const DynFn** t) { *t = NULL; return 0; }'] acc)
+
+dynFuncs Nil acc = acc
+dynFuncs (Cons f r) acc =
+  let line = C.append ['  { '] (C.append (qstr (L.shownUser (L.fnName f))) (C.append [', NULL, &d_']
+               (C.append (T.mangleIdent (L.fnName f)) (C.append [', 0, 0, '] (C.append (T.intToChars (L.fnArity f))
+                 (C.append [', '] (C.append (strictMaskExpr (L.fnParams f)) [' },']))))))) in
+  dynFuncs r (Cons line acc)
+
+dynCons Nil acc = acc
+dynCons (Cons (L.ConInfo nm (L.AdtInfo !tid !idx !ar _) tn) r) acc =
+  let dp = if (ar > 0) (C.append [', &d_'] (T.mangleIdent (C.append ['__con_'] nm))) [', NULL'],
+      line = C.append ['  { '] (C.append (qstr nm) (C.append [', '] (C.append (qstr tn) (C.append dp
+        (C.append [', '] (C.append (T.intToChars tid) (C.append [', '] (C.append (T.intToChars idx)
+          (C.append [', '] (C.append (T.intToChars ar) [', 0ull },'])))))))))) in
+  dynCons r (Cons line acc)
+
+conDefs Nil = Nil
+conDefs ns =
+  Cons (C.append ['#define NCON '] (T.intToChars (C.length ns)))
+    (Cons (C.append ['#define CON_INIT { '] (C.append (cJoin [', '] (C.map conInitC ns)) [' }'])) Nil)
+
+conInitC (L.ConInfo _ (L.AdtInfo !tid !idx _ _) _) =
+  C.append ['ADM(T_CONSTR, '] (C.append (T.intToChars tid) (C.append [', '] (C.append (T.intToChars idx) [', 1)'])))
+
+startLine ctx =
+  let cafs = L.ctxCafs ctx,
+      initCafs = C.concatMap cafInitC cafs,
+      cnt = if (C.isNil cafs) Nil (C.append [' CNT_CREATE('] (C.append (T.intToChars (C.length cafs)) [');'])),
+      en = L.ctxEntryName ctx,
+      startF = case (L.ctxFunc ctx en)
+                 (C.Some f -> f)
+                 (C.None -> error "emitC: entry function missing\n") in
+  C.append ['static R sapl_start(KP) {'] (C.append initCafs (C.append cnt
+    (C.append [' MUSTTAIL return '] (C.append (L.fnCName startF) (C.append ['(hp, sp'] (C.append (argsC Nil) ['); }']))))))
+
+cafInitC f =
+  C.append [' caf_tab['] (C.append (T.intToChars (L.fnCafIdx f))
+    (C.append ['] = TAGP(hp); hp[0] = ADM_THUNK(0); hp[1] = FNCELL(d_'] (C.append (T.mangleIdent (L.fnName f)) ['); hp += 2;'])))
+
+// == Top-level Entry Point ===================================================
+
+emitC !legacyRes lp =
+  let ctx = L.lpCtx lp,
+      lfs = L.lpFuncs lp,
+      fs = L.ctxFuncs ctx,
+      kinds = L.lpKinds lp,
+      needT = L.lpNeedT lp,
+      needA = L.lpNeedA lp,
+      !isMain = L.ctxIsMain ctx,
+      entryDefine = if isMain
+                      (Cons ['#define SAPL_MAIN_ENTRY'] Nil)
+                      (if legacyRes Nil (Cons ['#define SAPL_NO_RES_PREFIX'] Nil)),
+      headLines = Cons ['/* Generated by Toolchain v2 (emit_c.spp); do not edit manually */']
+                    (C.append entryDefine
+                      (Cons (C.append ['#define NCAFS '] (T.intToChars (C.length (L.ctxCafs ctx))))
+                        (C.append (conDefs (L.ctxNullaryCons ctx))
+                          (Cons (C.append ['#include '] (qstr ['rt.h'])) (Cons Nil Nil))))),
+      decls = C.reverse (Cons Nil (declLines fs needT needA Nil)),
+      fnResults = C.map (emitFunc kinds needT needA) lfs,
+      fnLines = C.concatMap (\(ls, _) -> ls) fnResults,
+      entryTails = C.concatMap (\(_, ts) -> ts) fnResults,
+      tailLines = C.reverse (Cons (startLine ctx)
+                    (dynTabel ctx (lookupFind ctx needT needA (conNameOf (L.ctxCons ctx) Nil)))),
+      allLines = C.append headLines (C.append decls (C.append fnLines tailLines)),
+      !text = packLines allLines,
+      allTails = C.append (L.lpTails lp) entryTails in
+  COut text allTails

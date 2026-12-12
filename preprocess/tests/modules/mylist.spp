@@ -1,0 +1,21 @@
+// Test module for qualified imports (preprocess/modules.cfp).
+// Uses stdlib as a module, not through #import (a module may not do that).
+module MyList
+import "lib/stdlib.cfp" as Std (..)
+
+::Opt = None | Some !x
+
+range a b = if (a > b) Nil (Cons a (range (a + 1) b))
+
+sum xs = foldl plus 0 xs
+
+plus a b = a + b
+
+// Collides on purpose with the function of the same name in extra.spp and with stdlib's map.
+map f xs = Std.map f xs
+
+headOpt xs = case xs (Nil -> None) (Cons x rest -> Some x)
+
+fromOpt dflt o = case o (None -> dflt) (Some v -> v)
+
+show_Some o = "Some!"

@@ -1,0 +1,968 @@
+// Core compiler middle passes (strictness inference, stage 1 boolean
+// short-circuiting with join sharing, stage 2 lazy tagging, stage 3 lifting,
+// stage 4 retagging + __ap helpers, validation, and reachability pruning).
+// Uses balanced C.CharsMap throughout to avoid quadratic lookups.
+module TcCorePasses
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/core_parse.spp" as P
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+slashBackslash =: Cons '/' (Cons 92 Nil)
+backslashSlash =: Cons 92 (Cons '/' Nil)
+isBoolConnective op = T.charsEq op slashBackslash \/ T.charsEq op backslashSlash
+
+buildFuncMap funcs =
+  C.foldl (\m (R.Func n ps b) -> C.cmPut n (R.Func n ps b) m) C.cmEmpty funcs
+
+buildConFieldsMap adts =
+  C.foldl (\m (R.Adt _ cs) ->
+    C.foldl (\m2 (R.AdtCon cn ss) -> C.cmPut cn ss m2) m cs) C.cmEmpty adts
+
+conFields con conMap =
+  C.optOr (error (T.charsToStr (C.append ['core_passes: unknown constructor '] con))) (C.cmGet con conMap)
+
+// == Validation & reachability pruning =======================================
+
+checkHasEntry entryMode funcs =
+  let fmap = buildFuncMap funcs in
+  case entryMode
+    (1 -> if (C.cmHas ['start'] fmap) True (error "core: missing 'start' entrypoint\n"))
+    (2 -> if (C.cmHas ['main'] fmap) True (error "core: missing 'main' entrypoint\n"))
+    (_ -> if (C.cmHas ['start'] fmap \/ C.cmHas ['main'] fmap) True (error "core: neither 'main' nor 'start' defined\n"))
+
+checkNoDuplicateNames funcs = checkDupAcc funcs C.cmEmpty
+checkDupAcc Nil _ = True
+checkDupAcc (Cons (R.Func n _ _) rest) seen =
+  if (C.cmHas n seen)
+    (error (T.charsToStr (C.append ['core: duplicate function definition: '] n)))
+    (checkDupAcc rest (C.cmPut n True seen))
+
+checkNoUnknownNames knownTopSet funcs =
+  C.all (\(R.Func fname ps body) ->
+    let locals0 = C.cmSetAll (C.map R.paramName ps) C.cmEmpty in
+    checkUnknownExpr fname knownTopSet locals0 body) funcs
+
+checkUnknownExpr fname topSet locals (R.EVar v) =
+  if (C.cmHas v locals) True
+    (error (T.charsToStr (C.append ['core: unknown name '] (C.append v (C.append [' in function '] fname)))))
+checkUnknownExpr fname topSet locals (R.EApp n as) =
+  if (C.cmHas n locals \/ C.cmHas n topSet \/ P.isBuiltin n)
+    (C.all (checkUnknownExpr fname topSet locals) as)
+    (error (T.charsToStr (C.append ['core: unknown function '] (C.append n (C.append [' in function '] fname)))))
+checkUnknownExpr fname topSet locals (R.EIf c t e) =
+  checkUnknownExpr fname topSet locals c /\
+  checkUnknownExpr fname topSet locals t /\
+  checkUnknownExpr fname topSet locals e
+checkUnknownExpr fname topSet locals (R.EPrim _ as) = C.all (checkUnknownExpr fname topSet locals) as
+checkUnknownExpr fname topSet locals (R.ECt _ as) = C.all (checkUnknownExpr fname topSet locals) as
+checkUnknownExpr fname topSet locals (R.ECase sc brs) =
+  checkUnknownExpr fname topSet locals sc /\
+  C.all (\(R.CaseBranch _ vs b) -> checkUnknownExpr fname topSet (C.cmSetAll vs locals) b) brs
+checkUnknownExpr fname topSet locals (R.ELet ls b) =
+  let locals2 = C.cmSetAll (C.map R.bindName ls) locals in
+  C.all (\(R.LetBind _ _ r) -> checkUnknownExpr fname topSet locals2 r) ls /\
+  checkUnknownExpr fname topSet locals2 b
+checkUnknownExpr fname topSet locals (R.ETry b h) =
+  checkUnknownExpr fname topSet locals b /\ checkUnknownExpr fname topSet locals h
+checkUnknownExpr fname topSet locals (R.EThrow nr p) =
+  checkUnknownExpr fname topSet locals nr /\ checkUnknownExpr fname topSet locals p
+checkUnknownExpr fname topSet locals (R.ESeq a b) =
+  checkUnknownExpr fname topSet locals a /\ checkUnknownExpr fname topSet locals b
+checkUnknownExpr _ _ _ _ = True
+
+// Reachability pruning (preserving show_ / render_ reflection hooks).
+collectRefsAcc (R.EVar v) acc = C.cmPut v True acc
+collectRefsAcc (R.EApp n as) acc = collectRefsList as (C.cmPut n True acc)
+collectRefsAcc (R.ECt n as) acc = collectRefsList as (C.cmPut n True acc)
+collectRefsAcc (R.EPrim _ as) acc = collectRefsList as acc
+collectRefsAcc (R.EIf c t e) acc = collectRefsAcc e (collectRefsAcc t (collectRefsAcc c acc))
+collectRefsAcc (R.ECase sc brs) acc =
+  C.foldl (\a (R.CaseBranch _ _ b) -> collectRefsAcc b a) (collectRefsAcc sc acc) brs
+collectRefsAcc (R.ELet ls b) acc =
+  C.foldl (\a (R.LetBind _ _ r) -> collectRefsAcc r a) (collectRefsAcc b acc) ls
+collectRefsAcc (R.ELazy x) acc = collectRefsAcc x acc
+collectRefsAcc (R.EThunk x) acc = collectRefsAcc x acc
+collectRefsAcc (R.EClosure x) acc = collectRefsAcc x acc
+collectRefsAcc (R.EEval x) acc = collectRefsAcc x acc
+collectRefsAcc (R.ETry b h) acc = collectRefsAcc h (collectRefsAcc b acc)
+collectRefsAcc (R.EThrow nr p) acc = collectRefsAcc p (collectRefsAcc nr acc)
+collectRefsAcc (R.ESeq a b) acc = collectRefsAcc b (collectRefsAcc a acc)
+collectRefsAcc _ acc = acc
+
+collectRefsList Nil acc = acc
+collectRefsList (Cons e rest) acc = collectRefsList rest (collectRefsAcc e acc)
+
+isReflectionHook n = T.charsStartsWith ['show_'] n \/ T.charsStartsWith ['render_'] n
+
+pruneReachable roots (R.RetagProg funcs adts cafs extArities kindHints) =
+  let fmap = buildFuncMap funcs,
+      hookRoots = C.filter isReflectionHook (C.map R.funcName funcs),
+      allRoots = C.append roots hookRoots,
+      visited = bfsReach allRoots fmap C.cmEmpty,
+      funcs2 = C.filter (\f -> C.cmHas (R.funcName f) visited) funcs,
+      cafs2 = C.filter (\c -> C.cmHas c visited) cafs in
+  R.RetagProg funcs2 adts cafs2 extArities kindHints
+
+bfsReach Nil _ vis = vis
+bfsReach (Cons n rest) fmap vis =
+  if (C.cmHas n vis)
+    (bfsReach rest fmap vis)
+    (case (C.cmGet n fmap)
+      (C.None -> bfsReach rest fmap (C.cmPut n True vis))
+      (C.Some (R.Func _ _ body) ->
+        let refs = C.map (\(k, _) -> k) (C.cmToList (collectRefsAcc body C.cmEmpty)) in
+        bfsReach (C.append refs rest) fmap (C.cmPut n True vis)))
+
+// == Strictness Inference (monotonic fixpoint) ===============================
+
+isStrictBothOp op =
+  T.charsEq op ['+'] \/ T.charsEq op ['-'] \/ T.charsEq op ['*'] \/
+  T.charsEq op ['/'] \/ T.charsEq op ['%'] \/ T.charsEq op ['^'] \/
+  T.charsEq op ['<'] \/ T.charsEq op ['<='] \/ T.charsEq op ['>'] \/
+  T.charsEq op ['>='] \/ T.charsEq op ['=='] \/ T.charsEq op ['!=']
+
+isStrictLeftOp op = T.charsEq op slashBackslash \/ T.charsEq op backslashSlash
+
+paramStrictIn p fmap conMap (R.EVar v) = T.charsEq v p
+paramStrictIn p fmap conMap (R.EPrim op (Cons l (Cons r Nil))) =
+  if (isStrictBothOp op)
+    (paramStrictIn p fmap conMap l \/ paramStrictIn p fmap conMap r)
+    (if (isStrictLeftOp op) (paramStrictIn p fmap conMap l) False)
+paramStrictIn p fmap conMap (R.ESeq a _) = paramStrictIn p fmap conMap a
+paramStrictIn p fmap conMap (R.EIf c t e) =
+  paramStrictIn p fmap conMap c \/ (paramStrictIn p fmap conMap t /\ paramStrictIn p fmap conMap e)
+paramStrictIn p fmap conMap (R.ECase sc brs) =
+  paramStrictIn p fmap conMap sc \/
+  (boolNot (C.isNil brs) /\ C.all (\(R.CaseBranch _ vs b) ->
+    case b
+      (R.ENoMatch -> True)
+      (_ -> boolNot (C.elemBy T.charsEq p vs) /\ paramStrictIn p fmap conMap b)) brs)
+paramStrictIn p fmap conMap (R.EApp n as) =
+  case (C.cmGet n fmap)
+    (C.Some (R.Func _ ps _) ->
+      if (eqnum (C.length ps) (C.length as))
+        (anyStrictArg p fmap conMap ps as)
+        False)
+    (C.None -> False)
+paramStrictIn p fmap conMap (R.ELet ls b) =
+  if (C.any (\lb -> T.charsEq (R.bindName lb) p) ls)
+    False
+    (paramStrictIn p fmap conMap b \/
+     case b
+       (R.EVar bn -> C.any (\(R.LetBind ln _ rhs) ->
+          T.charsEq ln bn /\
+          case rhs
+            (R.ECt cname fields -> anyStrictField p fmap conMap (conFields cname conMap) fields)
+            (_ -> False)) ls)
+       (_ -> False))
+paramStrictIn _ _ _ _ = False
+
+anyStrictArg _ _ _ Nil _ = False
+anyStrictArg _ _ _ _ Nil = False
+anyStrictArg p fmap conMap (Cons (R.Param _ s) ps) (Cons a as) =
+  if (s /\ paramStrictIn p fmap conMap a) True (anyStrictArg p fmap conMap ps as)
+
+anyStrictField _ _ _ Nil _ = False
+anyStrictField _ _ _ _ Nil = False
+anyStrictField p fmap conMap (Cons s ss) (Cons a as) =
+  if (s /\ paramStrictIn p fmap conMap a) True (anyStrictField p fmap conMap ss as)
+
+strictRound !changed fmap conMap Nil accRev = (C.reverse accRev, changed)
+strictRound !changed fmap conMap (Cons (R.Func n ps body) rest) accRev =
+  let !(ps2, ch2) = inferParams changed body fmap conMap ps Nil in
+  strictRound ch2 fmap conMap rest (Cons (R.Func n ps2 body) accRev)
+
+inferParams !changed _ _ _ Nil accRev = (C.reverse accRev, changed)
+inferParams !changed body fmap conMap (Cons (R.Param pn s) rest) accRev =
+  if s
+    (inferParams changed body fmap conMap rest (Cons (R.Param pn True) accRev))
+    (let !nowStrict = paramStrictIn pn fmap conMap body in
+     inferParams (changed \/ nowStrict) body fmap conMap rest (Cons (R.Param pn nowStrict) accRev))
+
+inferStrictLoop !rounds _ _ funcs | rounds <= 0 = funcs
+inferStrictLoop !rounds extMap conMap ownFuncs =
+  let fmap = C.foldl (\m (R.Func n ps b) -> C.cmPut n (R.Func n ps b) m) extMap ownFuncs,
+      !(own2, changed) = strictRound False fmap conMap ownFuncs Nil in
+  if changed (inferStrictLoop (rounds - 1) extMap conMap own2) own2
+
+inferStrictnessExt ownFuncs extFuncs adts =
+  let extMap = buildFuncMap extFuncs,
+      conMap = buildConFieldsMap adts in
+  inferStrictLoop (C.length ownFuncs + 5) extMap conMap ownFuncs
+
+// == Stage 1: Boolean short-circuiting with join sharing (stage1J) ===========
+
+s1IsAtomic (R.EVar _) = True
+s1IsAtomic (R.ENum _) = True
+s1IsAtomic (R.EStr _) = True
+s1IsAtomic (R.EFloat _) = True
+s1IsAtomic R.ENoMatch = True
+s1IsAtomic _ = False
+
+s1FreeVars locals e = C.map (\(k, _) -> k) (C.cmToList (s1FvAcc locals C.cmEmpty e C.cmEmpty))
+
+s1FvAcc locals bound (R.EVar v) acc =
+  if (C.cmHas v locals /\ boolNot (C.cmHas v bound)) (C.cmPut v True acc) acc
+s1FvAcc locals bound (R.EApp n as) acc =
+  s1FvList locals bound as (if (C.cmHas n locals /\ boolNot (C.cmHas n bound)) (C.cmPut n True acc) acc)
+s1FvAcc locals bound (R.EPrim _ as) acc = s1FvList locals bound as acc
+s1FvAcc locals bound (R.ECt _ as) acc = s1FvList locals bound as acc
+s1FvAcc locals bound (R.EIf c t e) acc = s1FvAcc locals bound e (s1FvAcc locals bound t (s1FvAcc locals bound c acc))
+s1FvAcc locals bound (R.ECase sc brs) acc =
+  C.foldl (\a (R.CaseBranch _ vs b) -> s1FvAcc locals (C.cmSetAll vs bound) b a) (s1FvAcc locals bound sc acc) brs
+s1FvAcc locals bound (R.ELet ls b) acc =
+  let b2 = C.cmSetAll (C.map R.bindName ls) bound in
+  C.foldl (\a (R.LetBind _ _ r) -> s1FvAcc locals b2 r a) (s1FvAcc locals b2 b acc) ls
+s1FvAcc locals bound (R.ETry b h) acc = s1FvAcc locals bound h (s1FvAcc locals bound b acc)
+s1FvAcc locals bound (R.EThrow nr p) acc = s1FvAcc locals bound p (s1FvAcc locals bound nr acc)
+s1FvAcc locals bound (R.ESeq a b) acc = s1FvAcc locals bound b (s1FvAcc locals bound a acc)
+s1FvAcc _ _ _ acc = acc
+
+s1FvList _ _ Nil acc = acc
+s1FvList locals bound (Cons e rest) acc = s1FvList locals bound rest (s1FvAcc locals bound e acc)
+
+s1ShareBranch fname locals expr !ctr joins =
+  if (s1IsAtomic expr)
+    (expr, ctr, joins)
+    (let !ctr1 = ctr + 1,
+         jname = C.append fname (C.append ['_j'] (T.intToChars ctr1)),
+         fvs = s1FreeVars locals expr in
+     if (C.isNil fvs)
+       (let jfunc = R.Func jname (Cons (R.Param ['__jdummy'] False) Nil) expr in
+        (R.EApp jname (Cons (R.ENum 0) Nil), ctr1, C.append joins (Cons jfunc Nil)))
+       (let ps = C.map (\v -> R.Param v False) fvs,
+            args = C.map (\v -> R.EVar v) fvs,
+            jfunc = R.Func jname ps expr in
+        (R.EApp jname args, ctr1, C.append joins (Cons jfunc Nil))))
+
+s1Gate fname locals e t el !ctr joins =
+  case e
+    (R.EPrim op (Cons l (Cons r Nil)) ->
+      if (T.charsEq op slashBackslash)
+        (let !(elShared, ctr1, js1) = s1ShareBranch fname locals el ctr joins,
+             !(rhs, ctr2, js2) = s1Gate fname locals r t elShared ctr1 js1 in
+         s1Gate fname locals l rhs elShared ctr2 js2)
+        (if (T.charsEq op backslashSlash)
+          (let !(tShared, ctr1, js1) = s1ShareBranch fname locals t ctr joins,
+               !(rhs, ctr2, js2) = s1Gate fname locals r tShared el ctr1 js1 in
+           s1Gate fname locals l tShared rhs ctr2 js2)
+          (let !(e1, ctr1, js1) = s1Bool fname locals e ctr joins in
+           (R.EIf e1 t el, ctr1, js1))))
+    (_ ->
+      let !(e1, ctr1, js1) = s1Bool fname locals e ctr joins in
+      (R.EIf e1 t el, ctr1, js1))
+
+s1Value fname locals e !ctr joins =
+  case e
+    (R.EPrim op (Cons l (Cons r Nil)) ->
+      if (T.charsEq op slashBackslash)
+        (let !(rhs, ctr1, js1) = s1Value fname locals r ctr joins in
+         s1Gate fname locals l rhs (R.ENum 0) ctr1 js1)
+        (if (T.charsEq op backslashSlash)
+          (let !(rhs, ctr1, js1) = s1Value fname locals r ctr joins in
+           s1Gate fname locals l (R.ENum 1) rhs ctr1 js1)
+          (s1Bool fname locals e ctr joins)))
+    (_ -> s1Bool fname locals e ctr joins)
+
+s1Bool fname locals (R.EIf c t e) !ctr joins =
+  let !(t1, ctr1, js1) = s1Bool fname locals t ctr joins,
+      !(e1, ctr2, js2) = s1Bool fname locals e ctr1 js1 in
+  s1Gate fname locals c t1 e1 ctr2 js2
+s1Bool fname locals (R.EApp n as) !ctr joins =
+  let !(as1, ctr1, js1) = s1BoolList fname locals as ctr joins in
+  (R.EApp n as1, ctr1, js1)
+s1Bool fname locals (R.EPrim op as) !ctr joins =
+  if (isBoolConnective op)
+    (s1Value fname locals (R.EPrim op as) ctr joins)
+    (let !(as1, ctr1, js1) = s1BoolList fname locals as ctr joins in
+     (R.EPrim op as1, ctr1, js1))
+s1Bool fname locals (R.ECt n as) !ctr joins =
+  let !(as1, ctr1, js1) = s1BoolList fname locals as ctr joins in
+  (R.ECt n as1, ctr1, js1)
+s1Bool fname locals (R.ECase sc brs) !ctr joins =
+  let !(sc1, ctr1, js1) = s1Bool fname locals sc ctr joins,
+      !(brs1, ctr2, js2) = s1BoolBranches fname locals brs ctr1 js1 in
+  (R.ECase sc1 brs1, ctr2, js2)
+s1Bool fname locals (R.ELet ls b) !ctr joins =
+  let locals2 = C.cmSetAll (C.map R.bindName ls) locals,
+      !(ls1, ctr1, js1) = s1BoolBinds fname locals2 ls ctr joins,
+      !(b1, ctr2, js2) = s1Bool fname locals2 b ctr1 js1 in
+  (R.ELet ls1 b1, ctr2, js2)
+s1Bool fname locals (R.ETry b h) !ctr joins =
+  let !(b1, ctr1, js1) = s1Bool fname locals b ctr joins,
+      !(h1, ctr2, js2) = s1Bool fname locals h ctr1 js1 in
+  (R.ETry b1 h1, ctr2, js2)
+s1Bool fname locals (R.EThrow nr p) !ctr joins =
+  let !(nr1, ctr1, js1) = s1Bool fname locals nr ctr joins,
+      !(p1, ctr2, js2) = s1Bool fname locals p ctr1 js1 in
+  (R.EThrow nr1 p1, ctr2, js2)
+s1Bool fname locals (R.ESeq a b) !ctr joins =
+  let !(a1, ctr1, js1) = s1Bool fname locals a ctr joins,
+      !(b1, ctr2, js2) = s1Bool fname locals b ctr1 js1 in
+  (R.ESeq a1 b1, ctr2, js2)
+s1Bool _ _ e !ctr joins = (e, ctr, joins)
+
+s1BoolList _ _ Nil !ctr joins = (Nil, ctr, joins)
+s1BoolList fname locals (Cons e rest) !ctr joins =
+  let !(e1, ctr1, js1) = s1Bool fname locals e ctr joins,
+      !(r1, ctr2, js2) = s1BoolList fname locals rest ctr1 js1 in
+  (Cons e1 r1, ctr2, js2)
+
+s1BoolBranches _ _ Nil !ctr joins = (Nil, ctr, joins)
+s1BoolBranches fname locals (Cons (R.CaseBranch c vs b) rest) !ctr joins =
+  let !(b1, ctr1, js1) = s1Bool fname (C.cmSetAll vs locals) b ctr joins,
+      !(r1, ctr2, js2) = s1BoolBranches fname locals rest ctr1 js1 in
+  (Cons (R.CaseBranch c vs b1) r1, ctr2, js2)
+
+s1BoolBinds _ _ Nil !ctr joins = (Nil, ctr, joins)
+s1BoolBinds fname locals (Cons (R.LetBind n s r) rest) !ctr joins =
+  let !(r1, ctr1, js1) = s1Bool fname locals r ctr joins,
+      !(rs1, ctr2, js2) = s1BoolBinds fname locals rest ctr1 js1 in
+  (Cons (R.LetBind n s r1) rs1, ctr2, js2)
+
+stage1BoolFunc (R.Func n ps body) =
+  let locals0 = C.cmSetAll (C.map R.paramName ps) C.cmEmpty,
+      !(body1, _, joins) = s1Bool n locals0 body 0 Nil in
+  (R.Func n ps body1, joins)
+
+// == Stage 2: Lazy tagging ===================================================
+
+totalCheapOp op =
+  T.charsEq op ['+'] \/ T.charsEq op ['-'] \/ T.charsEq op ['*'] \/
+  T.charsEq op ['<'] \/ T.charsEq op ['<='] \/ T.charsEq op ['>'] \/
+  T.charsEq op ['>='] \/ T.charsEq op ['=='] \/ T.charsEq op ['!=']
+
+isSimpleNum strictMap (R.ENum _) = True
+isSimpleNum strictMap (R.EFloat _) = True
+isSimpleNum strictMap (R.EVar v) = C.optOr False (C.cmGet v strictMap)
+isSimpleNum strictMap (R.EPrim _ as) = C.all (isSimpleNum strictMap) as
+isSimpleNum strictMap (R.ECt _ as) = C.all (isSimpleNum strictMap) as
+isSimpleNum _ _ = False
+
+isCheapForced strictMap forcedMap (R.EPrim op (Cons l (Cons r Nil))) =
+  totalCheapOp op /\ isCheapOperand strictMap forcedMap l /\ isCheapOperand strictMap forcedMap r
+isCheapForced _ _ _ = False
+
+isCheapOperand strictMap forcedMap (R.ENum _) = True
+isCheapOperand strictMap forcedMap (R.EFloat _) = True
+isCheapOperand strictMap forcedMap (R.EVar v) =
+  C.optOr False (C.cmGet v strictMap) \/ C.optOr False (C.cmGet v forcedMap)
+isCheapOperand strictMap forcedMap e = isCheapForced strictMap forcedMap e
+
+collectForcedCond (R.EVar v) acc = C.cmPut v True acc
+collectForcedCond (R.EPrim op as) acc =
+  if (isStrictBothOp op)
+    (C.foldl (\a x -> collectForcedCond x a) acc as)
+    (if (isStrictLeftOp op)
+      (case as (Cons l _ -> collectForcedCond l acc) (Nil -> acc))
+      acc)
+collectForcedCond (R.EIf c _ _) acc = collectForcedCond c acc
+collectForcedCond (R.ECase sc _) acc = collectForcedCond sc acc
+collectForcedCond _ acc = acc
+
+tag2LazyMaybe fmap conMap strictMap forcedMap e =
+  if (isSimpleNum strictMap e \/ isCheapForced strictMap forcedMap e)
+    (tag2Strict fmap conMap strictMap forcedMap e)
+    (R.ELazy (tag2Strict fmap conMap strictMap forcedMap e))
+
+tag2Strict fmap conMap strictMap forcedMap (R.EIf c t e) =
+  let forcedBr = collectForcedCond c forcedMap in
+  R.EIf (tag2Strict fmap conMap strictMap forcedMap c)
+        (tag2Strict fmap conMap strictMap forcedBr t)
+        (tag2Strict fmap conMap strictMap forcedBr e)
+tag2Strict fmap conMap strictMap forcedMap (R.EApp n as) =
+  if (P.isBuiltin n)
+    (R.EApp n (C.map (tag2Strict fmap conMap strictMap forcedMap) as))
+    (case (C.cmGet n fmap)
+      (C.None -> R.EApp n (C.map (tag2LazyMaybe fmap conMap strictMap forcedMap) as))
+      (C.Some (R.Func _ ps _) ->
+        let !ar = C.length ps,
+            !na = C.length as in
+        if (eqnum na ar)
+          (R.EApp n (tag2ByBools fmap conMap strictMap forcedMap (C.map R.paramStrict ps) as))
+          (if (na < ar)
+            (R.EApp n (C.map (tag2LazyMaybe fmap conMap strictMap forcedMap) as))
+            (let firstArgs = tag2ByBools fmap conMap strictMap forcedMap (C.map R.paramStrict ps) (C.take ar as),
+                 extraArgs = C.map (tag2LazyMaybe fmap conMap strictMap forcedMap) (C.drop ar as) in
+             R.EApp n (C.append firstArgs extraArgs)))))
+tag2Strict fmap conMap strictMap forcedMap (R.EPrim op as) =
+  R.EPrim op (C.map (tag2Strict fmap conMap strictMap forcedMap) as)
+tag2Strict fmap conMap strictMap forcedMap (R.ECt n as) =
+  R.ECt n (tag2ByBools fmap conMap strictMap forcedMap (conFields n conMap) as)
+tag2Strict fmap conMap strictMap forcedMap (R.ECase sc brs) =
+  let forcedBr = collectForcedCond sc forcedMap in
+  R.ECase (tag2Strict fmap conMap strictMap forcedMap sc)
+          (C.map (\(R.CaseBranch c vs b) ->
+            let flds = conFields c conMap,
+                sm2 = extendStrictBoolMap strictMap vs flds,
+                fm2 = C.foldl (\m v -> C.cmPut v False m) forcedBr vs in
+            R.CaseBranch c vs (tag2Strict fmap conMap sm2 fm2 b)) brs)
+tag2Strict fmap conMap strictMap forcedMap (R.ELet ls b) =
+  let sm2 = C.foldl (\m (R.LetBind ln s _) -> C.cmPut ln s m) strictMap ls,
+      fm2 = C.foldl (\m (R.LetBind ln _ _) -> C.cmPut ln False m) forcedMap ls in
+  R.ELet (C.map (\(R.LetBind ln s r) ->
+            R.LetBind ln s (if s (tag2Strict fmap conMap sm2 fm2 r) (tag2LazyMaybe fmap conMap sm2 fm2 r))) ls)
+         (tag2Strict fmap conMap sm2 fm2 b)
+tag2Strict fmap conMap strictMap forcedMap (R.ETry b h) =
+  R.ETry (tag2Strict fmap conMap strictMap forcedMap b)
+         (tag2Strict fmap conMap strictMap forcedMap h)
+tag2Strict fmap conMap strictMap forcedMap (R.EThrow nr p) =
+  R.EThrow (tag2Strict fmap conMap strictMap forcedMap nr)
+           (tag2Strict fmap conMap strictMap forcedMap p)
+tag2Strict fmap conMap strictMap forcedMap (R.ESeq a b) =
+  R.ESeq (tag2Strict fmap conMap strictMap forcedMap a)
+         (tag2Strict fmap conMap strictMap forcedMap b)
+tag2Strict _ _ _ _ e = e
+
+extendStrictBoolMap m Nil _ = m
+extendStrictBoolMap m _ Nil = m
+extendStrictBoolMap m (Cons v vs) (Cons s ss) =
+  extendStrictBoolMap (C.cmPut v s m) vs ss
+
+tag2ByBools _ _ _ _ Nil _ = Nil
+tag2ByBools _ _ _ _ _ Nil = Nil
+tag2ByBools fmap conMap sm fm (Cons s ss) (Cons a as) =
+  Cons (if s (tag2Strict fmap conMap sm fm a) (tag2LazyMaybe fmap conMap sm fm a))
+       (tag2ByBools fmap conMap sm fm ss as)
+
+stage2Func fmap conMap (R.Func n ps body) =
+  let sm0 = C.foldl (\m (R.Param pn s) -> C.cmPut pn s m) C.cmEmpty ps in
+  R.Func n ps (tag2Strict fmap conMap sm0 C.cmEmpty body)
+
+// == Stage 3: Lazy lifting + value-position lifting ==========================
+
+s3CollectVars locals (R.EVar v) (vsAcc, hsAcc) =
+  (if (C.cmHas v vsAcc) vsAcc (C.cmPut v True vsAcc), hsAcc)
+s3CollectVars locals (R.EApp n as) (vsAcc, hsAcc) =
+  let hs2 = if (C.cmHas n locals /\ boolNot (C.cmHas n hsAcc)) (C.cmPut n True hsAcc) hsAcc in
+  s3CollectList locals as (vsAcc, hs2)
+s3CollectVars locals (R.ECt _ as) st = s3CollectList locals as st
+s3CollectVars locals (R.EPrim _ as) st = s3CollectList locals as st
+s3CollectVars locals (R.EIf c t e) st =
+  s3CollectVars locals e (s3CollectVars locals t (s3CollectVars locals c st))
+s3CollectVars locals (R.ECase sc brs) st =
+  let st1 = s3CollectVars locals sc st in
+  C.foldl (\(va, ha) (R.CaseBranch _ vs b) ->
+    let bound = C.cmSetAll vs C.cmEmpty,
+        !(vaB, haB) = s3CollectVars locals b (C.cmEmpty, C.cmEmpty),
+        va1 = C.foldl (\m (k, _) -> if (C.cmHas k bound) m (C.cmPut k True m)) va (C.cmToList vaB),
+        ha1 = C.foldl (\m (k, _) -> if (C.cmHas k bound) m (C.cmPut k True m)) ha (C.cmToList haB) in
+    (va1, ha1)) st1 brs
+s3CollectVars locals (R.ELet ls b) _ = error "stage3: ELet only allowed at top level\n"
+s3CollectVars locals (R.ELazy x) st = s3CollectVars locals x st
+s3CollectVars locals (R.EThunk x) st = s3CollectVars locals x st
+s3CollectVars locals (R.EClosure x) st = s3CollectVars locals x st
+s3CollectVars locals (R.EEval x) st = s3CollectVars locals x st
+s3CollectVars locals (R.ETry b h) st = s3CollectVars locals h (s3CollectVars locals b st)
+s3CollectVars locals (R.EThrow nr p) st = s3CollectVars locals p (s3CollectVars locals nr st)
+s3CollectVars locals (R.ESeq a b) st = s3CollectVars locals b (s3CollectVars locals a st)
+s3CollectVars _ _ st = st
+
+s3CollectList _ Nil st = st
+s3CollectList locals (Cons a rest) st = s3CollectList locals rest (s3CollectVars locals a st)
+
+s3FvOrdAcc locals bound (R.EVar v) (seen, accRev) =
+  if (C.cmHas v bound \/ C.cmHas v seen) (seen, accRev) (C.cmPut v True seen, Cons v accRev)
+s3FvOrdAcc locals bound (R.EApp _ as) st = s3FvOrdList locals bound as st
+s3FvOrdAcc locals bound (R.ECt _ as) st = s3FvOrdList locals bound as st
+s3FvOrdAcc locals bound (R.EPrim _ as) st = s3FvOrdList locals bound as st
+s3FvOrdAcc locals bound (R.EIf c t e) st =
+  s3FvOrdAcc locals bound e (s3FvOrdAcc locals bound t (s3FvOrdAcc locals bound c st))
+s3FvOrdAcc locals bound (R.ECase sc brs) st =
+  let st1 = s3FvOrdAcc locals bound sc st in
+  C.foldl (\accSt (R.CaseBranch _ vs b) -> s3FvOrdAcc locals (C.cmSetAll vs bound) b accSt) st1 brs
+s3FvOrdAcc locals bound (R.ELet ls b) st =
+  let b2 = C.cmSetAll (C.map R.bindName ls) bound,
+      st1 = C.foldl (\accSt (R.LetBind _ _ r) -> s3FvOrdAcc locals b2 r accSt) st ls in
+  s3FvOrdAcc locals b2 b st1
+s3FvOrdAcc locals bound (R.ELazy x) st = s3FvOrdAcc locals bound x st
+s3FvOrdAcc locals bound (R.ETry b h) st = s3FvOrdAcc locals bound h (s3FvOrdAcc locals bound b st)
+s3FvOrdAcc locals bound (R.EThrow nr p) st = s3FvOrdAcc locals bound p (s3FvOrdAcc locals bound nr st)
+s3FvOrdAcc locals bound (R.ESeq a b) st = s3FvOrdAcc locals bound b (s3FvOrdAcc locals bound a st)
+s3FvOrdAcc _ _ _ st = st
+
+s3FvOrdList _ _ Nil st = st
+s3FvOrdList locals bound (Cons a rest) st =
+  let st1 = s3FvOrdAcc locals bound a st in
+  s3FvOrdList locals bound rest st1
+
+s3CollectHeadsOrdered locals bound (R.EApp n as) (seen, accRev) =
+  let !(s1, a1) = if (boolNot (C.cmHas n bound) /\ C.cmHas n locals /\ boolNot (C.cmHas n seen))
+                    (C.cmPut n True seen, Cons n accRev)
+                    (seen, accRev) in
+  s3HeadsList locals bound as (s1, a1)
+s3CollectHeadsOrdered locals bound (R.ECt _ as) st = s3HeadsList locals bound as st
+s3CollectHeadsOrdered locals bound (R.EPrim _ as) st = s3HeadsList locals bound as st
+s3CollectHeadsOrdered locals bound (R.EIf c t e) st =
+  s3CollectHeadsOrdered locals bound e (s3CollectHeadsOrdered locals bound t (s3CollectHeadsOrdered locals bound c st))
+s3CollectHeadsOrdered locals bound (R.ECase sc brs) st =
+  let st1 = s3CollectHeadsOrdered locals bound sc st in
+  C.foldl (\accSt (R.CaseBranch _ vs b) -> s3CollectHeadsOrdered locals (C.cmSetAll vs bound) b accSt) st1 brs
+s3CollectHeadsOrdered locals bound (R.ELet ls b) st =
+  let b2 = C.cmSetAll (C.map R.bindName ls) bound,
+      st1 = C.foldl (\accSt (R.LetBind _ _ r) -> s3CollectHeadsOrdered locals b2 r accSt) st ls in
+  s3CollectHeadsOrdered locals b2 b st1
+s3CollectHeadsOrdered locals bound (R.ELazy x) st = s3CollectHeadsOrdered locals bound x st
+s3CollectHeadsOrdered locals bound (R.ETry b h) st =
+  s3CollectHeadsOrdered locals bound h (s3CollectHeadsOrdered locals bound b st)
+s3CollectHeadsOrdered locals bound (R.EThrow nr p) st =
+  s3CollectHeadsOrdered locals bound p (s3CollectHeadsOrdered locals bound nr st)
+s3CollectHeadsOrdered locals bound (R.ESeq a b) st =
+  s3CollectHeadsOrdered locals bound b (s3CollectHeadsOrdered locals bound a st)
+s3CollectHeadsOrdered _ _ _ st = st
+
+s3HeadsList _ _ Nil st = st
+s3HeadsList locals bound (Cons a rest) st =
+  s3HeadsList locals bound rest (s3CollectHeadsOrdered locals bound a st)
+
+// Free variables in order of first occurrence, followed by the local call heads
+// (matching stage3_lift.cfp). Both accumulators build their lists reversed.
+s3FreeVarsFinal locals e =
+  let !(_, revVs) = s3FvOrdAcc locals C.cmEmpty e (C.cmEmpty, Nil),
+      vsOrdered = C.reverse revVs,
+      vsSet = C.cmSetAll vsOrdered C.cmEmpty,
+      !(_, revHs) = s3CollectHeadsOrdered locals C.cmEmpty e (vsSet, Nil) in
+  C.append vsOrdered (C.reverse revHs)
+
+isSimpleCtArg sm (R.ENum _) = True
+isSimpleCtArg sm (R.EFloat _) = True
+isSimpleCtArg sm (R.EVar v) = C.optOr False (C.cmGet v sm)
+isSimpleCtArg sm (R.ECt _ as) = C.all (isSimpleCtArg sm) as
+isSimpleCtArg _ _ = False
+
+ctFieldsOk _ Nil _ = True
+ctFieldsOk sm (Cons s ss) (Cons a as) =
+  if s (isSimpleCtArg sm a /\ ctFieldsOk sm ss as) (ctFieldsOk sm ss as)
+ctFieldsOk _ _ _ = False
+
+dontLift _ _ (R.ENum _) = True
+dontLift _ _ (R.EFloat _) = True
+dontLift _ _ (R.EStr _) = True
+dontLift _ _ (R.EVar _) = True
+dontLift _ _ R.ENoMatch = True
+dontLift _ _ (R.EApp n _) = boolNot (P.isBuiltin n)
+dontLift sm conMap (R.ECt n as) = ctFieldsOk sm (conFields n conMap) as
+dontLift _ _ _ = False
+
+lift3 fname conMap sm locals !ctr (R.EIf c t e) =
+  let !(c1, ctr1, em1) = lift3 fname conMap sm locals ctr c,
+      !(t1, ctr2, em2) = lift3 fname conMap sm locals ctr1 t,
+      !(e1, ctr3, em3) = lift3 fname conMap sm locals ctr2 e in
+  (R.EIf c1 t1 e1, ctr3, C.append em1 (C.append em2 em3))
+lift3 fname conMap sm locals !ctr (R.EApp n as) =
+  let !(as1, ctr1, em1) = lift3List fname conMap sm locals ctr as in
+  (R.EApp n as1, ctr1, em1)
+lift3 fname conMap sm locals !ctr (R.EPrim o as) =
+  let !(as1, ctr1, em1) = lift3List fname conMap sm locals ctr as in
+  (R.EPrim o as1, ctr1, em1)
+lift3 fname conMap sm locals !ctr (R.ECt n as) =
+  let !(as1, ctr1, em1) = lift3List fname conMap sm locals ctr as in
+  (R.ECt n as1, ctr1, em1)
+lift3 fname conMap sm locals !ctr (R.ECase sc brs) =
+  let !(sc1, ctr1, em1) = lift3 fname conMap sm locals ctr sc,
+      !(brs1, ctr2, em2) = lift3Branches fname conMap sm locals ctr1 brs in
+  (R.ECase sc1 brs1, ctr2, C.append em1 em2)
+lift3 fname conMap sm locals !ctr (R.ELet ls b) =
+  let sm2 = C.foldl (\m (R.LetBind ln s _) -> C.cmPut ln s m) sm ls,
+      loc2 = C.cmSetAll (C.map R.bindName ls) locals,
+      !(ls1, ctr1, em1) = lift3Binds fname conMap sm2 loc2 ctr ls,
+      !(b1, ctr2, em2) = lift3 fname conMap sm2 loc2 ctr1 b in
+  (R.ELet ls1 b1, ctr2, C.append em1 em2)
+lift3 fname conMap sm locals !ctr (R.ELazy inner) =
+  if (dontLift sm conMap inner)
+    (let !(in1, ctr1, em1) = lift3Thunked fname conMap sm locals ctr inner in
+     (R.ELazy in1, ctr1, em1))
+    (let !(in1, ctr1, em1) = lift3 fname conMap sm locals ctr inner,
+         fvs = s3FreeVarsFinal locals in1,
+         !ctr2 = ctr1 + 1,
+         fnm = C.append fname (C.append ['_'] (T.intToChars ctr2)),
+         newF = R.Func fnm (C.map (\v -> R.Param v False) fvs) in1 in
+     (R.ELazy (R.EApp fnm (C.map (\v -> R.EVar v) fvs)), ctr2, C.append em1 (Cons newF Nil)))
+lift3 fname conMap sm locals !ctr (R.ETry b h) =
+  let !(b1, ctr1, em1) = lift3 fname conMap sm locals ctr b,
+      !(h1, ctr2, em2) = lift3 fname conMap sm locals ctr1 h in
+  (R.ETry b1 h1, ctr2, C.append em1 em2)
+lift3 fname conMap sm locals !ctr (R.EThrow nr p) =
+  let !(nr1, ctr1, em1) = lift3 fname conMap sm locals ctr nr,
+      !(p1, ctr2, em2) = lift3 fname conMap sm locals ctr1 p in
+  (R.EThrow nr1 p1, ctr2, C.append em1 em2)
+lift3 fname conMap sm locals !ctr (R.ESeq a b) =
+  let !(a1, ctr1, em1) = lift3 fname conMap sm locals ctr a,
+      !(b1, ctr2, em2) = lift3 fname conMap sm locals ctr1 b in
+  (R.ESeq a1 b1, ctr2, C.append em1 em2)
+lift3 _ _ _ _ !ctr e = (e, ctr, Nil)
+
+lift3List _ _ _ _ !ctr Nil = (Nil, ctr, Nil)
+lift3List fname conMap sm locals !ctr (Cons e rest) =
+  let !(e1, ctr1, em1) = lift3 fname conMap sm locals ctr e,
+      !(r1, ctr2, em2) = lift3List fname conMap sm locals ctr1 rest in
+  (Cons e1 r1, ctr2, C.append em1 em2)
+
+lift3Branches _ _ _ _ !ctr Nil = (Nil, ctr, Nil)
+lift3Branches fname conMap sm locals !ctr (Cons (R.CaseBranch c vs b) rest) =
+  let flds = conFields c conMap,
+      sm2 = extendStrictBoolMap sm vs flds,
+      loc2 = C.cmSetAll vs locals,
+      !(b1, ctr1, em1) = lift3 fname conMap sm2 loc2 ctr b,
+      !(r1, ctr2, em2) = lift3Branches fname conMap sm locals ctr1 rest in
+  (Cons (R.CaseBranch c vs b1) r1, ctr2, C.append em1 em2)
+
+lift3Binds _ _ _ _ !ctr Nil = (Nil, ctr, Nil)
+lift3Binds fname conMap sm locals !ctr (Cons (R.LetBind n s r) rest) =
+  let !(r1, ctr1, em1) = lift3 fname conMap sm locals ctr r,
+      !(rs1, ctr2, em2) = lift3Binds fname conMap sm locals ctr1 rest in
+  (Cons (R.LetBind n s r1) rs1, ctr2, C.append em1 em2)
+
+lift3Thunked fname conMap sm locals !ctr (R.EApp n as) =
+  let !(as1, ctr1, em1) = lift3ThunkedList fname conMap sm locals ctr as in
+  (R.EApp n as1, ctr1, em1)
+lift3Thunked fname conMap sm locals !ctr e = lift3 fname conMap sm locals ctr e
+
+lift3ThunkedList _ _ _ _ !ctr Nil = (Nil, ctr, Nil)
+lift3ThunkedList fname conMap sm locals !ctr (Cons e rest) =
+  let !(e1, ctr1, em1) = lift3ThunkedArg fname conMap sm locals ctr e,
+      !(r1, ctr2, em2) = lift3ThunkedList fname conMap sm locals ctr1 rest in
+  (Cons e1 r1, ctr2, C.append em1 em2)
+
+liftArgDo fname conMap sm locals !ctr e =
+  let !(e1, ctr1, em1) = lift3 fname conMap sm locals ctr e,
+      fvs = s3FreeVarsFinal locals e1,
+      !ctr2 = ctr1 + 1,
+      fnm = C.append fname (C.append ['_'] (T.intToChars ctr2)),
+      newF = R.Func fnm (C.map (\v -> R.Param v False) fvs) e1 in
+  (R.EApp fnm (C.map (\v -> R.EVar v) fvs), ctr2, C.append em1 (Cons newF Nil))
+
+lift3ThunkedArg fname conMap sm locals !ctr (R.ECt n as) =
+  if (ctFieldsOk sm (conFields n conMap) as)
+    (let !(as1, ctr1, em1) = lift3List fname conMap sm locals ctr as in (R.ECt n as1, ctr1, em1))
+    (liftArgDo fname conMap sm locals ctr (R.ECt n as))
+lift3ThunkedArg fname conMap sm locals !ctr (R.EApp n as) =
+  if (boolNot (P.isBuiltin n))
+    (lift3Thunked fname conMap sm locals ctr (R.EApp n as))
+    (liftArgDo fname conMap sm locals ctr (R.EApp n as))
+lift3ThunkedArg fname conMap sm locals !ctr e =
+  lift3Thunked fname conMap sm locals ctr e
+
+// Part B: Value-position lifting (vlTail / vlVal)
+isCmpOp op =
+  T.charsEq op ['=='] \/ T.charsEq op ['!='] \/ T.charsEq op ['<'] \/
+  T.charsEq op ['<='] \/ T.charsEq op ['>'] \/ T.charsEq op ['>=']
+
+vlBindersAcc (R.EIf c t e) acc = vlBindersAcc e (vlBindersAcc t (vlBindersAcc c acc))
+vlBindersAcc (R.EApp _ as) acc = vlBindersList as acc
+vlBindersAcc (R.EPrim _ as) acc = vlBindersList as acc
+vlBindersAcc (R.ECt _ as) acc = vlBindersList as acc
+vlBindersAcc (R.ECase sc brs) acc =
+  C.foldl (\a (R.CaseBranch _ vs b) -> vlBindersAcc b (C.cmSetAll vs a)) (vlBindersAcc sc acc) brs
+vlBindersAcc (R.ELet ls b) acc =
+  C.foldl (\a (R.LetBind _ _ r) -> vlBindersAcc r a) (vlBindersAcc b (C.cmSetAll (C.map R.bindName ls) acc)) ls
+vlBindersAcc (R.ELazy x) acc = vlBindersAcc x acc
+vlBindersAcc (R.EThunk x) acc = vlBindersAcc x acc
+vlBindersAcc (R.EClosure x) acc = vlBindersAcc x acc
+vlBindersAcc (R.EEval x) acc = vlBindersAcc x acc
+vlBindersAcc (R.ETry b h) acc = vlBindersAcc h (vlBindersAcc b acc)
+vlBindersAcc (R.EThrow nr p) acc = vlBindersAcc p (vlBindersAcc nr acc)
+vlBindersAcc (R.ESeq a b) acc = vlBindersAcc b (vlBindersAcc a acc)
+vlBindersAcc _ acc = acc
+
+vlBindersList Nil acc = acc
+vlBindersList (Cons e rest) acc = vlBindersList rest (vlBindersAcc e acc)
+
+vlCond fname locals !ctr (R.EPrim op as) =
+  if (isCmpOp op)
+    (let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.EPrim op as1, ctr1, em1))
+    (let !(e1, ctr1, em1) = vlVal fname locals ctr (R.EPrim op as) in
+     (R.EPrim ['!='] (Cons e1 (Cons (R.ENum 0) Nil)), ctr1, em1))
+vlCond fname locals !ctr e = vlVal fname locals ctr e
+
+vlTail fname locals !ctr (R.EIf c t e) =
+  let !(c1, ctr1, em1) = vlCond fname locals ctr c,
+      !(t1, ctr2, em2) = vlTail fname locals ctr1 t,
+      !(e1, ctr3, em3) = vlTail fname locals ctr2 e in
+  (R.EIf c1 t1 e1, ctr3, C.append em1 (C.append em2 em3))
+vlTail fname locals !ctr (R.ECase sc brs) =
+  let !(sc1, ctr1, em1) = vlVal fname locals ctr sc,
+      !(brs1, ctr2, em2) = vlTailBranches fname locals ctr1 brs in
+  (R.ECase sc1 brs1, ctr2, C.append em1 em2)
+vlTail fname locals !ctr (R.ELet ls b) =
+  let !(ls1, ctr1, em1) = vlTailBinds fname locals ctr ls,
+      !(b1, ctr2, em2) = vlTail fname locals ctr1 b in
+  (R.ELet ls1 b1, ctr2, C.append em1 em2)
+vlTail fname locals !ctr (R.EPrim op as) =
+  let !(as1, ctr1, em1) = vlValList fname locals ctr as in
+  (R.EPrim op as1, ctr1, em1)
+vlTail fname locals !ctr (R.ESeq l r) =
+  let !(l1, ctr1, em1) = vlVal fname locals ctr l,
+      !(r1, ctr2, em2) = vlTail fname locals ctr1 r in
+  (R.ESeq l1 r1, ctr2, C.append em1 em2)
+vlTail fname locals !ctr (R.ETry b h) =
+  let !(b1, ctr1, em1) = vlVal fname locals ctr b,
+      !(h1, ctr2, em2) = vlVal fname locals ctr1 h in
+  (R.ETry b1 h1, ctr2, C.append em1 em2)
+vlTail fname locals !ctr (R.EThrow nr p) =
+  let !(nr1, ctr1, em1) = vlVal fname locals ctr nr,
+      !(p1, ctr2, em2) = vlVal fname locals ctr1 p in
+  (R.EThrow nr1 p1, ctr2, C.append em1 em2)
+vlTail fname locals !ctr e = vlVal fname locals ctr e
+
+vlTailBranches _ _ !ctr Nil = (Nil, ctr, Nil)
+vlTailBranches fname locals !ctr (Cons (R.CaseBranch c vs b) rest) =
+  let !(b1, ctr1, em1) = vlTail fname locals ctr b,
+      !(r1, ctr2, em2) = vlTailBranches fname locals ctr1 rest in
+  (Cons (R.CaseBranch c vs b1) r1, ctr2, C.append em1 em2)
+
+vlTailBinds _ _ !ctr Nil = (Nil, ctr, Nil)
+vlTailBinds fname locals !ctr (Cons (R.LetBind n s r) rest) =
+  let !(r1, ctr1, em1) = vlVal fname locals ctr r,
+      !(rs1, ctr2, em2) = vlTailBinds fname locals ctr1 rest in
+  (Cons (R.LetBind n s r1) rs1, ctr2, C.append em1 em2)
+
+vlLift fname locals !ctr e =
+  let !(e1, ctr1, em1) = vlTail fname locals ctr e,
+      fvs = s3FreeVarsFinal locals e1,
+      !ctr2 = ctr1 + 1,
+      fnm = C.append fname (C.append ['_v'] (T.intToChars ctr2)) in
+  if (C.isNil fvs)
+    (let newF = R.Func fnm (Cons (R.Param ['__vdummy'] False) Nil) e1 in
+     (R.EApp fnm (Cons (R.ENum 0) Nil), ctr2, C.append em1 (Cons newF Nil)))
+    (let newF = R.Func fnm (C.map (\v -> R.Param v False) fvs) e1 in
+     (R.EApp fnm (C.map (\v -> R.EVar v) fvs), ctr2, C.append em1 (Cons newF Nil)))
+
+vlVal fname locals !ctr (R.EIf c t e) = vlLift fname locals ctr (R.EIf c t e)
+vlVal fname locals !ctr (R.ECase sc brs) = vlLift fname locals ctr (R.ECase sc brs)
+vlVal fname locals !ctr (R.ETry b h) = vlLift fname locals ctr (R.ETry b h)
+vlVal fname locals !ctr (R.EThrow nr p) = vlLift fname locals ctr (R.EThrow nr p)
+vlVal fname locals !ctr (R.EPrim op as) =
+  if (isCmpOp op)
+    (vlLift fname locals ctr (R.EPrim op as))
+    (let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.EPrim op as1, ctr1, em1))
+vlVal fname locals !ctr (R.ESeq l r) =
+  let !(l1, ctr1, em1) = vlVal fname locals ctr l,
+      !(r1, ctr2, em2) = vlVal fname locals ctr1 r in
+  (R.ESeq l1 r1, ctr2, C.append em1 em2)
+vlVal fname locals !ctr (R.EApp n as) =
+  let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.EApp n as1, ctr1, em1)
+vlVal fname locals !ctr (R.ECt n as) =
+  let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.ECt n as1, ctr1, em1)
+vlVal fname locals !ctr (R.EEval x) =
+  let !(x1, ctr1, em1) = vlVal fname locals ctr x in (R.EEval x1, ctr1, em1)
+vlVal fname locals !ctr (R.ELazy x) =
+  case x
+    (R.EApp n as ->
+      let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.ELazy (R.EApp n as1), ctr1, em1))
+    (R.ECt n as ->
+      let !(as1, ctr1, em1) = vlValList fname locals ctr as in (R.ELazy (R.ECt n as1), ctr1, em1))
+    (_ -> (R.ELazy x, ctr, Nil))
+vlVal _ _ !ctr e = (e, ctr, Nil)
+
+vlValList _ _ !ctr Nil = (Nil, ctr, Nil)
+vlValList fname locals !ctr (Cons e rest) =
+  let !(e1, ctr1, em1) = vlVal fname locals ctr e,
+      !(r1, ctr2, em2) = vlValList fname locals ctr1 rest in
+  (Cons e1 r1, ctr2, C.append em1 em2)
+
+vlRunFunc (R.Func n ps body) !ctr =
+  let locals = vlBindersAcc body (C.cmSetAll (C.map R.paramName ps) C.cmEmpty),
+      !(b1, ctr1, ems) = vlTail n locals ctr body in
+  (R.Func n ps b1, ctr1, ems)
+
+stage3Func conMap (R.Func n ps body) =
+  let sm0 = C.foldl (\m (R.Param pn s) -> C.cmPut pn s m) C.cmEmpty ps,
+      locals0 = C.cmSetAll (C.map R.paramName ps) C.cmEmpty,
+      !(b1, ctr1, emits1) = lift3 n conMap sm0 locals0 0 body,
+      localsVl = vlBindersAcc b1 locals0,
+      !(b2, _, emitsMainV) = vlTail n localsVl ctr1 b1,
+      emitsAfterV = C.concatMap (\ef ->
+        let !(ef1, _, efEms) = vlRunFunc ef 0 in
+        Cons ef1 efEms) emits1 in
+  (R.Func n ps b2, C.append emitsAfterV emitsMainV)
+
+// == Stage 4: Retagging + __ap helpers =======================================
+
+ensureEvaluated fmap conMap strictMap (R.EVar v) =
+  case (C.cmGet v strictMap)
+    (C.Some True  -> R.EVar v)
+    (C.Some False -> R.EEval (R.EVar v))
+    (C.None -> error (T.charsToStr (C.append ['stage4: unknown local variable '] v)))
+ensureEvaluated fmap conMap strictMap (R.ELet _ _) =
+  error "stage4: ELet not allowed in ensureEvaluated\n"
+ensureEvaluated fmap conMap strictMap (R.ESeq a b) =
+  R.ESeq (ensureEvaluated fmap conMap strictMap a) (ensureEvaluated fmap conMap strictMap b)
+ensureEvaluated fmap conMap strictMap e = retag4 fmap conMap strictMap e
+
+retag4 fmap conMap strictMap (R.EIf c t e) =
+  R.EIf (ensureEvaluated fmap conMap strictMap c)
+        (retag4 fmap conMap strictMap t)
+        (retag4 fmap conMap strictMap e)
+retag4 fmap conMap strictMap (R.EApp n as) = retagApp fmap conMap strictMap n as
+retag4 fmap conMap strictMap (R.EPrim op as) =
+  R.EPrim op (C.map (ensureEvaluated fmap conMap strictMap) as)
+retag4 fmap conMap strictMap (R.ECt n as) =
+  R.ECt n (retagCtArgs fmap conMap strictMap (conFields n conMap) as)
+retag4 fmap conMap strictMap (R.ECase sc brs) =
+  R.ECase (ensureEvaluated fmap conMap strictMap sc)
+          (C.map (\(R.CaseBranch c vs b) ->
+            let sm2 = extendStrictBoolMap strictMap vs (conFields c conMap) in
+            R.CaseBranch c vs (retag4 fmap conMap sm2 b)) brs)
+retag4 fmap conMap strictMap (R.ELet ls b) =
+  let sm2 = C.foldl (\m (R.LetBind ln s _) -> C.cmPut ln s m) strictMap ls in
+  R.ELet (C.map (\(R.LetBind ln s r) ->
+            R.LetBind ln s (if s (ensureEvaluated fmap conMap sm2 r) (retag4 fmap conMap sm2 r))) ls)
+         (retag4 fmap conMap sm2 b)
+retag4 fmap conMap strictMap (R.ELazy inner) = retagLazy fmap conMap strictMap inner
+retag4 fmap conMap strictMap (R.ETry b h) =
+  R.ETry (ensureEvaluated fmap conMap strictMap b) (retag4 fmap conMap strictMap h)
+retag4 fmap conMap strictMap (R.EThrow nr p) =
+  R.EThrow (ensureEvaluated fmap conMap strictMap nr) (ensureEvaluated fmap conMap strictMap p)
+retag4 fmap conMap strictMap (R.ESeq a b) =
+  R.ESeq (ensureEvaluated fmap conMap strictMap a) (retag4 fmap conMap strictMap b)
+retag4 _ _ _ e = e
+
+retagCtArgs _ _ _ Nil _ = Nil
+retagCtArgs fmap conMap sm (Cons s ss) (Cons a as) =
+  Cons (if s (ensureEvaluated fmap conMap sm a) (retag4 fmap conMap sm a))
+       (retagCtArgs fmap conMap sm ss as)
+retagCtArgs _ _ _ _ Nil = error "stage4: fewer constructor args than fields\n"
+
+retagApp fmap conMap sm n as =
+  if (P.isBuiltin n)
+    (R.EApp n (C.map (ensureEvaluated fmap conMap sm) as))
+    (case (C.cmGet n fmap)
+      (C.None -> R.EEval (R.EApp n (C.map (retag4 fmap conMap sm) as)))
+      (C.Some (R.Func _ ps _) ->
+        let !ar = C.length ps,
+            !na = C.length as in
+        if (eqnum na ar)
+          (R.EApp n (retagBySig fmap conMap sm ps as))
+          (if (na < ar)
+            (R.EClosure (R.EApp n (C.map (retag4 fmap conMap sm) as)))
+            (let firstArgs = retagBySig fmap conMap sm ps (C.take ar as),
+                 restArgs = C.map (retag4 fmap conMap sm) (C.drop ar as) in
+             R.EEval (R.EApp n (C.append firstArgs restArgs))))))
+
+retagBySig _ _ _ Nil _ = Nil
+retagBySig fmap conMap sm (Cons (R.Param _ s) ps) (Cons a as) =
+  Cons (if s (ensureEvaluated fmap conMap sm a) (retag4 fmap conMap sm a))
+       (retagBySig fmap conMap sm ps as)
+retagBySig _ _ _ _ Nil = error "stage4: fewer call args than signature\n"
+
+retagLazy fmap conMap sm (R.EApp n as) = retagLazyApp fmap conMap sm n as
+retagLazy fmap conMap sm e = retag4 fmap conMap sm e
+
+apName !k = C.append ['__ap'] (T.intToChars k)
+
+retagLazyApp fmap conMap sm n as =
+  if (P.isBuiltin n)
+    (R.EThunk (R.EApp n (C.map (ensureEvaluated fmap conMap sm) as)))
+    (let lazyArgs = C.map (retagLazyArg fmap conMap sm) as in
+     case (C.cmGet n fmap)
+       (C.None -> R.EThunk (R.EApp (apName (C.length lazyArgs + 1)) (Cons (R.EVar n) lazyArgs)))
+       (C.Some (R.Func _ ps _) ->
+         let !ar = C.length ps,
+             !na = C.length lazyArgs in
+         if (eqnum na ar)
+           (R.EThunk (R.EApp n lazyArgs))
+           (if (na < ar)
+             (R.EClosure (R.EApp n lazyArgs))
+             (R.EThunk (R.EApp (apName (na - ar + 1))
+                        (Cons (R.EThunk (R.EApp n (C.take ar lazyArgs))) (C.drop ar lazyArgs)))))))
+
+retagLazyArg fmap conMap sm (R.EApp n as) = retagLazyApp fmap conMap sm n as
+retagLazyArg fmap conMap sm e = retag4 fmap conMap sm e
+
+stage4Func fmap conMap (R.Func n ps body) =
+  let sm0 = C.foldl (\m (R.Param pn s) -> C.cmPut pn s m) C.cmEmpty ps in
+  R.Func n ps (retag4 fmap conMap sm0 body)
+
+// Collect all needed __apK helpers and append them at end of program.
+apCollectExpr locals (R.EApp n as) ks =
+  let !ar = C.length as,
+      ks1 = if (T.charsStartsWith ['__ap'] n) (C.imPut ar ar ks) ks in
+  apCollectList locals as ks1
+apCollectExpr locals (R.EEval (R.EApp n as)) ks =
+  let !k = C.length as + 1,
+      ks1 = if (boolNot (C.isNil as) /\ C.cmHas n locals) (C.imPut k k ks) ks in
+  apCollectList locals as ks1
+apCollectExpr locals (R.ECt _ as) ks = apCollectList locals as ks
+apCollectExpr locals (R.EPrim _ as) ks = apCollectList locals as ks
+apCollectExpr locals (R.EIf c t e) ks = apCollectExpr locals e (apCollectExpr locals t (apCollectExpr locals c ks))
+apCollectExpr locals (R.ECase sc brs) ks =
+  C.foldl (\kAcc (R.CaseBranch _ _ b) -> apCollectExpr locals b kAcc) (apCollectExpr locals sc ks) brs
+apCollectExpr locals (R.ELet ls b) ks =
+  C.foldl (\kAcc (R.LetBind _ _ r) -> apCollectExpr locals r kAcc) (apCollectExpr locals b ks) ls
+apCollectExpr locals (R.ELazy x) ks = apCollectExpr locals x ks
+apCollectExpr locals (R.EThunk x) ks = apCollectExpr locals x ks
+apCollectExpr locals (R.EClosure x) ks = apCollectExpr locals x ks
+apCollectExpr locals (R.EEval x) ks = apCollectExpr locals x ks
+apCollectExpr locals (R.ETry b h) ks = apCollectExpr locals h (apCollectExpr locals b ks)
+apCollectExpr locals (R.EThrow nr p) ks = apCollectExpr locals p (apCollectExpr locals nr ks)
+apCollectExpr locals (R.ESeq a b) ks = apCollectExpr locals b (apCollectExpr locals a ks)
+apCollectExpr _ _ ks = ks
+
+apCollectList _ Nil ks = ks
+apCollectList locals (Cons e rest) ks = apCollectList locals rest (apCollectExpr locals e ks)
+
+mkApHelper !k =
+  let ps = Cons (R.Param ['__apf'] False) (mkApParams 1 k),
+      vs = C.map (\i -> R.EVar (C.append ['__apa'] (T.intToChars i))) (mkRange 1 k) in
+  R.Func (apName k) ps (R.EEval (R.EApp ['__apf'] vs))
+
+mkApParams !i !k =
+  if (i >= k) Nil (Cons (R.Param (C.append ['__apa'] (T.intToChars i)) False) (mkApParams (i + 1) k))
+
+mkRange !i !k = if (i >= k) Nil (Cons i (mkRange (i + 1) k))
+
+withApHelpers funcs =
+  let kSet = C.foldl (\ks (R.Func _ ps body) ->
+        let locals = vlBindersAcc body (C.cmSetAll (C.map R.paramName ps) C.cmEmpty) in
+        apCollectExpr locals body ks) C.imEmpty funcs,
+      helpers = C.map mkApHelper (C.imVals kSet) in
+  C.append funcs helpers
+
+// == Combined Stage 1-4 entrypoints ==========================================
+
+transformWithExt !doStrict ownFuncs extFuncs adts =
+  let ownStrict = if doStrict (inferStrictnessExt ownFuncs extFuncs adts) ownFuncs,
+      conMap = buildConFieldsMap adts,
+      allS1Input = C.append ownStrict extFuncs,
+      allFmap1 = buildFuncMap allS1Input,
+      s1Pairs = C.map stage1BoolFunc ownStrict,
+      s12Map = allFmap1,
+      s3Pairs = C.map (\(mainF, joins) ->
+        let !(m3, mEm) = stage3Func conMap (stage2Func s12Map conMap mainF),
+            jPairs = C.map (\jf -> stage3Func conMap (stage2Func s12Map conMap jf)) joins,
+            jMains = C.map (\(jf3, _) -> jf3) jPairs,
+            jEms = C.concatMap (\(_, je) -> je) jPairs in
+        (m3, C.append mEm (C.append jMains jEms))) s1Pairs,
+      mains3 = C.map (\(m, _) -> m) s3Pairs,
+      emits3 = C.concatMap (\(_, em) -> em) s3Pairs,
+      combined = C.append mains3 emits3,
+      allLookup = buildFuncMap (C.append combined extFuncs),
+      retagged = C.map (stage4Func allLookup conMap) combined in
+  withApHelpers retagged
+
+mainOnlyExt !doStrict ownFuncs extFuncs adts =
+  let ownStrict = if doStrict (inferStrictnessExt ownFuncs extFuncs adts) ownFuncs,
+      conMap = buildConFieldsMap adts,
+      allFmap1 = buildFuncMap (C.append ownStrict extFuncs),
+      s1Pairs = C.map stage1BoolFunc ownStrict,
+      s3Pairs = C.map (\(mainF, joins) ->
+        let !(m3, mEm) = stage3Func conMap (stage2Func allFmap1 conMap mainF),
+            jPairs = C.map (\jf -> stage3Func conMap (stage2Func allFmap1 conMap jf)) joins,
+            jMains = C.map (\(jf3, _) -> jf3) jPairs,
+            jEms = C.concatMap (\(_, je) -> je) jPairs in
+        (m3, C.append mEm (C.append jMains jEms))) s1Pairs,
+      mains3 = C.map (\(m, _) -> m) s3Pairs,
+      emits3 = C.concatMap (\(_, em) -> em) s3Pairs,
+      combined = C.append mains3 emits3,
+      allLookup = buildFuncMap (C.append combined extFuncs) in
+  C.map (stage4Func allLookup conMap) mains3

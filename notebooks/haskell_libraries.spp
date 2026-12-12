@@ -1,0 +1,150 @@
+//%% [markdown]
+// # Haskell lite: time, randomness and arrays
+//
+// The libraries of the Haskell 98 report are **library modules** of Haskell
+// lite, written in Haskell itself: a cell imports them like any program
+// (`import System.Time`, `import System.Random`, `import Data.Array`,
+// `import Numeric`, ...), and only what is imported is translated. Time and
+// randomness use the VM's clock (`sysClock`, a system call of the JMVM); in
+// the browser it is the browser's clock and time zone.
+//
+// Run the notebook again: the clock cells and the cells that use the global
+// random generator give new answers, the cells with a fixed seed
+// (`mkStdGen 2026`) give the same ones every time.
+//%% [markdown]
+// ## The clock
+//
+// `getClockTime` gives the current time, `toCalendarTime` turns it into local
+// time (a record with `ctYear`, `ctMonth`, `ctDay`, `ctWDay`, ...), and
+// `formatCalendarTime` formats it as C's `strftime`.
+//%% [hs]
+// import System.Time
+// import System.Locale
+//
+// nowText :: String -> IO String
+// nowText fmt = do
+//   c <- getClockTime >>= toCalendarTime
+//   return (formatCalendarTime defaultTimeLocale fmt c)
+//%% [hs]
+// do t <- nowText "%A %e %B %Y, %H:%M:%S (%Z)"
+//    putStrLn t
+//%% [hs]
+// do t <- nowText "day %j of the year, ISO week %V, %s seconds since 1970"
+//    putStrLn t
+//%% [markdown]
+// A calendar for any month, computed from `toClockTime` (which weekday is the
+// first?) and `addToClockTime` (the day before the first of next month is
+// the last of this one):
+//%% [hs]
+// firstOf :: Int -> Month -> ClockTime
+// firstOf y m = toClockTime (CalendarTime y m 1 12 0 0 0 Sunday 0 "UTC" 0 False)
+//
+// daysIn :: Int -> Month -> Int
+// daysIn y m = ctDay (toUTCTime (addToClockTime noTimeDiff { tdDay = -1 } next))
+//   where next = if m == December then firstOf (y + 1) January else firstOf y (succ m)
+//
+// monthCalendar :: Int -> Month -> [String]
+// monthCalendar y m = (show m ++ " " ++ show y) : "Su Mo Tu We Th Fr Sa" : map concat (chunks 7 days)
+//   where skip = fromEnum (ctWDay (toUTCTime (firstOf y m)))
+//         days = replicate skip "   " ++ [pad d | d <- [1 .. daysIn y m]]
+//         pad d = (if d < 10 then " " else "") ++ show d ++ " "
+//
+// chunks :: Int -> [a] -> [[a]]
+// chunks _ [] = []
+// chunks k xs = take k xs : chunks k (drop k xs)
+//%% [hs]
+// do c <- getClockTime >>= toCalendarTime
+//    mapM_ putStrLn (monthCalendar (ctYear c) (ctMonth c))
+//%% [hs]
+// mapM_ putStrLn (monthCalendar 2000 February)
+//%% [markdown]
+// Differences between two moments: `diffClockTimes` gives a `TimeDiff`.
+//%% [hs]
+// do now <- getClockTime
+//    c <- toCalendarTime now
+//    let y = ctYear c + 1
+//        newYear = toClockTime c { ctYear = y, ctMonth = January, ctDay = 1, ctHour = 0, ctMin = 0, ctSec = 0, ctPicosec = 0 }
+//        s = tdSec (diffClockTimes newYear now)
+//    putStrLn (show (s `div` 86400) ++ " days, " ++ show (s `mod` 86400 `div` 3600) ++ " hours and "
+//              ++ show (s `mod` 3600 `div` 60) ++ " minutes until 1 January " ++ show y)
+//%% [markdown]
+// `getCPUTime` (module `System.CPUTime`) counts picoseconds of CPU time; in
+// the browser it is the time since the page started.
+//%% [hs]
+// import System.CPUTime
+//
+// timed :: String -> Integer -> IO ()
+// timed what n = do
+//   t0 <- getCPUTime
+//   let s = sum [1 .. n]
+//   s `seq` return ()
+//   t1 <- getCPUTime
+//   putStrLn (what ++ " = " ++ show s ++ " in " ++ show ((t1 - t0) `div` 1000000000) ++ " ms")
+//%% [hs]
+// do timed "sum [1 .. 10^5]" (10 ^ 5)
+//    timed "sum [1 .. 10^6]" (10 ^ 6)
+//%% [markdown]
+// ## Randomness
+//
+// `System.Random` has the report's `StdGen` (L'Ecuyer's generator, as in GHC's
+// `random` up to version 1.1). With a fixed seed the numbers are always the
+// same: `randomRs (1, 6) (mkStdGen 2026)` is an endless list of dice rolls.
+// `accumArray` (module `Data.Array`) counts them.
+//%% [hs]
+// import System.Random
+// import Data.Array
+//
+// rolls :: Int -> Int -> [Int]
+// rolls seed n = take n (randomRs (1, 6) (mkStdGen seed))
+//
+// histogram :: (Int, Int) -> [Int] -> Array Int Int
+// histogram bnds xs = accumArray (+) 0 bnds [(x, 1) | x <- xs]
+//%% [hs]
+// take 20 (rolls 2026 20)
+//%% [hs]
+// histogram (1, 6) (rolls 2026 6000)
+//%% [markdown]
+// The sum of two dice is not uniform. `split` makes two independent
+// generators from one:
+//%% [hs]
+// twoDice :: Int -> Int -> [Int]
+// twoDice seed n = take n (zipWith (+) (randomRs (1, 6) g1) (randomRs (1, 6) g2))
+//   where (g1, g2) = split (mkStdGen seed)
+//%% [hs]
+// bar (elems (histogram (2, 12) (twoDice 7 3600)))
+//%% [markdown]
+// π by throwing darts: the fraction of random points in the square
+// [-1, 1]² that lands inside the unit circle is π/4. `showFFloat` comes from
+// `Numeric`.
+//%% [hs]
+// import Numeric (showFFloat)
+//
+// estimatePi :: Int -> Int -> Double
+// estimatePi seed n = 4 * fromIntegral inside / fromIntegral n
+//   where pts = take n (pairs (randomRs (-1, 1) (mkStdGen seed) :: [Double]))
+//         pairs (a : b : rest) = (a, b) : pairs rest
+//         inside = length [() | (x, y) <- pts, x * x + y * y <= 1]
+//
+// fixed :: Double -> String
+// fixed x = showFFloat (Just 4) x ""
+//%% [hs]
+// table ["darts", "estimate", "error"] [[show n, fixed e, fixed (abs (e - pi))] | n <- [100, 1000, 10000, 20000], let e = estimatePi 1 n]
+//%% [markdown]
+// The **global generator** is seeded from the clock the first time it is
+// used: these cells differ on every run. `randomRIO` gives one number,
+// `newStdGen` a fresh generator.
+//%% [hs]
+// do d <- randomRIO (1, 6 :: Int)
+//    putStrLn ("You rolled a " ++ show d)
+//%% [hs]
+// shuffle :: StdGen -> [a] -> [a]
+// shuffle _ [] = []
+// shuffle g xs = let (i, g') = randomR (0, length xs - 1) g
+//                    (before, x : after) = splitAt i xs
+//                in x : shuffle g' (before ++ after)
+//
+// deck :: [String]
+// deck = [r : [s] | s <- "SHDC", r <- "A23456789TJQK"]
+//%% [hs]
+// do g <- newStdGen
+//    putStrLn ("Your hand: " ++ unwords (take 5 (shuffle g deck)))

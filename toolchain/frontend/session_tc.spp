@@ -1,0 +1,161 @@
+// Session typechecking with the Toolchain v2 typechecker, for an in-process
+// caller that keeps the type schemes of earlier units, such as the REPL in
+// Sapl: typecheck a unit against given schemes (of the prelude, of earlier
+// cells, of loaded modules), print the result, and keep schemes as text (the
+// .schemes.txt of a prebuilt module).
+//
+// Not part of the four v2 programs (no seed change). Uses the inference of
+// spp_typecheck (inferSccs), with a base of schemes instead of only the
+// primitives.
+module TcSessionTc
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_parse.spp" as P
+import "toolchain/frontend/spp_modules.spp" as M
+import "toolchain/frontend/spp_typecheck.spp" as TY
+
+boolNot True = False
+boolNot False = True
+
+// A named scheme: a function, CAF or constructor and its type.
+::NS = NS !name !scheme
+
+nsName (NS n _) = n
+nsScheme (NS _ s) = s
+
+// == Programs ===================================================================
+
+parseProgramText cs = P.parseProgramText cs
+
+parseProgramTextCfp cs = P.parseProgramTextCfp cs
+
+sprogFuncGroups p = A.sprogFuncGroups p
+
+sprogAdts p = A.sprogAdts p
+
+mrProg r = M.mrProg r
+
+mrCanons r = M.mrCanons r
+
+// Module names back to the readable form (`list__map` -> `List.map`).
+displayNames canons cs = M.displayNames canons cs
+
+// == Typechecking ================================================================
+
+// The schemes of `groups` (with `adts`, which must include every ADT the
+// groups use), typechecked against `pre` and `extra` (lists of NS; earlier in
+// a list wins, `pre` over the primitives over `extra`), in the order of the
+// groups, followed by the schemes of record accessors. A group that does not
+// typecheck gets `Scheme 0 (TErr message)`.
+schemesWithBase pre extra groupsIn adts =
+  let groups0 = withSessionNames pre extra groupsIn adts,
+      known = TY.knownTypes adts,
+      cSchemes = TY.adtSchemes known adts,
+      !(accDrop, accSchemes) = TY.recordAccessorSchemes known groups0 adts,
+      dropSet = C.cmSetAll accDrop TY.dynHelperSet,
+      groups = C.filter (\g -> boolNot (C.cmHas (A.sfgName g) dropSet)) groups0,
+      m0 = C.foldl (\m (k, v) -> C.cmPut k v m) C.cmEmpty (C.cmToList accSchemes),
+      m1 = C.foldl (\m (k, v) -> C.cmPut k v m) m0 (C.cmToList cSchemes),
+      m2 = putAll (C.reverse extra) m1,
+      m3 = C.foldl (\m (k, v) -> C.cmPut k v m) m2 (C.cmToList TY.baseSchemeMap),
+      base = putAll (C.reverse pre) m3,
+      !(n, adj, rev) = TY.buildGraphs groups,
+      sccs = TY.topoOrderSccs adj (TY.kosaraju n adj rev),
+      grpArr = C.foldl (\m (i, g) -> C.imPut i g m) C.imEmpty (C.zipIdx groups),
+      !(_, _, _, rawRes) = TY.inferSccs grpArr known dropSet sccs C.imEmpty 0 base C.imEmpty Nil Nil,
+      own = C.map (\(_, fname, _, sch) -> NS fname sch) (TY.sortResults rawRes),
+      acc = C.map (\(k, v) -> NS k v) (C.cmToList accSchemes) in
+  C.append own acc
+
+// The parser turns a bare name into a call (looked up in the schemes) only for
+// the unit's own functions; do it again with the names of the session too, so
+// that `f` (defined in an earlier cell) or `L.map` without arguments typechecks.
+withSessionNames pre extra groups adts =
+  let conSet = P.conSetOfAdts adts,
+      topSet = C.cmSetAll (C.map A.sfgName groups) (C.cmSetAll (C.map nsName pre) (C.cmSetAll (C.map nsName extra) (C.cmSetAll (C.map (\(k, _) -> k) (C.cmToList TY.baseSchemeMap)) C.cmEmpty))) in
+  C.map (P.resolveGroup conSet topSet) groups
+
+putAll nss m = C.foldl (\acc (NS k v) -> C.cmPut k v acc) m nss
+
+programSchemes groups adts = schemesWithBase Nil Nil groups adts
+
+// The schemes of the constructors of `adts`.
+adtConSchemes adts =
+  C.map (\(k, v) -> NS k v) (C.cmToList (TY.adtSchemes (TY.knownTypes adts) adts))
+
+// == Printing ====================================================================
+
+// One line per scheme: `name :: type`, or `name: ERROR: message`.
+printSchemes nss = C.concatMap printOne nss
+
+printOne (NS name (TY.Scheme _ ty)) =
+  case ty
+    (TY.TErr msg -> C.append name (C.append [': ERROR: '] (C.append msg (Cons 10 Nil))))
+    (_ -> C.append name (C.append [' :: '] (C.append (TY.printType ty) (Cons 10 Nil))))
+
+// == Schemes as text (prebuilt modules) ==========================================
+//
+// One line per scheme, `name nvars type`, the type in prefix form: `v<n>`
+// (TVar), `c<name>` (TCon), `f <dom> <ran>` (TFun), `l <elem>` (TList),
+// `d<name> <n> <arg>...` (TData); a type error of the whole function as
+// `e<message>` up to the end of the line. schemesCacheable says whether all
+// of it can be kept (no error deeper in a type, no newline in a name or
+// message); schemesFromText (schemesToText s) = s.
+
+schemesToText nss = C.concatMap (\(NS name (TY.Scheme n ty)) ->
+  C.append name (Cons ' ' (C.append (T.intToChars n) (Cons ' ' (topToText ty (Cons 10 Nil)))))) nss
+
+topToText (TY.TErr msg) rest = Cons 'e' (C.append msg rest)
+topToText ty rest = tyToText ty rest
+
+tyToText (TY.TVar n) rest = Cons 'v' (C.append (T.intToChars n) rest)
+tyToText (TY.TCon name) rest = Cons 'c' (C.append name rest)
+tyToText (TY.TFun d r) rest = Cons 'f' (Cons ' ' (tyToText d (Cons ' ' (tyToText r rest))))
+tyToText (TY.TList e) rest = Cons 'l' (Cons ' ' (tyToText e rest))
+tyToText (TY.TData name args) rest =
+  Cons 'd' (C.append name (Cons ' ' (C.append (T.intToChars (C.length args)) (C.foldr (\t acc -> Cons ' ' (tyToText t acc)) rest args))))
+tyToText (TY.TErr msg) rest = Cons 'e' (C.append msg rest)
+
+schemesCacheable nss = C.all (\(NS name (TY.Scheme _ ty)) -> noNewline name /\ topCacheable ty) nss
+
+topCacheable (TY.TErr msg) = noNewline msg
+topCacheable ty = tyCacheable ty
+
+tyCacheable (TY.TVar _) = True
+tyCacheable (TY.TCon n) = noNewline n /\ boolNot (C.any (\c -> eqnum c ' ') n)
+tyCacheable (TY.TFun d r) = tyCacheable d /\ tyCacheable r
+tyCacheable (TY.TList e) = tyCacheable e
+tyCacheable (TY.TData n args) = noNewline n /\ boolNot (C.any (\c -> eqnum c ' ') n) /\ C.all tyCacheable args
+tyCacheable (TY.TErr _) = False
+
+noNewline cs = boolNot (C.any (\c -> eqnum c 10) cs)
+
+schemesFromText cs = C.map schemeFromLine (C.filter (\l -> boolNot (C.isNil l)) (A.linesOf cs))
+
+// `name nvars type`; the rest of the line after the second space is the type.
+schemeFromLine l =
+  let name = T.charsTakeUntil ' ' l,
+      r1 = C.drop (C.length name + 1) l,
+      nw = T.charsTakeUntil ' ' r1,
+      tyText = C.drop (C.length nw + 1) r1 in
+  NS name (TY.Scheme (T.parseIntChars nw) (topFromText tyText))
+
+topFromText (Cons 'e' msg) = TY.TErr msg
+topFromText cs = case (tyFromWords (C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' cs))) ((t, _) -> t)
+
+tyFromWords (Cons w rest) =
+  case w
+    (Cons 'v' n -> (TY.TVar (T.parseIntChars n), rest))
+    (Cons 'c' name -> (TY.TCon name, rest))
+    (Cons 'f' _ -> case (tyFromWords rest) ((d, r1) -> case (tyFromWords r1) ((r, r2) -> (TY.TFun d r, r2))))
+    (Cons 'l' _ -> case (tyFromWords rest) ((e, r1) -> (TY.TList e, r1)))
+    (Cons 'd' name -> case rest (Cons nw r1 -> tysFromWords (T.parseIntChars nw) r1 Nil name))
+    (_ -> error "session_tc: bad scheme text\n")
+tyFromWords Nil = error "session_tc: bad scheme text\n"
+
+tysFromWords !k ws acc name =
+  if (k <= 0)
+    (TY.TData name (C.reverse acc), ws)
+    (case (tyFromWords ws) ((t, r) -> tysFromWords (k - 1) r (Cons t acc) name))

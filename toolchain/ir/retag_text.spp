@@ -1,0 +1,619 @@
+// Human-readable .retag.txt parser and pretty-printer for Toolchain v2.
+// Compatible with sapl_compiler/stage_dump.cfp and sapl_compiler/retag_parse.cfp.
+// All literals stay within 32 bits.
+module TcRetagText
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+// == Tokens ==================================================================
+
+::Tok
+  = TkIdent !name
+  | TkNum !val
+  | TkFloat !s
+  | TkStr !s
+  | TkStrList !s
+  | TkChar !code
+  | TkOp !op
+  | TkLParen
+  | TkRParen
+  | TkBang
+  | TkEquals
+  | TkArrow
+  | TkComma
+  | TkCafEq
+
+// == Line splitting & comment stripping ======================================
+
+linesOf cs = linesOfAcc Nil cs
+
+linesOfAcc acc Nil = Cons (C.reverse acc) Nil
+linesOfAcc acc (Cons c cs2)
+  | eqnum c 10 = Cons (C.reverse acc) (linesOfAcc Nil cs2)
+  | eqnum c 34 = linesOfStr (Cons c acc) cs2
+  | eqnum c 39 = linesOfChar (Cons c acc) cs2
+  | eqnum c '[' = if (headIs 39 cs2) (linesOfCList (Cons c acc) cs2) (linesOfAcc (Cons c acc) cs2)
+  | eqnum c '/' = if (headIs '/' cs2) (linesOfComment (Cons c acc) cs2) (linesOfAcc (Cons c acc) cs2)
+  | otherwise   = linesOfAcc (Cons c acc) cs2
+
+headIs !ch Nil = False
+headIs !ch (Cons c _) = eqnum c ch
+
+linesOfStr acc Nil = Cons (C.reverse acc) Nil
+linesOfStr acc (Cons c cs2)
+  | eqnum c 92 = linesOfEscStr (Cons c acc) cs2
+  | eqnum c 34 = linesOfAcc (Cons c acc) cs2
+  | otherwise  = linesOfStr (Cons c acc) cs2
+
+linesOfEscStr acc Nil = Cons (C.reverse acc) Nil
+linesOfEscStr acc (Cons c cs2) = linesOfStr (Cons c acc) cs2
+
+linesOfCList acc Nil = Cons (C.reverse acc) Nil
+linesOfCList acc (Cons q cs2) = linesOfCListBody (Cons q acc) cs2
+
+linesOfCListBody acc Nil = Cons (C.reverse acc) Nil
+linesOfCListBody acc (Cons c cs2)
+  | eqnum c 92 = linesOfEscCList (Cons c acc) cs2
+  | eqnum c 39 = case cs2 (Cons ']' rest -> linesOfAcc (Cons ']' (Cons c acc)) rest) (_ -> linesOfCListBody (Cons c acc) cs2)
+  | otherwise  = linesOfCListBody (Cons c acc) cs2
+
+linesOfEscCList acc Nil = Cons (C.reverse acc) Nil
+linesOfEscCList acc (Cons c cs2) = linesOfCListBody (Cons c acc) cs2
+
+linesOfComment acc Nil = Cons (C.reverse acc) Nil
+linesOfComment acc (Cons c cs2) = if (eqnum c 10) (Cons (C.reverse acc) (linesOfAcc Nil cs2)) (linesOfComment (Cons c acc) cs2)
+
+linesOfChar acc Nil = Cons (C.reverse acc) Nil
+linesOfChar acc (Cons c cs2)
+  | eqnum c 92 = linesOfEscChar (Cons c acc) cs2
+  | eqnum c 10 = Cons (C.reverse acc) (linesOfAcc Nil cs2)
+  | otherwise  = linesOfAcc (Cons c acc) cs2
+
+linesOfEscChar acc Nil = Cons (C.reverse acc) Nil
+linesOfEscChar acc (Cons c cs2) = linesOfAcc (Cons c acc) cs2
+
+stripComment Nil = Nil
+stripComment (Cons c cs2)
+  | eqnum c '/' = if (headIs '/' cs2) Nil (Cons c (stripComment cs2))
+  | eqnum c 34  = Cons c (scStr cs2)
+  | eqnum c '[' = if (headIs 39 cs2) (Cons c (scCListOpen cs2)) (Cons c (stripComment cs2))
+  | eqnum c 39  = Cons c (scChar cs2)
+  | otherwise   = Cons c (stripComment cs2)
+
+scStr Nil = Nil
+scStr (Cons c cs2) = if (eqnum c 92) (Cons c (scStrEsc cs2)) (if (eqnum c 34) (Cons c (stripComment cs2)) (Cons c (scStr cs2)))
+scStrEsc Nil = Nil
+scStrEsc (Cons c cs2) = Cons c (scStr cs2)
+
+scCListOpen Nil = Nil
+scCListOpen (Cons q cs2) = Cons q (scCList cs2)
+scCList Nil = Nil
+scCList (Cons c cs2) =
+  if (eqnum c 92)
+    (Cons c (scCListEsc cs2))
+    (if (eqnum c 39) (if (headIs ']' cs2) (Cons c (stripComment cs2)) (Cons c (scCList cs2))) (Cons c (scCList cs2)))
+scCListEsc Nil = Nil
+scCListEsc (Cons c cs2) = Cons c (scCList cs2)
+
+scChar Nil = Nil
+scChar (Cons c cs2) = if (eqnum c 92) (Cons c (scCharEsc cs2)) (Cons c (stripComment cs2))
+scCharEsc Nil = Nil
+scCharEsc (Cons c cs2) = Cons c (stripComment cs2)
+
+mergeContinuations Nil = Nil
+mergeContinuations (Cons l1 rest) = mergeStep l1 rest
+mergeStep l1 Nil = Cons l1 Nil
+mergeStep l1 (Cons l2 ls) =
+  if (headIs 32 l2)
+    (mergeContinuations (Cons (C.append l1 (Cons 32 l2)) ls))
+    (Cons l1 (mergeContinuations (Cons l2 ls)))
+
+// == Lexer ===================================================================
+
+numLimit =: 230584300 * 1000000000 + 921369395
+
+numFits !acc !d = (acc < numLimit) \/ ((eqnum acc numLimit) /\ (d <= 1))
+numDigit !acc !d = if (numFits acc d) (acc * 10 + d) (error "retagText: integer literal exceeds 62 bits\n")
+
+tokenize cs = tokFrom (skipSpaces (stripComment cs))
+
+skipSpaces Nil = Nil
+skipSpaces (Cons c cs2) = if (T.isSpace c) (skipSpaces cs2) (Cons c cs2)
+
+tokFrom Nil = Nil
+tokFrom (Cons c cs2)
+  | eqnum c '('  = Cons TkLParen (tokFrom (skipSpaces cs2))
+  | eqnum c ')'  = Cons TkRParen (tokFrom (skipSpaces cs2))
+  | eqnum c ','  = Cons TkComma (tokFrom (skipSpaces cs2))
+  | eqnum c 39   = tokCont (readCharLit cs2)
+  | eqnum c 34   = tokCont (readStrLit Nil cs2)
+  | eqnum c '['  = tokLBracket cs2
+  | T.isDigit c  = tokCont (readNumAcc Nil 0 (Cons c cs2))
+  | T.isAlpha c  = tokCont (readIdentAcc Nil (Cons c cs2))
+  | otherwise    = tokCont (readOp c cs2)
+
+tokCont (tok, rest) = Cons tok (tokFrom (skipSpaces rest))
+
+tokLBracket (Cons q cs3) = if (eqnum q 39) (tokCont (readStrListLit Nil cs3)) (error "retagText: unexpected [\n")
+tokLBracket Nil = error "retagText: unexpected [ at end\n"
+
+readIdentAcc acc Nil = (TkIdent (C.reverse acc), Nil)
+readIdentAcc acc (Cons c cs2) =
+  if (T.isIdentChar c) (readIdentAcc (Cons c acc) cs2) (TkIdent (C.reverse acc), Cons c cs2)
+
+readNumAcc acc !val Nil = (TkNum val, Nil)
+readNumAcc acc !val (Cons c cs2)
+  | T.isDigit c = readNumAcc (Cons c acc) (numDigit val (c - '0')) cs2
+  | eqnum c '.' = if (headIsDigit cs2) (readFrac (Cons '.' acc) cs2) (TkNum val, Cons c cs2)
+  | otherwise   = (TkNum val, Cons c cs2)
+
+headIsDigit Nil = False
+headIsDigit (Cons c _) = T.isDigit c
+
+readFrac acc Nil = (TkFloat (C.reverse acc), Nil)
+readFrac acc (Cons c cs2) = if (T.isDigit c) (readFrac (Cons c acc) cs2) (TkFloat (C.reverse acc), Cons c cs2)
+
+readCharLit Nil = error "retagText: unexpected end in char literal\n"
+readCharLit (Cons c1 cs3) = if (eqnum c1 92) (readCharEsc cs3) (readCharClose c1 cs3)
+
+readCharEsc Nil = error "retagText: unexpected end in char escape\n"
+readCharEsc (Cons e cs4) = readCharClose (decodeEsc e) cs4
+
+readCharClose !ch (Cons q cs4) = if (eqnum q 39) (TkChar ch, cs4) (error "retagText: missing closing '\n")
+readCharClose !ch Nil = error "retagText: missing closing '\n"
+
+decodeEsc !e
+  | eqnum e 'n' = 10
+  | eqnum e 't' = 9
+  | eqnum e 92  = 92
+  | eqnum e 39  = 39
+  | eqnum e 34  = 34
+  | otherwise   = error "retagText: unknown escape\n"
+
+readStrLit acc Nil = error "retagText: missing closing \"\n"
+readStrLit acc (Cons c1 cs3)
+  | eqnum c1 34 = (TkStr (C.reverse acc), cs3)
+  | eqnum c1 92 = readStrEsc acc cs3
+  | otherwise   = readStrLit (Cons c1 acc) cs3
+
+readStrEsc acc Nil = error "retagText: unexpected end in string escape\n"
+readStrEsc acc (Cons e cs4) = readStrLit (Cons (decodeEsc e) acc) cs4
+
+readStrListLit acc Nil = error "retagText: missing closing ']\n"
+readStrListLit acc (Cons c1 cs2) =
+  if (eqnum c1 39)
+    (case cs2
+      (Cons c2 cs3 -> if (eqnum c2 ']') (TkStrList (C.reverse acc), cs3) (readStrListLit (Cons 39 acc) cs2))
+      (Nil -> error "retagText: missing closing ']\n"))
+    (readStrListLit (Cons c1 acc) cs2)
+
+readOp !c1 Nil = readOp1 c1 Nil
+readOp !c1 (Cons c2 cs2) = readOp2 c1 c2 cs2
+
+readOp1 !c1 rest
+  | eqnum c1 '=' = (TkEquals, rest)
+  | eqnum c1 '!' = (TkBang, rest)
+  | otherwise    = (TkOp (Cons c1 Nil), rest)
+
+readOp2 !c1 !c2 cs2
+  | eqnum c1 '<' /\ eqnum c2 '#' = readOp3 c1 c2 cs2
+  | eqnum c1 '-' /\ eqnum c2 '>' = (TkArrow, cs2)
+  | eqnum c1 '=' /\ eqnum c2 ':' = (TkCafEq, cs2)
+  | isTwoCharOp c1 c2            = (TkOp (Cons c1 (Cons c2 Nil)), cs2)
+  | otherwise                    = readOp1 c1 (Cons c2 cs2)
+
+readOp3 !c1 !c2 (Cons '>' cs4) = (TkOp (Cons c1 (Cons c2 (Cons '>' Nil))), cs4)
+readOp3 !c1 !c2 cs3 = readOp1 c1 (Cons c2 cs3)
+
+isTwoCharOp !c1 !c2 =
+  ((eqnum c1 '=') /\ (eqnum c2 '=')) \/
+  ((eqnum c1 '!') /\ (eqnum c2 '=')) \/
+  ((eqnum c1 '<') /\ (eqnum c2 '=')) \/
+  ((eqnum c1 '>') /\ (eqnum c2 '=')) \/
+  ((eqnum c1 '/') /\ (eqnum c2 92)) \/
+  ((eqnum c1 92) /\ (eqnum c2 '/'))
+
+// == Expression parser =======================================================
+
+opPrio op
+  | T.charsEq op ['<#>'] = 0
+  | T.charsEq op ['/\\'] \/ T.charsEq op ['\\/'] = 1
+  | T.charsEq op ['=='] \/ T.charsEq op ['!=']   = 3
+  | T.charsEq op ['<'] \/ T.charsEq op ['<='] \/ T.charsEq op ['>'] \/ T.charsEq op ['>='] = 4
+  | T.charsEq op ['+'] \/ T.charsEq op ['-'] = 10
+  | T.charsEq op ['*'] \/ T.charsEq op ['%'] \/ T.charsEq op ['/'] = 20
+  | otherwise = error "retagText: unknown operator\n"
+
+isLetOrIn n = T.charsEq n ['let'] \/ T.charsEq n ['in']
+isCaseKw n = T.charsEq n ['case'] \/ T.charsEq n ['select']
+
+identExpr n = if (T.charsEq n ['readLine']) (A.EApp n Nil) (A.EVar n)
+
+parseExpr toks = parseBin 0 toks
+
+parseBin !minP toks = climbBin minP (parseApp toks)
+climbBin !minP (left, toks) =
+  case toks
+    (Cons (TkOp op) rest ->
+      let !p = opPrio op,
+          !isSeq = T.charsEq op ['<#>'] in
+      if (p >= minP)
+        (let !(right, rest2) = parseBin (if isSeq p (p + 1)) rest,
+             node = if isSeq (A.ESeq left right) (A.EPrim op (Cons left (Cons right Nil))) in
+         climbBin minP (node, rest2))
+        (left, toks))
+    (_ -> (left, toks))
+
+parseApp toks = collectApp (parseAtom toks)
+
+collectApp (hd, toks) =
+  case toks
+    (Nil -> (hd, Nil))
+    (Cons t rest -> collectAppTok hd t rest)
+
+collectAppTok hd t rest =
+  case t
+    (TkIdent n -> if (isLetOrIn n) (hd, Cons t rest) (collectApp (appendArg hd (identExpr n), rest)))
+    (TkNum n -> collectApp (appendArg hd (A.ENum n), rest))
+    (TkChar c -> collectApp (appendArg hd (A.ECt ['__Char'] (Cons (A.ENum c) Nil)), rest))
+    (TkFloat s -> collectApp (appendArg hd (A.EFloat s), rest))
+    (TkStr s -> collectApp (appendArg hd (A.EStr s), rest))
+    (TkStrList s -> collectApp (appendArg hd (A.EApp ['str2list'] (Cons (A.EStr s) Nil)), rest))
+    (TkLParen -> let !(arg, rest2) = parseParen rest in collectApp (appendArg hd arg, rest2))
+    (_ -> (hd, Cons t rest))
+
+appendArg (A.EVar n) arg = A.EApp n (Cons arg Nil)
+appendArg (A.EApp n as) arg = A.EApp n (C.append as (Cons arg Nil))
+appendArg _ _ = error "retagText: unexpected argument in application\n"
+
+parseAtom Nil = error "retagText: unexpected end of expression\n"
+parseAtom (Cons t rest) = parseAtomTok t rest
+
+parseAtomTok (TkIdent n) rest
+  | isCaseKw n               = parseCase rest
+  | isLetOrIn n              = error "retagText: unexpected let/in\n"
+  | T.charsEq n ['nomatch']  = (A.ENoMatch, rest)
+  | otherwise                = (identExpr n, rest)
+parseAtomTok (TkNum n) rest = (A.ENum n, rest)
+parseAtomTok (TkChar c) rest = (A.ECt ['__Char'] (Cons (A.ENum c) Nil), rest)
+parseAtomTok (TkFloat s) rest = (A.EFloat s, rest)
+parseAtomTok (TkStr s) rest = (A.EStr s, rest)
+parseAtomTok (TkStrList s) rest = (A.EApp ['str2list'] (Cons (A.EStr s) Nil), rest)
+parseAtomTok TkLParen rest = parseParen rest
+parseAtomTok _ _ = error "retagText: unexpected token in atom\n"
+
+parseParen (Cons (TkOp op) (Cons (TkNum n) (Cons TkRParen rest))) =
+  if (T.charsEq op ['-']) (A.ENum (0 - n), rest) (error "retagText: unexpected operator in parens\n")
+parseParen (Cons (TkOp op) (Cons (TkFloat s) (Cons TkRParen rest))) =
+  if (T.charsEq op ['-']) (A.EFloat (Cons '-' s), rest) (error "retagText: unexpected operator in parens\n")
+parseParen toks =
+  let !(e, rest) = parseExpr toks in
+  case rest
+    (Cons TkRParen r2 -> (e, r2))
+    (_ -> error "retagText: missing )\n")
+
+parseCase toks =
+  let !(sc, rest) = parseAtom toks,
+      rest2 = skipNoMatch rest,
+      !(brs, rest3) = parseBranches Nil rest2 in
+  (A.ECase sc brs, rest3)
+
+skipNoMatch (Cons (TkIdent n) rest) = if (T.charsEq n ['nomatch']) rest (Cons (TkIdent n) rest)
+skipNoMatch toks = toks
+
+parseBranches acc (Cons TkLParen rest) =
+  let !(br, rest2) = parseBranch rest in
+  case rest2
+    (Cons TkRParen rest3 -> parseBranches (Cons br acc) rest3)
+    (_ -> error "retagText: missing ) after case branch\n")
+parseBranches acc toks = (C.reverse acc, toks)
+
+parseBranch (Cons (TkIdent con) rest) = parseBranchVars con Nil rest
+parseBranch _ = error "retagText: branch must start with constructor\n"
+
+parseBranchVars con acc (Cons (TkIdent v) rest) = parseBranchVars con (Cons v acc) rest
+parseBranchVars con acc (Cons TkArrow rest) =
+  let !(body, rest2) = parseExpr rest in
+  (A.CaseBranch con (C.reverse acc) body, rest2)
+parseBranchVars _ _ _ = error "retagText: expected -> in branch\n"
+
+// == Top-level parsing: ADTs, functions, CAFs ================================
+
+parseLetOrExpr toks =
+  case toks
+    (Cons (TkIdent n) rest -> if (T.charsEq n ['let']) (parseLet rest) (parseExprOnly toks))
+    (_ -> parseExprOnly toks)
+
+parseExprOnly toks =
+  let !(e, rest) = parseExpr toks in
+  case rest
+    (Nil -> postParse e)
+    (_ -> error "retagText: trailing tokens in expression\n")
+
+parseLet toks =
+  let !(bs, rest) = parseLetBindings Nil toks,
+      !(body, rest2) = parseExpr rest in
+  case rest2
+    (Nil -> A.ELet bs (postParse body))
+    (_ -> error "retagText: trailing tokens after let body\n")
+
+parseLetBindings acc toks =
+  let !(b, rest) = parseOneBind toks in
+  case rest
+    (Cons TkComma r2 -> parseLetBindings (Cons b acc) r2)
+    (Cons (TkIdent kw) r2 ->
+      if (T.charsEq kw ['in']) (C.reverse (Cons b acc), r2) (error "retagText: expected , or in in let\n"))
+    (_ -> error "retagText: expected , or in in let\n")
+
+parseOneBind (Cons TkBang (Cons (TkIdent nm) (Cons TkEquals rest))) = parseBindRhs nm True rest
+parseOneBind (Cons (TkIdent nm) (Cons TkEquals rest)) = parseBindRhs nm False rest
+parseOneBind _ = error "retagText: invalid let binding\n"
+
+parseBindRhs nm !strict toks =
+  let !(rhs, rest) = parseExpr toks in
+  (A.LetBind nm strict (postParse rhs), rest)
+
+postParse (A.ENum n) = A.ENum n
+postParse (A.EFloat s) = A.EFloat s
+postParse (A.EStr s) = A.EStr s
+postParse (A.EVar v)
+  | T.charsEq v ['True']  = A.ENum 1
+  | T.charsEq v ['False'] = A.ENum 0
+  | A.isUpperStart v      = A.ECt v Nil
+  | otherwise             = A.EVar (A.unescapeHead v)
+postParse (A.EIf c t e) = A.EIf (postParse c) (postParse t) (postParse e)
+postParse (A.EApp n as) = finishApp n (C.map postParse as)
+postParse (A.EPrim o as) = A.EPrim o (C.map postParse as)
+postParse (A.ECt n as) = A.ECt n (C.map postParse as)
+postParse (A.ECase sc cs) = A.ECase (postParse sc) (C.map postParseBr cs)
+postParse A.ENoMatch = A.ENoMatch
+postParse (A.ETry b h) = A.ETry (postParse b) (postParse h)
+postParse (A.EThrow n p) = A.EThrow (postParse n) (postParse p)
+postParse (A.ESeq a b) = A.ESeq (postParse a) (postParse b)
+postParse _ = error "retagText: unexpected expression form\n"
+
+postParseBr (A.CaseBranch c vs b) = A.CaseBranch c vs (postParse b)
+
+finishApp n as
+  | T.charsEq n ['if'] /\ eqnum (C.length as) 3      = case as (Cons a (Cons b (Cons c Nil)) -> A.EIf a b c) (_ -> A.ENoMatch)
+  | T.charsEq n ['try'] /\ eqnum (C.length as) 2     = case as (Cons a (Cons b Nil) -> A.ETry a b) (_ -> A.ENoMatch)
+  | T.charsEq n ['throw'] /\ eqnum (C.length as) 2   = case as (Cons a (Cons b Nil) -> A.EThrow a b) (_ -> A.ENoMatch)
+  | T.charsEq n ['eval']                             = A.EEval (oneArg as)
+  | T.charsEq n ['thunk']                            = A.EThunk (oneArg as)
+  | T.charsEq n ['lazy']                             = A.ELazy (oneArg as)
+  | T.charsEq n ['closure']                          = A.EClosure (oneArg as)
+  | A.isUpperStart n                                 = A.ECt n as
+  | otherwise                                        = A.EApp (A.unescapeHead n) as
+
+oneArg (Cons a Nil) = a
+oneArg _ = error "retagText: marker expects exactly 1 argument\n"
+
+// == ADT and clause splitting ================================================
+
+parseAdtLine line =
+  let toks = tokenize (C.drop 2 line) in
+  case toks
+    (Cons (TkIdent tname) (Cons TkEquals rest) -> A.Adt tname (parseAdtCons Nil rest))
+    (_ -> error "retagText: invalid :: ADT declaration\n")
+
+parseAdtCons acc (Cons (TkIdent cname) rest) =
+  let !(fs, rest2) = parseAdtFields Nil rest,
+      acc2 = Cons (A.AdtCon cname fs) acc in
+  case rest2
+    (Nil -> C.reverse acc2)
+    (Cons (TkOp op) r3 -> if (T.charsEq op ['|']) (parseAdtCons acc2 r3) (error "retagText: expected | in ADT\n"))
+    (_ -> error "retagText: unexpected token in ADT\n")
+parseAdtCons _ _ = error "retagText: expected constructor name in ADT\n"
+
+parseAdtFields acc (Cons TkBang (Cons (TkIdent _) rest)) = parseAdtFields (Cons True acc) rest
+parseAdtFields acc (Cons (TkIdent _) rest) = parseAdtFields (Cons False acc) rest
+parseAdtFields acc toks = (C.reverse acc, toks)
+
+splitAtEquals toks = splitEqAcc Nil toks
+splitEqAcc acc Nil = error "retagText: missing = or =: in definition\n"
+splitEqAcc acc (Cons TkEquals rest) = (C.reverse acc, False, rest)
+splitEqAcc acc (Cons TkCafEq rest) = (C.reverse acc, True, rest)
+splitEqAcc acc (Cons t rest) = splitEqAcc (Cons t acc) rest
+
+parseClause (Cons (TkIdent fn) lhsRest, !isCaf, rhsToks) =
+  let params = parseParams lhsRest,
+      body = parseLetOrExpr rhsToks in
+  (A.Func fn params body, isCaf)
+parseClause _ = error "retagText: clause must start with function name\n"
+
+parseParams Nil = Nil
+parseParams (Cons TkBang (Cons (TkIdent nm) rest)) = Cons (A.Param nm True) (parseParams rest)
+parseParams (Cons (TkIdent nm) rest) = Cons (A.Param nm False) (parseParams rest)
+parseParams _ = error "retagText: invalid parameter list\n"
+
+// == Resolution pass (O(log n) using CharsMap) ================================
+
+buildAdtIndex adts = buildAdtIdxLoop adts C.cmEmpty
+buildAdtIdxLoop Nil m = m
+buildAdtIdxLoop (Cons a rest) m = buildAdtIdxLoop rest (addAdtCons a (A.adtCons a) m)
+addAdtCons a Nil m = m
+addAdtCons a (Cons (A.AdtCon cn _) rest) m = addAdtCons a rest (C.cmPut cn a m)
+
+resolveProg adts fs =
+  let topSet = C.cmSetAll (C.map A.funcName fs) C.cmEmpty,
+      conMap = buildAdtIndex adts in
+  C.map (resolveFunc topSet conMap) fs
+
+resolveFunc topSet conMap (A.Func n ps b) =
+  let locals = C.cmSetAll (C.map A.paramName ps) C.cmEmpty in
+  A.Func n ps (resolveExpr topSet conMap locals b)
+
+resolveExpr topSet conMap locals (A.EVar v) =
+  if (C.cmHas v locals) (A.EVar v) (if (C.cmHas v topSet) (A.EApp v Nil) (A.EVar v))
+resolveExpr topSet conMap locals (A.EIf c t e) =
+  A.EIf (resolveExpr topSet conMap locals c) (resolveExpr topSet conMap locals t) (resolveExpr topSet conMap locals e)
+resolveExpr topSet conMap locals (A.EApp n as) =
+  A.EApp n (C.map (resolveExpr topSet conMap locals) as)
+resolveExpr topSet conMap locals (A.EPrim o as) =
+  A.EPrim o (C.map (resolveExpr topSet conMap locals) as)
+resolveExpr topSet conMap locals (A.ECt n as) =
+  let as2 = C.map (resolveExpr topSet conMap locals) as in
+  if (C.cmHas n conMap) (A.ECt n as2) (if (C.cmHas n topSet) (A.EApp n as2) (A.ECt n as2))
+resolveExpr topSet conMap locals (A.ECase sc cs) =
+  A.ECase (resolveExpr topSet conMap locals sc) (C.map (resolveBr topSet conMap locals) (completeBranches conMap cs))
+resolveExpr topSet conMap locals (A.ELet bs body) =
+  let locals2 = C.cmSetAll (C.map A.bindName bs) locals in
+  A.ELet (C.map (resolveBind topSet conMap locals2) bs) (resolveExpr topSet conMap locals2 body)
+resolveExpr topSet conMap locals (A.ELazy i) = A.ELazy (resolveExpr topSet conMap locals i)
+resolveExpr topSet conMap locals (A.EThunk i) = A.EThunk (resolveExpr topSet conMap locals i)
+resolveExpr topSet conMap locals (A.EClosure i) = A.EClosure (resolveExpr topSet conMap locals i)
+resolveExpr topSet conMap locals (A.EEval i) = A.EEval (resolveExpr topSet conMap locals i)
+resolveExpr topSet conMap locals (A.ETry b h) = A.ETry (resolveExpr topSet conMap locals b) (resolveExpr topSet conMap locals h)
+resolveExpr topSet conMap locals (A.EThrow n p) = A.EThrow (resolveExpr topSet conMap locals n) (resolveExpr topSet conMap locals p)
+resolveExpr topSet conMap locals (A.ESeq a b) = A.ESeq (resolveExpr topSet conMap locals a) (resolveExpr topSet conMap locals b)
+resolveExpr _ _ _ e = e
+
+resolveBr topSet conMap locals (A.CaseBranch c vs b) =
+  A.CaseBranch c vs (resolveExpr topSet conMap (C.cmSetAll vs locals) b)
+
+resolveBind topSet conMap locals (A.LetBind n s e) =
+  A.LetBind n s (resolveExpr topSet conMap locals e)
+
+completeBranches _ Nil = Nil
+completeBranches conMap (Cons (A.CaseBranch c0 vs0 b0) rest) =
+  case (C.cmGet c0 conMap)
+    (C.None -> Cons (A.CaseBranch c0 vs0 b0) rest)
+    (C.Some adt -> fillBranches (Cons (A.CaseBranch c0 vs0 b0) rest) (A.adtCons adt))
+
+fillBranches brs Nil = Nil
+fillBranches brs (Cons (A.AdtCon cn fs) rest) =
+  Cons (findBranch cn (C.length fs) brs brs) (fillBranches brs rest)
+
+findBranch cn !nf allBrs Nil =
+  case (findCatchAll allBrs)
+    (C.Some b -> A.CaseBranch cn (placeholderVars nf) b)
+    (C.None -> A.CaseBranch cn (placeholderVars nf) A.ENoMatch)
+findBranch cn !nf allBrs (Cons (A.CaseBranch c vs b) rest) =
+  if (T.charsEq c cn) (A.CaseBranch c vs b) (findBranch cn nf allBrs rest)
+
+findCatchAll Nil = C.None
+findCatchAll (Cons (A.CaseBranch c _ b) rest) =
+  if (T.charsEq c ['_']) (C.Some b) (findCatchAll rest)
+
+placeholderVars !n = if (n <= 0) Nil (Cons (C.append ['_nm'] (T.intToChars n)) (placeholderVars (n - 1)))
+
+// == Public parser entrypoint ================================================
+
+isBlankLine Nil = True
+isBlankLine (Cons c cs) = if (eqnum c 32) (isBlankLine cs) False
+
+isDoubleColon (Cons ':' (Cons ':' _)) = True
+isDoubleColon _ = False
+
+parseRetagText textStr =
+  let lns = mergeContinuations (C.map stripComment (linesOf (T.strToChars textStr))) in
+  parseLines lns Nil Nil Nil
+
+parseLines Nil fsRev adtsRev cafsRev =
+  let fs = C.reverse fsRev,
+      adts = C.reverse adtsRev,
+      cafs = C.reverse cafsRev in
+  A.RetagProg (resolveProg adts fs) adts cafs Nil Nil
+parseLines (Cons l ls) fsRev adtsRev cafsRev =
+  if (isBlankLine (stripComment l))
+    (parseLines ls fsRev adtsRev cafsRev)
+    (if (isDoubleColon l)
+      (parseLines ls fsRev (Cons (parseAdtLine l) adtsRev) cafsRev)
+      (let !(fn, isCaf) = parseClause (splitAtEquals (tokenize l)) in
+       let cafs2 = if isCaf (Cons (A.funcName fn) cafsRev) cafsRev in
+       parseLines ls (Cons fn fsRev) adtsRev cafs2))
+
+// == Pretty-printer (RetagProg -> .retag.txt) ================================
+
+isAtom (A.ENum _) = True
+isAtom (A.EFloat _) = True
+isAtom (A.EStr _) = True
+isAtom (A.EVar _) = True
+isAtom A.ENoMatch = True
+isAtom (A.EApp _ Nil) = True
+isAtom (A.ECt _ Nil) = True
+isAtom _ = False
+
+needsWrapPrim (A.EPrim _ _) = True
+needsWrapPrim (A.ESeq _ _) = True
+needsWrapPrim (A.EIf _ _ _) = True
+needsWrapPrim (A.ECase _ _) = True
+needsWrapPrim (A.ELet _ _) = True
+needsWrapPrim (A.ETry _ _) = True
+needsWrapPrim (A.EThrow _ _) = True
+needsWrapPrim _ = False
+
+emitPrimOp e buf = if (needsWrapPrim e) (T.bufAdd ")" (emitExpr e (T.bufAdd "(" buf))) (emitExpr e buf)
+
+emitArg e buf = if (isAtom e) (emitExpr e buf) (T.bufAdd ")" (emitExpr e (T.bufAdd "(" buf)))
+
+emitExpr (A.ENum n) buf = T.bufAddInt n buf
+emitExpr (A.EFloat s) buf = T.bufAddChars s buf
+emitExpr (A.EStr s) buf = T.bufAdd "\"" (T.bufAddChars (T.escapeCString s) (T.bufAdd "\"" buf))
+emitExpr (A.EVar v) buf = T.bufAddChars v buf
+emitExpr A.ENoMatch buf = T.bufAdd "nomatch" buf
+emitExpr (A.EIf c t e) buf = emitArg e (T.bufAdd " " (emitArg t (T.bufAdd " " (emitArg c (T.bufAdd "if " buf)))))
+emitExpr (A.EApp nm as) buf = emitJux (A.escapeHead nm) as buf
+emitExpr (A.ECt nm as) buf = emitJux nm as buf
+emitExpr (A.EPrim op (Cons a (Cons b Nil))) buf =
+  emitPrimOp b (T.bufAdd " " (T.bufAddChars op (T.bufAdd " " (emitPrimOp a buf))))
+emitExpr (A.EPrim op _) buf = T.bufAddChars op buf
+emitExpr (A.ECase sc brs) buf =
+  emitBranches brs (T.bufAdd " " (emitArg sc (T.bufAdd "case " buf)))
+emitExpr (A.ELet bs body) buf =
+  emitExpr body (T.bufAdd " in " (emitBinds bs (T.bufAdd "let " buf)))
+emitExpr (A.ELazy i) buf = T.bufAdd ")" (emitExpr i (T.bufAdd "lazy (" buf))
+emitExpr (A.EThunk i) buf = T.bufAdd ")" (emitExpr i (T.bufAdd "thunk (" buf))
+emitExpr (A.EClosure i) buf = T.bufAdd ")" (emitExpr i (T.bufAdd "closure (" buf))
+emitExpr (A.EEval i) buf = T.bufAdd ")" (emitExpr i (T.bufAdd "eval(" buf))
+emitExpr (A.ETry b h) buf = emitArg h (T.bufAdd " " (emitArg b (T.bufAdd "try " buf)))
+emitExpr (A.EThrow n p) buf = emitArg p (T.bufAdd " " (emitArg n (T.bufAdd "throw " buf)))
+emitExpr (A.ESeq a b) buf = emitPrimOp b (T.bufAdd " <#> " (emitPrimOp a buf))
+
+emitJux nm Nil buf = T.bufAddChars nm buf
+emitJux nm as buf = emitJuxArgs as (T.bufAddChars nm buf)
+emitJuxArgs Nil buf = buf
+emitJuxArgs (Cons a as) buf = emitJuxArgs as (emitArg a (T.bufAdd " " buf))
+
+emitBranches Nil buf = buf
+emitBranches (Cons (A.CaseBranch con vs body) Nil) buf =
+  T.bufAdd ")" (emitExpr body (T.bufAdd " -> " (emitSpaceNames vs (T.bufAddChars con (T.bufAdd "(" buf)))))
+emitBranches (Cons br rest) buf =
+  emitBranches rest (T.bufAdd " " (emitBranches (Cons br Nil) buf))
+
+emitSpaceNames Nil buf = buf
+emitSpaceNames (Cons v vs) buf = emitSpaceNames vs (T.bufAddChars v (T.bufAdd " " buf))
+
+emitBinds Nil buf = buf
+emitBinds (Cons (A.LetBind nm strict rhs) Nil) buf =
+  emitExpr rhs (T.bufAdd " = " (T.bufAddChars nm (T.bufAdd (if strict "!" "") buf)))
+emitBinds (Cons b rest) buf = emitBinds rest (T.bufAdd ", " (emitBinds (Cons b Nil) buf))
+
+emitAdt (A.Adt tname cons) buf =
+  T.bufAdd "\n" (emitAdtCons cons (T.bufAdd " = " (T.bufAddChars tname (T.bufAdd "::" buf))))
+
+emitAdtCons Nil buf = buf
+emitAdtCons (Cons (A.AdtCon cn fs) Nil) buf = emitAdtFields 0 fs (T.bufAddChars cn buf)
+emitAdtCons (Cons c rest) buf = emitAdtCons rest (T.bufAdd " | " (emitAdtCons (Cons c Nil) buf))
+
+emitAdtFields !i Nil buf = buf
+emitAdtFields !i (Cons s rest) buf =
+  emitAdtFields (i + 1) rest (T.bufAddInt i (T.bufAdd (if s " !x" " x") buf))
+
+emitFunc cafSet (A.Func nm params body) buf =
+  let eqTok = if (C.cmHas nm cafSet) " =: " " = " in
+  T.bufAdd "\n" (emitExpr body (T.bufAdd eqTok (emitParams params (T.bufAddChars nm buf))))
+
+emitParams Nil buf = buf
+emitParams (Cons (A.Param nm strict) rest) buf =
+  emitParams rest (T.bufAddChars nm (T.bufAdd (if strict " !" " ") buf))
+
+dumpRetagProg (A.RetagProg fs adts cafs _ _) =
+  let cafSet = C.cmSetAll cafs C.cmEmpty,
+      b1 = C.foldl (\b a -> emitAdt a b) T.bufEmpty adts,
+      b2 = C.foldl (\b f -> emitFunc cafSet f b) b1 fs in
+  T.bufFinish b2

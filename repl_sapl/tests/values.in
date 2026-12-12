@@ -1,0 +1,15 @@
+:def fib n = if (n < 2) n (fib (n - 1) + fib (n - 2))
+:def table =: [fib k | k <- [1 .. 20]]
+:def total xs = case xs (Nil -> 0) (Cons x r -> x + total r)
+:def sieve xs = case xs (Cons p r -> Cons p (sieve [x | x <- r, x % p != 0]))
+:def primes =: sieve [2 ..]
+:def takeN n xs = if (n == 0) Nil (case xs (Cons x r -> Cons x (takeN (n - 1) r)))
+total table
+takeN 5 primes
+:save repl_sapl/gen/values_session.cfp
+:reset
+:load repl_sapl/gen/values_session.cfp
+:sprint table
+:sprint primes
+:sprint res1
+takeN 7 primes

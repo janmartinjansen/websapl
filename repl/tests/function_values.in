@@ -1,0 +1,9 @@
+:def ::Box = Box f
+:def plus a b = a + b
+:def unbox d = case d (Box f -> f)
+unbox (Box (plus 1)) 5
+unbox (Box plus) 5 6
+:def fs = [plus 1, plus 10]
+:def firstFun xs = case xs (Nil -> plus 0) (Cons x r -> x)
+firstFun fs 5
+[ f 1 | f <- fs ]

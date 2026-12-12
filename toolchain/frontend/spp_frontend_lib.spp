@@ -1,0 +1,68 @@
+// Shared single-parse Sapl+ frontend library for Toolchain v2 (no sysArg dependency
+// so spp_frontend_boot.spp can be cold-bootstrapped before Stage 2).
+module TcSppFrontendLib
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_parse.spp" as P
+import "toolchain/frontend/spp_modules.spp" as M
+import "toolchain/frontend/spp_typecheck.spp" as TC
+import "toolchain/frontend/spp_desugar.spp" as D
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+writeOpt path content = if (eqnum (strlen path) 0) 0 (writeFile path content)
+
+nl =: Cons 10 Nil
+
+formatHints Nil = ""
+formatHints khs =
+  T.charsToStr (C.concatMap (\(fn, k) -> C.append (D.mangleIfOp fn) (C.append [' '] (C.append (T.intToChars k) nl))) khs)
+
+isDiagLine line =
+  hasSubstr [': ERROR: '] line \/ hasSubstr [': WARNING: '] line
+
+hasSubstr pat cs =
+  case cs
+    (Nil -> False)
+    (Cons _ rest -> if (T.charsStartsWith pat cs) True (hasSubstr pat rest))
+
+diagLinesOnly report =
+  let ls = C.filter isDiagLine (A.linesOf report) in
+  if (C.isNil ls) "" (T.charsToStr (C.append (T.charsJoin nl ls) nl))
+
+printOpt s = if (eqnum (strlen s) 0) 0 (printString s)
+
+runFrontend inPath outPath mode tag hintsPath =
+  if (eqnum (strlen inPath) 0)
+    (error "spp_frontend: expected input path\n")
+    (if (T.strEq mode "check-only" == False /\ eqnum (strlen outPath) 0)
+      (error "spp_frontend: missing output path (-o)\n")
+      (runFrontendWork inPath outPath mode tag hintsPath))
+
+runFrontendWork inPath outPath mode tag hintsPath =
+  let textChars = M.expandImports inPath,
+      isCfp = T.strEndsWith ".cfp" inPath,
+      mr = M.resolveSource isCfp textChars,
+      !(progTagged, _) = P.tagEqIds (M.mrProg mr) in
+  if (T.strEq mode "notypecheck")
+    (let !emit = D.desugarAndEmit (T.strToChars tag) C.imEmpty progTagged,
+         !wOut = writeFile outPath emit,
+         !wHints = writeOpt hintsPath "" in
+     0)
+    (let tcRes = TC.typecheckProgram progTagged,
+         canons = M.mrCanons mr,
+         fullReport = M.displayNames canons (TC.tcReport tcRes),
+         diags = diagLinesOnly fullReport in
+     if (T.strEq mode "check-only")
+       (let out = if (C.isNil fullReport) "" (T.charsToStr (C.append fullReport nl)) in
+        printOpt out <#> 0)
+       (if (T.strEq mode "strict" /\ TC.tcHasErrors tcRes)
+         (error diags)
+         (let !emit = D.desugarAndEmit (T.strToChars tag) (TC.tcEqClassMap tcRes) progTagged,
+              !wOut = writeFile outPath emit,
+              !wHints = writeOpt hintsPath (formatHints (TC.tcKindHints tcRes)) in
+          printOpt diags <#> 0)))

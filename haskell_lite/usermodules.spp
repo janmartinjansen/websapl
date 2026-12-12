@@ -1,0 +1,426 @@
+// haskell_lite/usermodules.spp -- your own modules (Haskell 98
+// section D, 1 December 2026; docs/2026-11-30_haskell_lite_to_haskell98_plan.md
+// §8). A program of several files is compiled as a whole: the modules are
+// read, their names resolved and, where needed, renamed, and the
+// declarations of all modules form one program for the type checker and the
+// specialiser (which wants every use of an overloaded function anyway).
+//
+// - `import A` loads A.hs (A.B: A/B.hs) next to the main program, else from
+//   haskell_lite/lib (the report's libraries: Data.Array, ...). An import
+//   of a standard module (Data.List, Data.Map, ...) without such a file does
+//   what it did before; any other import without a file is an error.
+// - Renaming works on the tokens of each module, before layout and parsing:
+//   a top-level name x of module A becomes x_M<k> (k: A's number) when
+//   another module, or the Prelude, also defines x. Renaming every token x
+//   of a module (definitions, uses, local variables) keeps the meaning.
+//   An operator is not renamed: two modules with the same operator give an
+//   error. The main module keeps its names, except those of the Prelude.
+// - An unqualified name refers to the module's own top-level name, else to
+//   the one module that it imports with that name (by export list, import
+//   list, `hiding`; not through `qualified`); A.x and Q.x (`as Q`) to the
+//   name of that module. A name two imports provide differently is an error.
+// - Module k is lexed with its lines from k * 20000 + 1 (the type checker
+//   keeps types per line and column); mapLines turns those lines back into
+//   file and line in a message.
+// The same for a notebook (hs2spp's cell mode, 2 December 2026): the cells
+// are module Main; in WebSapl only the library modules exist.
+module UserModules
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/derive_ix.spp" as DI
+
+::list = Nil | Cons !x xs
+::Maybe = Nothing | Just x
+
+// UMod name path index tokens imports exports own groups
+//   imports: [Imp]; exports: Nothing (all) or Just [Item]; own: the
+//   top-level names; groups: [(type or class, its constructors, fields or
+//   methods)].
+::UMod = UMod !name !path !idx toks imps exps own groups
+// Imp module qualified alias spec
+::Imp = Imp !mod !qual !alias spec
+::Spec = SAll | SOnly items | SHiding items
+::Item = IName n | IAll n | ISome n ms | IModule m
+
+linesPer = 20000
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+memS x [] = False
+memS x (y : ys) = x == y \/ memS x ys
+lenL [] = 0
+lenL (x : xs) = 1 + lenL xs
+mapL f [] = Nil
+mapL f (x : xs) = Cons (f x) (mapL f xs)
+concatL [] = Nil
+concatL (xs : xss) = appendL xs (concatL xss)
+isNil [] = True
+isNil (x : xs) = False
+
+modName (UMod n p i ts is es o g) = n
+modPath (UMod n p i ts is es o g) = p
+modIdx (UMod n p i ts is es o g) = i
+modToks (UMod n p i ts is es o g) = ts
+modImps (UMod n p i ts is es o g) = is
+modExps (UMod n p i ts is es o g) = es
+modOwn (UMod n p i ts is es o g) = o
+modGroups (UMod n p i ts is es o g) = g
+impMod (Imp m q a s) = m
+
+// == Standard modules ==============================================================
+
+// Imports that need no file (their names are in the Prelude, or std_modules.spp
+// handles them).
+isStd m = memS m stdModules
+stdModules = ["Prelude", "Data.List", "Data.Char", "Data.Maybe", "Data.Either", "Data.Function", "Data.Ord", "Data.Ratio", "Data.Tuple", "Control.Monad", "System.IO", "System.IO.Error", "Data.Map", "Data.Map.Strict", "Data.Map.Lazy", "Data.Set", "List", "Char", "Maybe", "Monad", "IO", "Ratio"]
+
+// == Reading the modules ===========================================================
+
+// All modules of the program, the main one first (number 0).
+loadAll mainPath = let m0 = mkMod "Main" mainPath 0 (readFile mainPath) in
+  loadFrom (dirOf mainPath) (userImportNames m0) (Cons m0 Nil)
+
+loadFrom dir [] loaded = loaded
+loadFrom dir (nm : rest) loaded = if (isLoaded nm loaded) (loadFrom dir rest loaded)
+  (let path = findFile dir nm, txt = readFile path in
+   if (strlen txt == 0)
+     (if (isStd nm) (loadFrom dir rest loaded) (error (strappend "not in Haskell lite: module " (strappend nm (strappend " not found (expected " (strappend path ")"))))))
+     (let m = mkMod nm path (lenL loaded) txt in
+      if (modIdx m >= 49) (error "not in Haskell lite: more than 48 modules")
+      (loadFrom dir (appendL rest (userImportNames m)) (appendL loaded (Cons m Nil)))))
+
+isLoaded nm [] = False
+isLoaded nm (m : ms) = modName m == nm \/ isLoaded nm ms
+
+// The imported modules that are not standard ones, or that have a file.
+userImportNames m = mapL impMod (modImps m)
+
+dirOf p = dirOfN p (strlen p - 1)
+dirOfN p !i = if (i < 0) "." (if (strat i p == '/') (strslice p 0 i) (dirOfN p (i - 1)))
+
+// Next to the main program, else in the library directory (section E: the
+// report's libraries as Haskell modules, read only when imported).
+findFile dir nm = let p = fileOf dir nm in if (strlen (readFile p) > 0) p (fileOf libDir nm)
+libDir = "haskell_lite/lib"
+
+fileOf dir nm = strappend dir (strappend "/" (strappend (T.bytes (dotsToSlashes (T.chars nm))) ".hs"))
+dotsToSlashes [] = Nil
+dotsToSlashes (c : cs) = Cons (if (c == '.') '/' c) (dotsToSlashes cs)
+
+// A module: lexed with its own lines, parsed once for its names.
+mkMod nm path !k txt = let toks = DI.expandIx (1500000 + k * 2000) (Lx.lexTextFrom txt (k * linesPer + 1)) in
+  let !chk = if (k > 0 /\ lineCount txt >= linesPer) (error (strappend "not in Haskell lite: a module of more than 20000 lines: " path)) 0 in
+  case (P.parseModule (Ly.layout toks))
+    (P.Module hn exps ds -> let !(own, groups) = collect ds in
+       UMod (if (k == 0) "Main" (checkName nm hn path)) path k toks (imports ds) (exportItems exps) own groups)
+
+checkName nm hn path = if (hn == "" \/ hn == nm) nm (error (strappend "not in Haskell lite: " (strappend path (strappend " is called module " (strappend hn (strappend ", expected " nm))))))
+
+lineCount txt = lineCountN txt 0 (strlen txt) 0
+lineCountN txt !i !n !acc = if (i >= n) acc (lineCountN txt (i + 1) n (if (strat i txt == '\n') (acc + 1) acc))
+
+// == The names of a module ========================================================
+
+// (own, groups) of the declarations.
+collect [] = (Nil, Nil)
+collect (d : ds) = let !(o, g) = collect ds in let !(o1, g1) = collect1 d in (appendL o1 o, appendL g1 g)
+
+collect1 (P.DSig ns t) = (ns, Nil)
+collect1 (P.DClause n l c inf args rhs) = (Cons n Nil, Nil)
+collect1 (P.DData n vs cs dr) = let ms = conNames cs in (Cons n ms, Cons (n, ms) Nil)
+collect1 (P.DNewtype n vs cs dr) = let ms = conNames cs in (Cons n ms, Cons (n, ms) Nil)
+collect1 (P.DType n vs t) = (Cons n Nil, Nil)
+collect1 (P.DClass ctx cls v ds) = let ms = sigNamesOf ds in (Cons cls ms, Cons (cls, ms) Nil)
+collect1 d = (Nil, Nil)
+
+conNames [] = Nil
+conNames ((P.Con n ts) : cs) = Cons n (conNames cs)
+conNames ((P.RCon n ts fs) : cs) = Cons n (appendL fs (conNames cs))
+
+sigNamesOf [] = Nil
+sigNamesOf ((P.DSig ns t) : ds) = appendL ns (sigNamesOf ds)
+sigNamesOf (d : ds) = sigNamesOf ds
+
+// The Prelude's names (its functions, types, constructors and classes).
+preludeNames pre = let !(o, g) = collect pre in o
+
+// == Imports and exports ==========================================================
+
+imports [] = Nil
+imports ((P.DImport toks) : ds) = Cons (impOf toks) (imports ds)
+imports (d : ds) = imports ds
+
+// import [qualified] M [as Q] [hiding] [(items)]
+impOf ts = let !(q, ts1) = if (isKw "qualified" ts) (True, tlL ts) (False, ts) in
+  case ts1
+    (((Lx.TId mq mn l c) : ts2) -> impRest (strappend mq mn) q ts2)
+    (_ -> error "not in Haskell lite: an import without a module name")
+
+impRest md q ts2 = let !(al, ts3) = if (isKw "as" ts2) (idName (tlL ts2), tlL (tlL ts2)) ("", ts2) in
+  Imp md q al (specOf ts3)
+
+specOf ts = if (isKw "hiding" ts) (SHiding (itemsOf (tlL ts))) (if (isNil ts) SAll (SOnly (itemsOf ts)))
+
+exportItems [] = Nothing
+exportItems ts = Just (itemsOf ts)
+
+// ( item, item, ... ): the items between the outer parentheses.
+itemsOf ts = itemsList (splitItems (innerToks ts))
+innerToks (t : ts) = if (isSp '(' t) (dropLast ts) (Cons t ts)
+innerToks [] = Nil
+dropLast [] = Nil
+dropLast (x : []) = Nil
+dropLast (x : xs) = Cons x (dropLast xs)
+
+// Split at the commas outside parentheses.
+splitItems ts = splitAcc ts 0 Nil
+splitAcc [] !d acc = if (isNil acc) Nil (Cons (revL acc) Nil)
+splitAcc (t : ts) !d acc
+  | d == 0 /\ isSp ',' t = Cons (revL acc) (splitAcc ts d Nil)
+  | isSp '(' t = splitAcc ts (d + 1) (Cons t acc)
+  | isSp ')' t = splitAcc ts (d - 1) (Cons t acc)
+  | otherwise = splitAcc ts d (Cons t acc)
+
+itemsList [] = Nil
+itemsList (it : its) = if (isNil it) (itemsList its) (Cons (itemOf it) (itemsList its))
+
+itemOf ((Lx.TId q n l c) : rest)
+  | q == "" /\ n == "module" = IModule (idName rest)
+  | isNil rest = IName n
+  | otherwise = membersItem n (innerToks rest)
+itemOf ((Lx.TSpec ch l c) : rest) = IName (idName rest)
+itemOf ts = error "not in Haskell lite: an unknown item in an import or export list"
+
+membersItem n ((Lx.TId q m l c) : []) = if (m == "..") (IAll n) (ISome n (Cons m Nil))
+membersItem n ts = ISome n (memberNames (splitItems ts))
+memberNames [] = Nil
+memberNames (it : its) = if (isNil it) (memberNames its) (Cons (idName (dropParen it)) (memberNames its))
+dropParen (t : ts) = if (isSp '(' t) ts (Cons t ts)
+
+idName ((Lx.TId q n l c) : ts) = strappend q n
+idName ts = ""
+
+isKw w ((Lx.TId q n l c) : ts) = q == "" /\ n == w
+isKw w ts = False
+isSp ch (Lx.TSpec c l k) = c == ch
+isSp ch t = False
+tlL [] = Nil
+tlL (x : xs) = xs
+revL xs = revAcc xs Nil
+revAcc [] acc = acc
+revAcc (x : xs) acc = revAcc xs (Cons x acc)
+
+// == Resolving names ===============================================================
+
+// The module with this name.
+findMod nm [] = Nothing
+findMod nm (m : ms) = if (modName m == nm) (Just m) (findMod nm ms)
+
+// The members of type or class n (constructors, fields, methods) in module m.
+membersOf n m = membersIn n (modGroups m)
+membersIn n [] = Nil
+membersIn n ((g, ms) : gs) = if (g == n) ms (membersIn n gs)
+
+// What module m exports: [(name, the module that defines it)].
+exportsOf mods m = case (modExps m)
+  (Nothing -> ownPairs m)
+  (Just its -> concatL (mapL (exportItem mods m) its))
+
+ownPairs m = mapL (pairWith (modName m)) (modOwn m)
+pairWith o x = (x, o)
+
+exportItem mods m (IName x) = originPairs mods m x
+exportItem mods m (IAll t) = concatL (mapL (originPairs mods m) (Cons t (membersOfOrigin mods m t)))
+exportItem mods m (ISome t xs) = concatL (mapL (originPairs mods m) (Cons t xs))
+exportItem mods m (IModule mn) = if (mn == modName m) (ownPairs m) (reexport mods m mn)
+
+// `module M` in an export list: what M gives this module without qualifier.
+reexport mods m mn = concatL (mapL (impPairs mods) (filterImps mn (modImps m)))
+filterImps mn [] = Nil
+filterImps mn (i : is) = if (impMod i == mn) (Cons i (filterImps mn is)) (filterImps mn is)
+
+// The members of type or class t as seen in module m (where it is defined).
+membersOfOrigin mods m t = case (originOf mods m t)
+  (Just o -> case (findMod o mods) (Just mo -> membersOf t mo) (Nothing -> Nil))
+  (Nothing -> Nil)
+
+originPairs mods m x = case (originOf mods m x) (Just o -> Cons (x, o) Nil) (Nothing -> Nil)
+
+// The module whose name x is meant in module m (unqualified), if any.
+originOf mods m x = if (memS x (modOwn m)) (Just (modName m))
+  (firstOf (providers mods (unqualImps (modImps m)) x))
+firstOf [] = Nothing
+firstOf (o : os) = Just o
+
+unqualImps [] = Nil
+unqualImps ((Imp md q a s) : is) = if q (unqualImps is) (Cons (Imp md q a s) (unqualImps is))
+
+// The modules (distinct) that the imports give name x from.
+providers mods [] x = Nil
+providers mods (i : is) x = addDistinct (lookPairs x (impPairs mods i)) (providers mods is x)
+lookPairs x [] = Nil
+lookPairs x ((n, o) : ps) = if (n == x) (Cons o Nil) (lookPairs x ps)
+addDistinct [] ys = ys
+addDistinct (x : xs) ys = if (memS x ys) (addDistinct xs ys) (Cons x (addDistinct xs ys))
+
+// What one import gives: the exports of its module, by its list or hiding.
+impPairs mods (Imp md q a s) = case (findMod md mods)
+  (Nothing -> Nil)
+  (Just m -> let ex = exportsOf mods m in
+     case s
+       (SAll -> ex)
+       (SOnly its -> keepPairs (itemNames mods m its) ex)
+       (SHiding its -> dropPairs (itemNames mods m its) ex))
+
+itemNames mods m [] = Nil
+itemNames mods m ((IName x) : its) = Cons x (itemNames mods m its)
+itemNames mods m ((IAll t) : its) = Cons t (appendL (membersOfOrigin mods m t) (itemNames mods m its))
+itemNames mods m ((ISome t xs) : its) = Cons t (appendL xs (itemNames mods m its))
+itemNames mods m ((IModule x) : its) = itemNames mods m its
+
+keepPairs ns [] = Nil
+keepPairs ns ((n, o) : ps) = if (memS n ns) (Cons (n, o) (keepPairs ns ps)) (keepPairs ns ps)
+dropPairs ns [] = Nil
+dropPairs ns ((n, o) : ps) = if (memS n ns) (dropPairs ns ps) (Cons (n, o) (dropPairs ns ps))
+
+// == Renaming ======================================================================
+
+// Is x of module m renamed? A module other than Main: when the Prelude or
+// another module also defines x; Main: when the Prelude does.
+renamed mods pre m x = memS x (modOwn m) /\ (memS x pre \/ (modIdx m > 0 /\ otherDefines mods m x))
+otherDefines mods m x = otherDef mods (modName m) x
+otherDef [] nm x = False
+otherDef (o : os) nm x = (not (modName o == nm) /\ memS x (modOwn o)) \/ otherDef os nm x
+not b = if b False True
+
+// The name of x of module (name) o in the merged program.
+renameIn mods pre o x = case (findMod o mods)
+  (Nothing -> x)
+  (Just m -> if (renamed mods pre m x)
+     (if (isOpName x) (error (strappend "not in Haskell lite: operator " (strappend x (strappend " in module " (strappend o " has the same name as in another module or the Prelude")))))
+      (strappend x (strappend "_M" (T.itoa (modIdx m)))))
+     x)
+
+isOpName x = strlen x > 0 /\ not (isNameChar (strat 0 x))
+isNameChar c = (c >= 'a' /\ c <= 'z') \/ (c >= 'A' /\ c <= 'Z') \/ c == '_'
+
+// The tokens of module m with every name resolved. The header (module ...
+// where) and the import declarations stay as they are.
+renameToks mods pre m = renT mods pre m (modToks m)
+
+renT mods pre m [] = Nil
+renT mods pre m (t : ts)
+  | isKwT "module" t = skipUntilWhere mods pre m (Cons t ts)
+  | isKwT "import" t = skipImport mods pre m (tokCol t) (Cons t ts)
+  | otherwise = Cons (renTok mods pre m t) (renT mods pre m ts)
+
+skipUntilWhere mods pre m [] = Nil
+skipUntilWhere mods pre m (t : ts) = if (isKwT "where" t) (Cons t (renT mods pre m ts)) (Cons t (skipUntilWhere mods pre m ts))
+
+// An import ends at the next line that starts at its column or before.
+skipImport mods pre m !c [] = Nil
+skipImport mods pre m !c (t : ts) = Cons t (skipImp2 mods pre m c ts)
+skipImp2 mods pre m !c [] = Nil
+skipImp2 mods pre m !c (t : ts) = if (isIndentAt c t) (renT mods pre m (Cons t ts)) (Cons t (skipImp2 mods pre m c ts))
+isIndentAt !c (Lx.TIndent l k) = k <= c
+isIndentAt !c (Lx.TEnd l k) = True
+isIndentAt !c t = False
+
+isKwT w (Lx.TId q n l c) = q == "" /\ n == w
+isKwT w t = False
+tokCol (Lx.TId q n l c) = c
+
+renTok mods pre m (Lx.TId q n l c) = if (q == "") (Lx.TId "" (resolveU mods pre m n) l c)
+  (case (resolveQ mods pre m (strslice q 0 (strlen q - 1)) n) (Just x -> Lx.TId "" x l c) (Nothing -> Lx.TId q n l c))
+renTok mods pre m t = t
+
+resolveU mods pre m n = if (memS n (modOwn m)) (renameIn mods pre (modName m) n)
+  (case (providers mods (unqualImps (modImps m)) n)
+    ([] -> n)
+    ((o : []) -> renameIn mods pre o n)
+    ((o : os) -> sameRename mods pre n (Cons o os)))
+
+// Two imports give n: fine when it is the same name (one module re-exports
+// the other's), otherwise ambiguous.
+sameRename mods pre n (o : os) = let r = renameIn mods pre o n in
+  if (allRename mods pre n r os) r (error (strappend "not in Haskell lite: the name " (strappend n (strappend " comes from more than one module (" (strappend o ", ...); use a qualification or hiding")))))
+allRename mods pre n r [] = True
+allRename mods pre n r (o : os) = renameIn mods pre o n == r /\ allRename mods pre n r os
+
+// Q.n: Q is this module, a module it imports, or an alias (as Q). Nothing:
+// no own module (a standard one: left to std_modules.spp).
+resolveQ mods pre m qm n = if (qm == modName m /\ memS n (modOwn m)) (Just (renameIn mods pre (modName m) n))
+  (let is = qualImps qm (modImps m) in
+   if (isNil is) Nothing
+   (case (providers mods is n)
+     ([] -> error (strappend "not in Haskell lite: " (strappend qm (strappend "." (strappend n " does not exist or is not exported")))))
+     ((o : []) -> Just (renameIn mods pre o n))
+     ((o : os) -> Just (sameRename mods pre n (Cons o os)))))
+
+// The imports of own modules that qualifier qm names.
+qualImps qm [] = Nil
+qualImps qm ((Imp md q a s) : is) = if ((a == qm \/ (a == "" /\ md == qm)) /\ not (isStdImp md)) (Cons (Imp md q a s) (qualImps qm is)) (qualImps qm is)
+isStdImp md = isStd md
+
+// == Messages ======================================================================
+
+// "line N" with N from module k's lines -> "line n in A.hs"; x_M2 -> x.
+mapLines mods msg = T.bytes (mapL1 mods (T.chars msg))
+
+mapL1 mods [] = Nil
+mapL1 mods cs = if (prefixL (T.chars "line ") cs) (mapNum mods (dropN 5 cs))
+  (if (isRenSuffix cs) (mapL1 mods (dropDigits (dropN 2 cs))) (Cons (headL cs) (mapL1 mods (tlL cs))))
+
+// A renamed name's suffix _M<k> (renameIn) is left out of a message.
+isRenSuffix (a : b : c : cs) = a == '_' /\ b == 'M' /\ c >= '0' /\ c <= '9'
+isRenSuffix cs = False
+dropDigits [] = Nil
+dropDigits (c : cs) = if (c >= '0' /\ c <= '9') (dropDigits cs) (Cons c cs)
+
+mapNum mods cs = let !(n, rest) = readNat cs 0 in
+  if (n > linesPer) (appendL (T.chars "line ") (appendL (T.chars (T.itoa ((n - 1) % linesPer + 1))) (appendL (T.chars " in ") (appendL (T.chars (pathOfIdx mods ((n - 1) / linesPer))) (mapL1 mods rest)))))
+  (appendL (T.chars "line ") (appendL (T.chars (T.itoa n)) (mapL1 mods rest)))
+
+pathOfIdx [] !k = "?"
+pathOfIdx (m : ms) !k = if (modIdx m == k) (modPath m) (pathOfIdx ms k)
+
+readNat [] !acc = (acc, Nil)
+readNat (c : cs) !acc = if (c >= '0' /\ c <= '9') (readNat cs (acc * 10 + (c - '0'))) (acc, Cons c cs)
+prefixL [] ys = True
+prefixL (x : xs) [] = False
+prefixL (x : xs) (y : ys) = x == y /\ prefixL xs ys
+dropN !n xs = if (n <= 0) xs (dropN (n - 1) (tlL xs))
+headL (x : xs) = x
+
+// The modules' paths by number from the import lines alone (for a message
+// from reading the modules themselves, before loadAll has them).
+pathMods mainPath = pathsFrom (dirOf mainPath) (importNames (Lx.lexText (readFile mainPath))) (Cons (UMod "Main" mainPath 0 Nil Nil Nothing Nil Nil) Nil)
+pathsFrom dir [] acc = acc
+pathsFrom dir (nm : rest) acc = if (isLoaded nm acc) (pathsFrom dir rest acc)
+  (let p = findFile dir nm, txt = readFile p in
+   if (strlen txt == 0) (pathsFrom dir rest acc)
+   (pathsFrom dir (appendL rest (importNames (Lx.lexText txt))) (appendL acc (Cons (UMod nm p (lenL acc) Nil Nil Nothing Nil Nil) Nil))))
+
+// The paths of all modules, for hlite.sh (does one of them read input?).
+pathsText [] = ""
+pathsText (m : ms) = strappend (modPath m) (strappend " " (pathsText ms))
+
+// == For hs2spp ====================================================================
+
+// Does the main program import an own module (one with a file, or one that
+// is not standard)? From the tokens only (cheap: also run for every single
+// file and in every notebook run).
+hasUserImports mainPath = anyUser (dirOf mainPath) (importNames (Lx.lexText (readFile mainPath)))
+anyUser dir [] = False
+anyUser dir (m : ms) = (strlen (readFile (findFile dir m)) > 0 \/ not (isStd m)) \/ anyUser dir ms
+
+// The module names after `import` [qualified].
+importNames [] = Nil
+importNames (t : ts) = if (isKwT "import" t) (impName ts) (importNames ts)
+impName ts = let ts1 = if (isKw "qualified" ts) (tlL ts) ts in
+  case ts1 (((Lx.TId q n l c) : rest) -> Cons (strappend q n) (importNames rest)) (_ -> importNames ts1)
+
+// The renamed tokens of each module, main first.
+renamedModules mods pre = mapL (renameToks mods pre) mods

@@ -1,0 +1,95 @@
+// Canonical Stage-4 Retag AST and RTB2 metadata types for Toolchain v2.
+// Compatible with sapl_compiler/ast.cfp and the RTB1/RTB2 wire format.
+module TcRetagAst
+
+import "toolchain/common/containers.spp" as C
+
+::list = Nil | Cons !x xs
+
+::Expr
+  = ENum !val
+  | EFloat !str
+  | EStr !s
+  | EVar !name
+  | EIf !cond !thn !els
+  | EApp !name !args
+  | EPrim !op !args
+  | ECt !name !args
+  | ECase !scrut !branches
+  | ELet !binds !body
+  | ENoMatch
+  | ELazy !inner
+  | EThunk !inner
+  | EClosure !inner
+  | EEval !inner
+  | ETry !body !handler
+  | EThrow !nr !payload
+  | ESeq !first !second
+
+::CaseBranch = CaseBranch !con !vars !body
+::LetBind    = LetBind !name !strict !rhs
+::AdtCon     = AdtCon !name !stricts
+::Adt        = Adt !name !cons
+::Param      = Param !name !strict
+::Func       = Func !name !params !body
+
+// Optional RTB2 static kind hints (for typed frontends).
+::KindHint = KhUnknown | KhInt | KhFloat | KhNonPtr
+
+// Program representation:
+//   funcs      :: [Func]
+//   adts       :: [Adt]
+//   cafs       :: [Chars]            (function names defined with `=:`)
+//   extArities :: [(Chars, Int)]     (optional RTB2 external symbol arities)
+//   kindHints  :: [(Chars, KindHint)] (optional RTB2 return-kind hints)
+::RetagProg = RetagProg !funcs !adts !cafs !extArities !kindHints
+
+// == Accessors ===============================================================
+
+funcName (Func n _ _) = n
+funcParams (Func _ ps _) = ps
+funcBody (Func _ _ b) = b
+funcArity (Func _ ps _) = C.length ps
+
+paramName (Param n _) = n
+paramStrict (Param _ s) = s
+
+adtName (Adt n _) = n
+adtCons (Adt _ cs) = cs
+
+adtConName (AdtCon n _) = n
+adtConStricts (AdtCon _ ss) = ss
+
+branchCon (CaseBranch c _ _) = c
+branchVars (CaseBranch _ vs _) = vs
+branchBody (CaseBranch _ _ b) = b
+
+bindName (LetBind n _ _) = n
+bindStrict (LetBind _ s _) = s
+bindRhs (LetBind _ _ e) = e
+
+progFuncs (RetagProg fs _ _ _ _) = fs
+progAdts (RetagProg _ as _ _ _) = as
+progCafs (RetagProg _ _ cs _ _) = cs
+progExtArities (RetagProg _ _ _ ea _) = ea
+progKindHints (RetagProg _ _ _ _ kh) = kh
+
+// == Name classification helpers =============================================
+
+// True if `name` (after leading underscores) starts with an uppercase letter.
+isUpperStart Nil = False
+isUpperStart (Cons c cs) = if (eqnum c '_') (isUpperStart cs) ((c >= 'A') /\ (c <= 'Z'))
+
+isMarkerName cs =
+  C.charsEq cs ['eval'] \/ C.charsEq cs ['thunk'] \/ C.charsEq cs ['lazy'] \/ C.charsEq cs ['closure']
+
+// Escape/unescape functions whose source name collides with marker keywords.
+escapeHead name = if (isMarkerName name) (C.append ['__user_'] name) name
+
+unescapeHead name =
+  if (startsWithUser name)
+    (let rest = C.drop 7 name in if (isMarkerName rest) rest name)
+    name
+
+startsWithUser (Cons '_' (Cons '_' (Cons 'u' (Cons 's' (Cons 'e' (Cons 'r' (Cons '_' _))))))) = True
+startsWithUser _ = False

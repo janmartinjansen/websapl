@@ -1,0 +1,2 @@
+-- ambiguous
+main = print []

@@ -1,0 +1,41 @@
+// r2w compiler tool: the Toolchain v2 core compiler for one module against
+// external definitions (like `core --target=defs` and `--target=retag` with
+// --ext-defs/--ext-typedefs, with one parse). Argument
+// "infile\ndefsOut\nboth\nextDefsPaths\nextTypedefsPaths\nretagOut"; the third
+// field is kept for the protocol of the legacy tool and must be "both".
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/ir/retag_text.spp" as RT
+import "toolchain/compiler/core_parse.spp" as CP
+import "toolchain/compiler/core_passes.spp" as PS
+import "experiments/sapl2c/wasm/r2w/tools/tool_args.spp" as A
+
+::list = Nil | Cons !x xs
+
+// The runtime bridge for the ['...'] char-list literals of the v2 modules.
+str2list s = T.strToChars s
+
+scmGo !arg =
+  let fs = A.fields arg in
+  if (T.strEq (A.field 2 fs) "both")
+    (scmBoth (A.field 0 fs) (A.field 1 fs) (A.field 5 fs) (A.paths (A.field 3 fs)) (A.paths (A.field 4 fs)))
+    (error "saplcomp_module: only stage both\n")
+
+scmBoth inPath defsOut retagOut extDefsPaths extTypedefsPaths =
+  case (CP.parseCfpProgram inPath)
+    (R.RetagProg fs0 ownAdts cafs0 _ _ ->
+      let extFuncs = CP.readDefsFiles extDefsPaths,
+          extAdts = CP.readTypedefsFiles extTypedefsPaths,
+          allAdts = C.append ownAdts extAdts,
+          ownFs = CP.reresolveWithExt fs0 extFuncs allAdts,
+          extClashes = CP.extBuiltinClashes (C.map R.funcName extFuncs),
+          cafs1 = C.map (CP.sbName extClashes C.cmEmpty) cafs0,
+          knownTop = C.cmSetAll (C.append (C.map R.funcName ownFs) (C.map R.funcName extFuncs)) C.cmEmpty,
+          !chk1 = PS.checkNoDuplicateNames ownFs,
+          !chk2 = PS.checkNoUnknownNames knownTop ownFs,
+          fs4 = PS.transformWithExt True ownFs extFuncs allAdts in
+      writeFile defsOut (CP.formatDefs (PS.mainOnlyExt True ownFs extFuncs allAdts)) <#>
+      writeFile retagOut (RT.dumpRetagProg (R.RetagProg fs4 ownAdts cafs1 Nil Nil)) <#> 0)
+
+r2wScmRun !arg = try (scmGo arg) A.failed

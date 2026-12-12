@@ -1,0 +1,158 @@
+#import "lib/stdlib.cfp"
+
+// strutil.cfp -- general string and parser helpers on packed strings.
+
+suIsSpace !c = (c == ' ') \/ (c == '\t') \/ (c == '\n') \/ (c == 13)
+
+suIsDigit !c = (c >= '0') /\ (c <= '9')
+
+suTrim !s =
+  let !n = strlen s,
+      !a = suTrimLeft 0 n s,
+      !b = suTrimRight a (n - 1) s in
+  if (a > b) "" (strslice s a (b + 1))
+
+suTrimLeft !i !n !s =
+  if (i >= n) i
+  (if (suIsSpace (strat i s)) (suTrimLeft (i + 1) n s) i)
+
+suTrimRight !a !j !s =
+  if (j < a) j
+  (if (suIsSpace (strat j s)) (suTrimRight a (j - 1) s) j)
+
+suStartsWith !prefix !s =
+  let !lp = strlen prefix, !ls = strlen s in
+  if (lp > ls) 0 (suMatchAt 0 0 lp prefix s)
+
+suEndsWith !suffix !s =
+  let !lf = strlen suffix, !ls = strlen s in
+  if (lf > ls) 0 (suMatchAt 0 (ls - lf) lf suffix s)
+
+suMatchAt !i !off !len !pat !s =
+  if (i >= len) 1
+  (if (strat i pat == strat (off + i) s)
+    (suMatchAt (i + 1) off len pat s)
+    0)
+
+suIndexOf !ch !s = suIndexOfFrom ch 0 s
+
+suIndexOfFrom !ch !i !s = suIndexOfLoop ch i (strlen s) s
+
+suIndexOfLoop !ch !i !n !s =
+  if (i >= n) (0 - 1)
+  (if (strat i s == ch) i (suIndexOfLoop ch (i + 1) n s))
+
+suLastIndexOf !ch !s = suLastIndexOfLoop ch (strlen s - 1) s
+
+suLastIndexOfLoop !ch !i !s =
+  if (i < 0) (0 - 1)
+  (if (strat i s == ch) i (suLastIndexOfLoop ch (i - 1) s))
+
+suSplitOn !sep !s = suSplitOnLoop sep 0 0 (strlen s) s
+
+suSplitOnLoop !sep !start !i !n !s =
+  if (i >= n) (Cons (strslice s start n) Nil)
+  (if (strat i s == sep)
+    (Cons (strslice s start i) (suSplitOnLoop sep (i + 1) (i + 1) n s))
+    (suSplitOnLoop sep start (i + 1) n s))
+
+suSplitLines !s =
+  let !n = strlen s in
+  if (n == 0) Nil (suSplitLinesLoop 0 0 n s)
+
+suSplitLinesLoop !start !i !n !s =
+  if (i >= n) (if (start == n) Nil (Cons (suStripCR (strslice s start n)) Nil))
+  (if (strat i s == '\n')
+    (Cons (suStripCR (strslice s start i)) (suSplitLinesLoop (i + 1) (i + 1) n s))
+    (suSplitLinesLoop start (i + 1) n s))
+
+suStripCR !s =
+  let !n = strlen s in
+  if (n > 0)
+    (if (strat (n - 1) s == 13) (strslice s 0 (n - 1)) s)
+    s
+
+suSplitSpaces !s = suSplitSpacesLoop 0 (strlen s) s
+
+suSplitSpacesLoop !i !n !s =
+  let !a = suSkipSpaces i n s in
+  if (a >= n) Nil (suSplitSpacesWord a n s)
+
+suSplitSpacesWord !a !n !s =
+  let !b = suSkipNonSpaces a n s in
+  Cons (strslice s a b) (suSplitSpacesLoop b n s)
+
+suSkipSpaces !i !n !s =
+  if (i >= n) i
+  (if (suIsSpace (strat i s)) (suSkipSpaces (i + 1) n s) i)
+
+suSkipNonSpaces !i !n !s =
+  if (i >= n) i
+  (if (suIsSpace (strat i s)) i (suSkipNonSpaces (i + 1) n s))
+
+suIsInt !s =
+  let !n = strlen s in
+  if (n == 0) 0
+  (if (strat 0 s == '-')
+    (if (n == 1) 0 (suAllDigits 1 n s))
+    (suAllDigits 0 n s))
+
+suAllDigits !i !n !s =
+  if (i >= n) 1
+  (if (suIsDigit (strat i s)) (suAllDigits (i + 1) n s) 0)
+
+suParseInt !s =
+  let !n = strlen s in
+  if (n == 0) 0
+  (if (strat 0 s == '-')
+    (0 - suParseIntPos 1 n 0 s)
+    (if (strat 0 s == '+')
+      (suParseIntPos 1 n 0 s)
+      (suParseIntPos 0 n 0 s)))
+
+suParseIntPos !i !n !acc !s =
+  if (i >= n) acc (suParseIntStep i n acc s (strat i s))
+
+suParseIntStep !i !n !acc !s !c =
+  if (suIsDigit c)
+    (suParseIntPos (i + 1) n (acc * 10 + (c - '0')) s)
+    acc
+
+suReplaceChar !oldCh !newCh !s =
+  let !n = strlen s in
+  suReplaceCharAt 0 n oldCh newCh s (strcreate n)
+
+suReplaceCharAt !i !n !oldCh !newCh !src !dst =
+  if (i >= n) dst (suReplaceCharStep i n oldCh newCh src dst (strat i src))
+
+suReplaceCharStep !i !n !oldCh !newCh !src !dst !c =
+  suReplaceCharAt (i + 1) n oldCh newCh src (update (if (c == oldCh) newCh c) i dst)
+
+// O(N) joining of a list of strings without quadratic strappend copies
+suConcat xs =
+  let !total = suTotalLen xs 0 in
+  suCopyAll xs 0 (strcreate total)
+
+suTotalLen xs !acc =
+  case xs
+    (Nil -> acc)
+    (Cons s rest -> suTotalLen rest (acc + strlen s))
+
+suCopyAll xs !pos !dst =
+  case xs
+    (Nil -> dst)
+    (Cons s rest -> suCopyAll rest (pos + strlen s) (suCopyOne s 0 (strlen s) pos dst))
+
+suCopyOne !src !i !len !pos !dst =
+  if (i >= len) dst
+  (suCopyOne src (i + 1) len pos (update (strat i src) (pos + i) dst))
+
+suJoin !sep xs =
+  case xs
+    (Nil -> "")
+    (Cons x rest -> suConcat (Cons x (suInterleave sep rest)))
+
+suInterleave !sep xs =
+  case xs
+    (Nil -> Nil)
+    (Cons x rest -> Cons sep (Cons x (suInterleave sep rest)))

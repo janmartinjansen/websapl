@@ -1,0 +1,1939 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sapl notebook</title>
+  <script>
+    try { document.documentElement.setAttribute("data-theme", localStorage.getItem("websapl_theme") || "dark"); } catch (_) {}
+  </script>
+  <!--
+    The Sapl notebook. The logic (cells, generating the program, reading the
+    output) is in js/notebook_core.js; the output layer on the Sapl side in
+    lib/notebook_glue.cfp. The engine is the notebook mode of the REPL in Sapl
+    (`:nb`, repl_sapl/mini_repl.spp): NB_RUN in engine/worker.js, or
+    /api/notebook/nb in the local Workbench.
+  -->
+  <style>
+    :root {
+      --bg: #12151c; --bg-card: #1a1e27; --bg-hover: #232834; --bg-code: #0f1218;
+      --border: #2e3546; --text: #e6edf3; --text-2: #9aa4b2; --muted: #647083;
+      --accent: #38bdf8; --purple: #c084fc; --ok: #34d399; --err: #f87171;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'Fira Code', 'SF Mono', Consolas, Monaco, monospace;
+    }
+    [data-theme="light"] {
+      --bg: #f8fafc; --bg-card: #ffffff; --bg-hover: #f1f5f9; --bg-code: #f6f8fa;
+      --border: #e2e8f0; --text: #0f172a; --text-2: #475569; --muted: #94a3b8;
+      --accent: #0284c7; --purple: #7e22ce; --ok: #059669; --err: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 15px; line-height: 1.5; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 0 16px 80px; }
+    header {
+      position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--bg);
+      border-bottom: 1px solid var(--border); padding: 12px 0; margin-bottom: 18px;
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 18px; margin-right: auto; display: flex; align-items: center; gap: 8px; }
+    .brand a { color: var(--muted); text-decoration: none; font-weight: 400; font-size: 14px; }
+    .brand .name { color: var(--text-2); font-weight: 400; font-family: var(--font-mono); font-size: 13px; }
+    button, select, label.btn {
+      background: var(--bg-card); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer;
+    }
+    button:hover, label.btn:hover { background: var(--bg-hover); }
+    label.chk { font-size: 13px; color: var(--text-2); display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+    button:disabled { opacity: .5; cursor: default; }
+    .status { font-size: 12px; color: var(--muted); min-width: 110px; text-align: right; }
+    .banner { border: 1px solid var(--err); color: var(--err); background: color-mix(in srgb, var(--err) 8%, transparent);
+      border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; white-space: pre-wrap; font-family: var(--font-mono); font-size: 13px; }
+    .cell { display: grid; grid-template-columns: 56px 1fr; gap: 8px; margin-bottom: 14px; }
+    .gutter { color: var(--muted); font-family: var(--font-mono); font-size: 12px; text-align: right; padding-top: 9px; white-space: nowrap; }
+    .cell-body { min-width: 0; border: 1px solid transparent; border-radius: 8px; }
+    .cell:hover .cell-body, .cell.focus .cell-body { border-color: var(--border); }
+    .cell-tools { display: flex; gap: 4px; justify-content: flex-end; height: 0; overflow: visible; position: relative; }
+    .cell-tools button { padding: 1px 7px; font-size: 12px; position: relative; top: -12px; opacity: 0; }
+    .cell:hover .cell-tools button, .cell.focus .cell-tools button { opacity: 1; }
+    textarea {
+      display: block; width: 100%; resize: none; overflow: hidden; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--bg-code); color: var(--text); font-family: var(--font-mono); font-size: 13.5px; line-height: 1.5;
+      padding: 8px 10px; tab-size: 2; outline: none; min-height: 38px;
+    }
+    textarea:focus { border-color: var(--accent); }
+    .md-view { padding: 4px 10px; cursor: text; }
+    .md-view:empty::before { content: "Empty text cell (double-click to edit)"; color: var(--muted); }
+    .md-view h1 { font-size: 24px; margin: 6px 0 8px; } .md-view h2 { font-size: 19px; margin: 6px 0; }
+    .md-view code { font-family: var(--font-mono); font-size: 13px; background: var(--bg-code); padding: 1px 4px; border-radius: 4px; }
+    .md-view p { margin: 6px 0; }
+    .md-view a { color: var(--accent); }
+    .md-view pre { background: var(--bg-code); padding: 8px 10px; border-radius: 8px; overflow-x: auto; margin: 6px 0; font-size: 12.5px; line-height: 1.4; }
+    .md-view pre code { background: none; padding: 0; font-size: inherit; }
+    .out { padding: 6px 10px 2px; }
+    .out:empty { display: none; }
+    .out pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 13px; }
+    .out .print { color: var(--text-2); }
+    .out .err { color: var(--err); }
+    .out .note { color: var(--muted); font-size: 12px; }
+    .out .warn { color: #d97706; font-size: 13px; }
+    .out .ok { color: var(--ok); font-size: 12px; }
+    .folded-summary {
+      display: none; padding: 5px 10px; border: 1px dashed var(--border); border-radius: 8px;
+      background: var(--bg-card); color: var(--muted); font-family: var(--font-mono); font-size: 12.5px;
+      cursor: pointer; user-select: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .folded-summary:hover { color: var(--text); border-color: var(--text-2); }
+    .cell.folded .folded-summary { display: block; }
+    .cell.folded textarea { display: none; }
+    .cell.folded .out.def-out { display: none; }
+    body.hide-code .cell:not([data-kind="markdown"]) textarea,
+    body.hide-code .folded-summary,
+    body.hide-code .out.def-out,
+    body.hide-code .gutter,
+    body.hide-code .cell-tools,
+    body.hide-code .add-row { display: none; }
+    body.hide-code .cell { grid-template-columns: 1fr; margin-bottom: 6px; }
+    body.hide-code .cell:hover .cell-body, body.hide-code .cell.focus .cell-body { border-color: transparent; }
+    .cell.stale .out { opacity: .45; }
+    .cell.stale .gutter::after { content: " •"; color: var(--accent); }
+    .cell[data-engine="wasm"] .gutter::before { content: "⚡ "; color: var(--accent); }
+    .table-wrap { overflow-x: auto; max-width: 100%; }
+    .out table { border-collapse: collapse; font-size: 13px; font-family: var(--font-mono); margin: 2px 0; }
+    .out th, .out td { border: 1px solid var(--border); padding: 3px 10px; text-align: right; }
+    .out th { background: var(--bg-card); color: var(--text-2); font-weight: 600; }
+    .nb-form { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; align-items: center; margin: 4px 0; font-size: 13px; max-width: 520px; }
+    .nb-form .con { grid-column: 1 / -1; color: var(--text-2); font-family: var(--font-mono); font-size: 12px; }
+    .nb-form label { color: var(--text-2); font-family: var(--font-mono); }
+    .nb-form input[type=text], .nb-form input[type=number], .nb-form select {
+      width: 100%; box-sizing: border-box; background: var(--bg-code); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 3px 7px; font-family: var(--font-mono); font-size: 13px;
+    }
+    .nb-form input[type=checkbox] { justify-self: start; }
+    .nb-form .slider { display: flex; gap: 10px; align-items: center; }
+    .nb-form .slider input { flex: 1; min-width: 0; }
+    .nb-form .slider span { font-family: var(--font-mono); min-width: 48px; text-align: right; }
+    .nb-form .bad { border-color: var(--err) !important; }
+    .nb-form .ro { color: var(--muted); font-family: var(--font-mono); }
+    .out canvas { width: min(100%, 380px); aspect-ratio: 1; display: block; border-radius: 8px; border: 1px solid var(--border); }
+    .hs-input { display: flex; gap: 6px; margin-top: 4px; }
+    .hs-input input { flex: 1; max-width: 420px; font-family: var(--font-mono); font-size: 13px; padding: 3px 6px; }
+    .nb-interactive { display: inline-block; max-width: 100%; cursor: pointer; border-radius: 8px; outline: none; }
+    .nb-interactive:has(.itasks-app-shell) { display: block; width: 100%; }
+    .nb-interactive:focus-visible, .nb-interactive:focus { box-shadow: 0 0 0 2px var(--accent, #4a7dff); }
+    .nb-interactive-foot { font-size: 11px; color: var(--text-2); font-family: var(--font-mono); margin-top: 2px; min-height: 1em; }
+    .nb-interactive-foot.err { color: var(--err, #c0392b); }
+    .nb-interactive-foot.wasm { color: var(--accent); }
+    .nb-interactive-foot.hot { color: #d97706; }
+    /* Fullscreen app mode (?app=1): full-viewport interactive shell, code hidden */
+    .appmode-back { display: none; position: fixed; right: 12px; bottom: 12px; z-index: 40; font-size: 12px; padding: 4px 10px; opacity: 0.72; }
+    .appmode-back:hover { opacity: 1; }
+    body.appmode .appmode-back { display: inline-flex; align-items: center; gap: 4px; }
+    body.appmode header, body.appmode .add-row, body.appmode .help,
+    body.appmode .gutter, body.appmode .cell-tools, body.appmode .cell-in,
+    body.appmode .nb-interactive-foot, body.appmode .cell.md,
+    body.appmode .cell:not(:has(.itasks-ui)) { display: none; }
+    body.appmode .wrap { max-width: none; padding: 0; margin: 0; height: 100dvh; overflow: hidden; }
+    body.appmode #cells { height: 100%; }
+    body.appmode .cell:has(.itasks-ui) { display: block; margin: 0; height: 100%; }
+    body.appmode .cell-body { border: none; padding: 0; height: 100%; background: transparent; }
+    body.appmode .out { margin: 0; padding: 0; height: 100%; }
+    body.appmode .nb-interactive { display: block; width: 100%; height: 100%; border-radius: 0; cursor: default; }
+    body.appmode .nb-interactive:focus-visible, body.appmode .nb-interactive:focus { box-shadow: none; }
+    .add-row { display: flex; gap: 8px; margin-left: 64px; }
+    .help { color: var(--muted); font-size: 12px; margin: 30px 0 0 64px; }
+    .help code { font-family: var(--font-mono); }
+    input[type=file] { display: none; }
+    /* Present mode: the same notebook, one slide per screen (a slide starts
+       at a text cell with a heading # or ##, see slideStarts in
+       js/notebook_core.js). The session stays the same. */
+    .present-bar { display: none; }
+    body.present header, body.present .add-row, body.present .help,
+    body.present .gutter, body.present .cell-tools, body.present .cell.off-slide { display: none; }
+    body.present .wrap { max-width: 1240px; padding: 34px 32px 110px; }
+    body.present .cell { grid-template-columns: 1fr; margin-bottom: 12px; }
+    body.present .cell:hover .cell-body, body.present .cell.focus .cell-body { border-color: transparent; }
+    body.present .md-view { font-size: 25px; line-height: 1.45; cursor: default; }
+    body.present .md-view h1 { font-size: 46px; margin: 0 0 18px; line-height: 1.15; }
+    body.present .md-view h2 { font-size: 38px; margin: 0 0 14px; line-height: 1.2; }
+    body.present .md-view h3 { font-size: 29px; margin: 14px 0 6px; }
+    body.present .md-view p, body.present .md-view li { margin: 8px 0; }
+    body.present .md-view code { font-size: .88em; }
+    body.present .md-view pre { font-size: 15px; }
+    body.present .md-view pre code { font-size: inherit; }
+    body.present textarea { font-size: 19px; }
+    body.present .out pre, body.present .out table { font-size: 19px; }
+    body.present .out .note, body.present .nb-interactive-foot { font-size: 14px; }
+    body.present .out canvas { width: min(100%, 600px, 60vh); }
+    body.present .nb-form { font-size: 19px; max-width: 780px; }
+    body.present .nb-form input[type=text], body.present .nb-form input[type=number], body.present .nb-form select { font-size: 18px; }
+    body.present .present-bar {
+      display: flex; align-items: center; gap: 6px; position: fixed; right: 16px; bottom: 14px; z-index: 10;
+      opacity: .35; transition: opacity .2s;
+    }
+    body.present .present-bar:hover { opacity: 1; }
+    .present-bar button { padding: 4px 10px; }
+    /* The banner at the bottom: `//%% [banner] left | middle | right` in the
+       notebook, {dia} and {n} for the slide number; not on the first slide.
+       A style sheet of its own (`stijl=path.css` in the settings) can style it
+       through .present-banner and the variables --banner-bg / --banner-fg /
+       --banner-line. */
+    .present-banner { display: none; }
+    body.present.has-banner:not(.first-slide) .present-banner {
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
+      position: fixed; left: 0; right: 0; bottom: 0; height: 42px; padding: 0 28px; z-index: 9;
+      background: var(--banner-bg, color-mix(in srgb, var(--accent) 12%, var(--bg)));
+      border-top: 2px solid var(--banner-line, var(--accent));
+      color: var(--banner-fg, var(--text-2)); font-size: 15px;
+    }
+    .present-banner span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .present-banner .pb-m { text-align: center; font-weight: 600; }
+    .present-banner .pb-r { text-align: right; font-variant-numeric: tabular-nums; }
+    body.present.has-banner:not(.first-slide) .present-bar { bottom: 54px; }
+    .present-bar button.on { border-color: var(--accent); color: var(--accent); }
+    .present-bar .count { font-family: var(--font-mono); font-size: 13px; color: var(--text-2); min-width: 54px; text-align: center; }
+    .present-bar .pstatus { font-size: 12px; color: var(--muted); max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand"><a href="index.html">WebSapl ›</a> Notebook <span class="name" id="nb-name"></span></div>
+      <button class="primary" id="btn-run" disabled>▶ Run all</button>
+      <select id="sel-example" title="Open notebook">
+        <option value="">Notebooks…</option>
+        <option value="notebooks/examples_en.spp">Interactive Examples (Tour)</option>
+        <option value="notebooks/wasm_speed_en.spp">WebAssembly: Speed &amp; Deep Recursion</option>
+        <option value="notebooks/wasm_simulation_en.spp">WebAssembly: Interactive 2D Simulation</option>
+        <option value="notebooks/wasm_auto_animation_en.spp">WebAssembly: Auto-Switch Animation (JMVM → Wasm)</option>
+        <optgroup label="Haskell">
+          <option value="notebooks/haskell_lite.spp">Haskell lite</option>
+          <option value="notebooks/haskell_course.spp">Haskell lite: a small course</option>
+          <option value="notebooks/haskell_interactive.spp">Haskell lite: interactive cells</option>
+          <option value="notebooks/haskell_libraries.spp">Haskell lite: time, randomness and arrays</option>
+        </optgroup>
+        <optgroup label="TOP: tasks">
+          <option value="notebooks/task/index.spp">Overview of the TOP demos</option>
+          <option value="notebooks/task/itasks_basics.spp">iTasks examples: one user</option>
+          <option value="notebooks/task/itasks_multiuser.spp">iTasks examples: several users</option>
+          <option value="notebooks/task/step1.spp">Editors from types</option>
+          <option value="notebooks/task/layout.spp">Layout and styling</option>
+          <option value="notebooks/task/shares.spp">Shared data</option>
+          <option value="notebooks/task/server.spp">A server and two tabs</option>
+          <option value="notebooks/task/users.spp">Users (C2Sketch)</option>
+          <option value="notebooks/task/pool_reflect.spp">A pool, and a value others can see</option>
+          <option value="notebooks/task/location.spp">Where a task runs</option>
+        </optgroup>
+        <optgroup label="iTasks UI (experiment)">
+          <option value="notebooks/itasks_ui/index.spp">Overview: iTasks UI generation</option>
+          <option value="notebooks/itasks_ui/01_editors_and_validation.spp">1. Editors, EditState &amp; validation</option>
+          <option value="notebooks/itasks_ui/02_sum_types_lists_and_tree.spp">2. Sum types, lists &amp; recursive tree</option>
+          <option value="notebooks/itasks_ui/03_overrides_and_custom_widgets.spp">3. Overrides (gEditor{|Date|}) &amp; custom widgets</option>
+          <option value="notebooks/itasks_ui/04_layout_and_diff_inspector.spp">4. Layout DSL, tabs &amp; UIChange inspector</option>
+          <option value="notebooks/itasks_ui/05_openstreetmap_and_form.spp">5. OpenStreetMap (Leaflet) &amp; form</option>
+          <option value="notebooks/itasks_ui/06_mini_incidone.spp">6. Mini-Incidone (SAR command center)</option>
+        </optgroup>
+        <optgroup label="Presentations">
+          <option value="top2026/presentatie.spp">TOP Software 2026 Presentation</option>
+          <option value="notebookdemo/presentatie.spp">Notebooks: the Killer App</option>
+          <option value="afscheid/presentatie.spp">From Proof-of-Concept to Applications</option>
+        </optgroup>
+      </select>
+      <label class="btn" title="Open a .spp notebook">Open<input type="file" id="file-open" accept=".spp,.txt" /></label>
+      <button id="btn-save" title="Save as .spp">Save</button>
+      <select id="sel-engine" title="Execution engine for code cells (JMVM or compiled WebAssembly)">
+        <option value="jmvm">Engine: JMVM</option>
+        <option value="r2w">Engine: Wasm (r2w)</option>
+        <option value="auto">Engine: Auto (JMVM + Wasm per cell)</option>
+      </select>
+      <select id="sel-order" title="May a cell use a definition from a later cell? (saved in the notebook)">
+        <option value="any">any order</option>
+        <option value="top">top to bottom</option>
+      </select>
+      <label class="chk" title="Save evaluated =: values and the model of interactive cells, and restore them in a later session as long as their cells do not change (saved in the notebook)"><input type="checkbox" id="chk-values" checked /> save values</label>
+      <label class="chk" title="Hide all code cells so only text, forms and output remain visible (saved in the notebook)"><input type="checkbox" id="chk-hide-code" /> hide code</label>
+      <button id="btn-present" title="Present: one slide per screen; a slide starts at a text cell with a heading # or ## (key P; Esc to return)">Present</button>
+      <span class="status" id="status">loading engine…</span>
+    </header>
+    <div id="banner" class="banner" hidden></div>
+    <button type="button" id="appmode-back" class="appmode-back" title="Switch back to the notebook view">← Notebook</button>
+    <div class="present-banner" id="present-banner"><span class="pb-l"></span><span class="pb-m"></span><span class="pb-r"></span></div>
+    <div class="present-bar">
+      <span class="pstatus" id="present-status"></span>
+      <button id="btn-present-prev" title="Previous slide (PageUp, ←)">‹</button>
+      <span class="count" id="present-count"></span>
+      <button id="btn-present-next" title="Next slide (PageDown, space, →)">›</button>
+      <button id="btn-present-code" title="Show or hide the code on this slide (C)">code</button>
+      <button id="btn-present-run" title="Run all (Ctrl/⌘+Enter)">▶</button>
+      <button id="btn-present-theme" title="Light or dark theme (T)">◐</button>
+      <button id="btn-present-full" title="Full screen (F)">⛶</button>
+      <button id="btn-present-exit" title="Return to the notebook view (Esc)">✕</button>
+    </div>
+    <div id="cells"></div>
+    <div class="add-row">
+      <button id="btn-add-code">+ Code</button>
+      <button id="btn-add-md">+ Markdown</button>
+      <button id="btn-add-lc" title="Lambda calculus through lc_repl (local Workbench only)" hidden>+ λ</button>
+      <button id="btn-add-hs" title="Haskell (Haskell lite, translated to the JMVM)">+ Haskell</button>
+      <button id="btn-add-type" title="Types of expressions">+ Type</button>
+    </div>
+    <p class="help">
+      A code cell contains definitions or a single expression. Available without import:
+      a few basics (<code>strcat</code>, <code>itoa</code>, <code>showVal</code>, ...), <code>D</code> (<code>lib/display.spp</code>: <code>D.table</code>,
+      <code>D.bar</code>, <code>D.lineChart</code>, <code>D.picture</code>, <code>D.text</code>,
+      <code>D.markdown</code>) and <code>G</code> (<code>grafisch/graphics.cfp</code>).
+      More through, for example, <code>import "lib/list.spp" as L</code> or
+      <code>import "lib/text.spp" as T</code>. Shift+Enter runs a cell (with the
+      cells that depend on it), Ctrl/⌘+Enter runs all. Grey output is out of date.
+      A type cell shows the type of the expression on each line. A Haskell cell
+      contains Haskell definitions or a single expression; all Haskell cells
+      together form one module (Haskell lite: types with classes; a number without
+      a type is an <code>Integer</code>, without bound, and an <code>Int</code>
+      signature makes it faster; a value of type <code>Display</code>, such as
+      <code>table</code>, <code>bar</code>, <code>plot</code> or <code>picture</code>,
+      becomes a table or a picture; see the
+      <a href="factsheets/haskell_lite.html" target="_blank">Haskell lite guide</a>).
+      A cell may use a definition from a later cell ("any order"), unless you set
+      the order to "top to bottom"; an error stays with its cell, and the cells that
+      depend on it are skipped. <b>Present</b> (or the key P) shows one slide per
+      screen: a slide starts at a text cell with a heading <code>#</code> or
+      <code>##</code>; C shows the code of the slide, Esc returns.
+      More in the <a href="guide.html?doc=notebook" target="_blank">notebook guide</a>.
+    </p>
+  </div>
+
+  <script src="js/marked.min.js"></script>
+  <script src="js/graphics_renderer.js?v=20260926_modtag"></script>
+  <script src="js/notebook_core.js?v=20261128"></script>
+  <script src="js/ui_render.js?v=20261129b"></script>
+  <script src="js/itasks_ui_render.js?v=20261202c"></script>
+  <script>
+  (function () {
+    const NB = window.SaplNotebook;
+        // ?engine=server: in the local Workbench (workbench/server.js serves this
+    // page under /websapl/). The notebook mode (an ./rs-driver process of its
+    // own) and lc_repl then run natively through /api/notebook/*, with the
+    // repository root as working folder, and open and save use real files.
+    const SERVER = new URLSearchParams(location.search).get("engine") === "server";
+    // auto: JMVM or Wasm per cell (docs/2026-11-28_per_cel_jmvm_wasm_plan.md)
+    const ENGINES = ["jmvm", "r2w", "auto"];
+    let currentEngine = SERVER ? "server" : (ENGINES.includes(new URLSearchParams(location.search).get("engine")) ? new URLSearchParams(location.search).get("engine") : "jmvm");
+    const STORE_KEY = SERVER ? "workbench_notebook" : "websapl_notebook";
+    const TIMEOUT_MS = 30000;
+    const el = (id) => document.getElementById(id);
+
+    // Server mode: each tab has a REPL process of its own in the Workbench
+    // (otherwise a run in one tab would invalidate the interactive cells of
+    // the other). A new key each time the page loads; when it closes, the
+    // server stops that process.
+    const TAB = SERVER ? Math.random().toString(36).slice(2) + Date.now().toString(36) : "";
+    if (SERVER) addEventListener("pagehide", () => navigator.sendBeacon("/api/notebook/close", JSON.stringify({ tab: TAB })));
+
+    let cells = [];          // [{ kind, source, output: {…} | null }]
+    let notebookGen = 0;
+    let settings = { order: "any" };   // NB.parseSettings; saved in the file
+    let fileName = "notebook.spp";
+    let worker = null;
+    let ready = false;
+    let running = false;
+    let autoRan = false;
+    let pendingRunAll = false;
+    let seq = 0;
+    const pending = new Map();
+    let progressText = "";   // NOTEBOOK_PROGRESS of the current run
+    let currentGen = null;
+
+    // ?run=1: run everything once, as soon as the engine is ready and the
+    // notebook is loaded (in server mode the engine is ready at once, while
+    // loading through /api/file is still going on). Not again after the
+    // worker was restarted by the time limit.
+    let loaded = false;
+    function maybeAutoRun() {
+      if (pendingRunAll && ready && loaded && !running) { pendingRunAll = false; runAll(); return; }
+      if (autoRan || !ready || !loaded || running) return;
+      if (new URLSearchParams(location.search).get("run") !== "1") return;
+      autoRan = true;
+      runAll();
+    }
+
+    // ---- worker ---------------------------------------------------------
+    let warmed = false;
+    function warmWhenReady() {
+      if (warmed || !worker || !ready || !loaded) return;
+      warmed = true;
+      worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+    }
+
+    function startWorker() {
+      if (SERVER) {
+        ready = true;
+        el("btn-run").disabled = false;
+        setStatus("ready (local tools)");
+        maybeAutoRun();
+        return;
+      }
+      ready = false;
+      setStatus("loading engine…");
+      worker = new Worker("engine/worker.js?v=" + Date.now() + (/[?&]tellen=1(&|$)/.test(location.search) ? "&tellen=1" : ""));
+      valuesInWorker = new Set();
+      worker.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === "INIT_DONE") {
+          ready = true; el("btn-run").disabled = false;
+          // Load the REPL and the output layer ahead (the worker queues a run
+          // behind it); the first run then only does the cells. Only once the
+          // notebook is there too: its setting engine= decides which engine warms
+          // up (on r2w the JMVM is then not loaded).
+          warmWhenReady();
+          // After a time limit, it stays visible that the previous run stopped.
+          setStatus(el("status").textContent === "stopped" ? "stopped (engine ready)" : "ready");
+          // ?run=1: run everything once after loading (demo links, tests).
+          // Not again after the worker was restarted by the time limit: the
+          // same infinite cell would then restart forever.
+          maybeAutoRun();
+          return;
+        }
+        // Intermediate output of a notebook run: keep it, and show which cell
+        // is busy (not an answer to the call itself).
+        if (m.type === "NOTEBOOK_PROGRESS") {
+          if (!currentGen || currentGen._nbGen !== notebookGen) return;
+          progressText += m.text;
+          const begins = [...progressText.matchAll(/^@@begin (\d+)$/gm)];
+          const last = begins.length ? +begins[begins.length - 1][1] : 0;
+          const e = currentGen && currentGen.exprCells.find((x) => x.n === last);
+          if (e && !new RegExp(`^@@end ${last}$`, "m").test(progressText)) setStatus(`running cell [${e.cell + 1}]…`);
+          return;
+        }
+        if (m.id !== undefined && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+      };
+      // lazyJmvm: load the JMVM only when a message needs it (a notebook on
+      // engine r2w does not; otherwise warming up loads it at once)
+      warmed = false;
+      worker.postMessage({ type: "INIT", lazyJmvm: true });
+    }
+
+    async function serverCall(msg) {
+      const post = async (url, body) => {
+        const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(`${url}: ${res.status} ${await res.text()}`);
+        return res.json();
+      };
+      if (msg.type === "NB_RUN") {
+        const r = await post("/api/notebook/nb", { tab: TAB, input: msg.input });
+        if (r.timedOut) {
+          progressText = r.output;
+          throw new Error(`Time limit of ${TIMEOUT_MS / 1000} s exceeded (an infinite computation?). The engine starts again on the next run.`);
+        }
+        return r;
+      }
+      if (msg.type === "NB_MSG") return post("/api/notebook/nbmsg", { tab: TAB, tok: msg.tok, event: msg.event });
+      if (msg.type === "HS_RUN") return post("/api/notebook/hs", { tab: TAB, source: msg.source });
+      if (msg.type === "LC_RUN") {
+        const r = await post("/api/notebook/lc", { stdin: msg.stdin });
+        if (r.timedOut) throw new Error(`lc_repl: no answer within ${TIMEOUT_MS / 1000} s (a divergent term?).`);
+        return r;
+      }
+      throw new Error("unknown request: " + msg.type);
+    }
+
+    function call(msg, timeoutMs) {
+      if (SERVER) return serverCall(msg);
+      return new Promise((resolve, reject) => {
+        const id = ++seq;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          stopAllWidgets("the engine was restarted: run the cell again");
+          // An infinite computation does not stop the VM; replace the worker.
+          worker.terminate();
+          startWorker();
+          reject(new Error(`Time limit of ${timeoutMs / 1000} s exceeded (an infinite computation?). The engine has been restarted.`));
+        }, timeoutMs);
+        pending.set(id, (m) => { clearTimeout(timer); resolve(m); });
+        worker.postMessage({ ...msg, id });
+      });
+    }
+
+    // ---- running --------------------------------------------------------
+    // Recomputing per cell: runCells(targets) runs only the chosen cells
+    // (definition cells always go into the program); the output of the
+    // other cells stays. A definition cell takes the cells that depend on
+    // it along (NB.dependents), an lc cell the whole lc session.
+    function runAll() { return runCells(new Set(cells.map((_, i) => i))); }
+
+    function runCell(i) {
+      const c = cells[i];
+      if (!c) return;
+      if (c.kind === "markdown") { c.editing = false; renderAll(); return; }
+      if (c.kind === "lc") return runCells(new Set(cells.map((x, j) => (x.kind === "lc" ? j : -1)).filter((j) => j >= 0)));
+      // A Haskell expression cell (WebSapl, through :nb): only itself; a
+      // definition cell: all Haskell cells (types can change everywhere).
+      if (c.kind === "hs" && !SERVER && NB.hsCellKind(c.source) !== "def") return runCells(new Set([i]));
+      // stdin (30 November 2026): the Haskell cells below it that run something
+      if (c.kind === "stdin") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "action" ? j : -1)).filter((j) => j >= 0)));
+      if (c.kind === "hs") return runCells(new Set(cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0)));
+      return runCells(NB.dependents(cells, i));
+    }
+
+    async function runCells(targets) {
+      if (!ready || running) return;
+      running = true;
+      const myGen = notebookGen;
+      el("btn-run").disabled = true;
+      hideBanner();
+      const exprT = new Set(), typeT = new Set(), defT = [];
+      let lcT = false, hsT = false;
+      for (const i of targets) {
+        const c = cells[i];
+        if (!c) continue;
+        if (c.kind === "code") {
+          const cls = NB.classifyCell(c.source);
+          if (cls.error) c.output = { error: cls.error };
+          else if (cls.kind === "expr") { exprT.add(i); c.output = { pending: true }; }
+          else if (cls.kind === "def") { defT.push(i); c.output = { pending: true }; }
+          else c.output = null;
+        } else if (c.kind === "type") { typeT.add(i); c.output = { pending: true }; }
+        else if (c.kind === "lc") { lcT = true; c.output = { pending: true }; }
+        else if (c.kind === "hs" && !SERVER) {
+          // WebSapl: Haskell cells go through the :nb session with the Sapl
+          // cells (runProgram); a definition cell has no output of its own.
+          if (NB.hsCellKind(c.source) === "def") c.output = null;
+          else if (NB.hsCellKind(c.source) !== "empty") { exprT.add(i); c.output = { pending: true }; }
+          hsT = true;
+        }
+        else if (c.kind === "hs") { hsT = true; c.output = { pending: true }; }
+        if (c.kind !== "markdown") c.stale = false;
+      }
+      renderOutputs();
+      setStatus("running…");
+      const t0 = performance.now();
+      let n = 0;
+      try {
+        lastNbMs = null;
+        lastHsRoute = "";
+        if (exprT.size || defT.length || typeT.size || (hsT && !SERVER)) { n += exprT.size + typeT.size; await runProgram(exprT, defT, typeT, myGen); }
+        if (myGen === notebookGen && lcT) { n += 1; await runLc(myGen); }
+        if (myGen === notebookGen && hsT && SERVER) { n += 1; await runHs(myGen); }
+        if (myGen === notebookGen) {
+          const rest = (lastRestored ? `, ${lastRestored} ${lastRestored === 1 ? "value" : "values"} restored` : "")
+            + (lastHsRoute ? `, Haskell via ${lastHsRoute === "hlite" ? "Haskell lite" : "MicroHs"}` : "");
+          const nWasm = currentEngine === "auto" && lastAuto ? lastAuto.wasm.length : 0;
+          const timeTxt = currentEngine === "r2w" && lastNbMs
+            ? `Wasm: ${lastNbMs.compile} ms comp., ${lastNbMs.run} ms run`
+            : `${Math.round(performance.now() - t0)} ms` + (nWasm ? `, ⚡ ${nWasm} ${nWasm === 1 ? "cell" : "cells"} in Wasm` : "");
+          setStatus(`ready (${timeTxt}, ${targets.size === cells.length ? "all" : targets.size + " cell" + (targets.size === 1 ? "" : "s")}${rest})`);
+        }
+      } catch (err) {
+        if (myGen === notebookGen) {
+          showBanner(err.message);
+          for (const i of targets) if (cells[i] && cells[i].output && cells[i].output.pending) cells[i].output = { notRun: true };
+          setStatus("stopped");
+        }
+      }
+      running = false;
+      el("btn-run").disabled = !ready;
+      if (myGen !== notebookGen) {
+        if (pendingRunAll && ready) { pendingRunAll = false; runAll(); return; }
+        if (ready) setStatus(SERVER ? "ready (local tools)" : "ready");
+        return;
+      }
+      renderOutputs();
+      if (pendingRunAll && ready) { pendingRunAll = false; runAll(); return; }
+      if (formRunQueued !== null) { const k = formRunQueued; formRunQueued = null; runCell(k); }
+    }
+
+    // The notebook mode of the REPL in Sapl: the whole notebook as `:nb`
+    // input; the engine compiles only what changed, types the expression
+    // cells (Bool as True/False) and puts each cell in a try of its own.
+    // Haskell cells in WebSapl (30 November 2026): translated per cell by the
+    // worker (HS_CELLS, the cell mode of hs2spp) and run in the :nb session
+    // with the Sapl cells. Every run needs the translation (the definitions
+    // are part of every :nb input), so it is kept while the Haskell source
+    // is the same. Returns null (no Haskell cells or an error, shown at the
+    // cells) or the translation for NB.generateNbInput.
+    //
+    // Errors per cell (step 5): a type or parse error in cell k is shown at
+    // k, and the module is translated again without k; a cell that used k
+    // then fails with "unknown name" at its own cell, and so on. The
+    // translation then has `errors` { cell: message } for those cells.
+    let lastHsSource = null, lastHsTr = null;
+    async function hsTranslate(myGen) {
+      if (SERVER || !cells.some((c) => c.kind === "hs")) return null;
+      const source = NB.hsCellProgram(cells).source;
+      if (source === lastHsSource && lastHsTr) { lastHsRoute = "hlite"; return lastHsTr; }
+      const errors = {};
+      let ms = 0;
+      for (;;) {
+        const prog = NB.hsCellProgram(cells.map((c, i) => (errors[i] !== undefined ? { kind: "skip", source: "" } : c)));
+        const allCells = prog.cells.map((h) => h.cell);
+        if (!allCells.length) { lastHsSource = source; lastHsTr = { cells: {}, gen: "", errors }; break; }
+        const r = await call({ type: "HS_CELLS", source: prog.source }, TIMEOUT_MS);
+        if (myGen !== notebookGen) return null;
+        if (!r.success) { allCells.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return null; }
+        ms += r.ms || 0;
+        if (r.compileError) {
+          const e = NB.hsCellError(r.compileError, prog);
+          if (e.cell === null || errors[e.cell] !== undefined) {
+            // not at a cell: stop the Haskell cells, as before
+            allCells.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+            for (const [i, t] of Object.entries(errors)) if (cells[+i]) cells[+i].output = { error: t };
+            if (e.cell === null) showBanner("Haskell: " + e.text);
+            return null;
+          }
+          errors[e.cell] = e.text;
+          continue;
+        }
+        lastHsSource = source;
+        lastHsTr = Object.assign(NB.parseHsCells(r.output), { errors });
+        break;
+      }
+      window.__hsTranslateMs = ms;   // for the browser test
+      lastHsRoute = "hlite";
+      return lastHsTr;
+    }
+
+    async function runProgram(exprT, defT, typeT, myGen) {
+      const vdir = valuesDir();
+      const hsTr = await hsTranslate(myGen);
+      if (myGen !== notebookGen) return;
+      // without a translation (an error) the Haskell cells stay out of this
+      // run; a cell with an error (hsTr.errors) shows it and stays out
+      if (!hsTr) for (const i of exprT) if (cells[i] && cells[i].kind === "hs") exprT.delete(i);
+      if (hsTr) for (const [i, t] of Object.entries(hsTr.errors || {})) { exprT.delete(+i); if (cells[+i]) cells[+i].output = { error: t }; }
+      const gen = NB.generateNbInput(cells, new Set([...exprT, ...typeT]), settings.order, vdir, hsTr);
+      gen._nbGen = myGen;
+      progressText = "";
+      currentGen = gen;
+      lastRestored = 0;
+      // The Prelude module and the generated block of the Haskell cells are
+      // for the JMVM (the wasm route has its own module handling).
+      const msg = { type: "NB_RUN", input: gen.input, engine: hsTr && (currentEngine === "r2w" || currentEngine === "auto") ? "jmvm" : currentEngine };
+      if (!SERVER && vdir && !valuesInWorker.has(vdir)) {
+        msg.values = await valuesLoad(vdir);
+        if (myGen !== notebookGen) return;
+      }
+      let r;
+      try {
+        r = await call(msg, TIMEOUT_MS);
+      } catch (err) {
+        if (myGen !== notebookGen) return;
+        stopAllWidgets("the engine was restarted: run the cell again");
+        const parsed = NB.parseNbOutput(progressText);
+        let hung = false;
+        for (const e of gen.exprCells) {
+          if (!cells[e.cell]) continue;
+          const res = parsed.cells[e.n];
+          if (res && res.ended) cells[e.cell].output = { blocks: res.blocks };
+          else if (res && !hung) { hung = true; cells[e.cell].output = { error: `No result within ${TIMEOUT_MS / 1000} s: this cell kept computing (an infinite computation?).` }; }
+          else cells[e.cell].output = { notRun: true, afterStop: hung };
+        }
+        for (const i of defT) if (cells[i]) cells[i].output = { def: true };
+        for (const i of typeT) if (cells[i]) cells[i].output = { notRun: true };
+        throw err;
+      }
+      if (myGen !== notebookGen) return;
+      // A fresh session (or a trap or time limit): the keys start again, so
+      // no old widget may send an event any more.
+      if (r.restarted || r.trapped || r.timedOut) stopAllWidgets("the engine was restarted: run the cell again");
+      if (!r.success) {
+        showBanner(r.error);
+        for (const e of gen.exprCells) if (cells[e.cell]) cells[e.cell].output = { notRun: true };
+        for (const i of defT) if (cells[i]) cells[i].output = { notRun: true };
+        for (const i of typeT) if (cells[i]) cells[i].output = { notRun: true };
+        return;
+      }
+      const p = NB.parseNbOutput(r.output);
+      if (!SERVER && vdir) { valuesInWorker.add(vdir); if (r.saved && r.saved.length) { valuesStoreSoon(r.saved); valuesFlush(); } }
+      lastRestored = p.restored.length;
+      for (const e of p.valueErrors) console.info(`value ${e.name}: ${e.error}`);
+      for (const i of defT) if (cells[i]) cells[i].output = { def: true, warnings: p.typeWarnings[i] || [], defs: p.defs[i] || (p.defsSame.includes(i) && cells[i].output && cells[i].output.defs) || [] };
+      // A Haskell definition cell: the Haskell types from hs2spp (not the
+      // session's Sapl names and types).
+      if (hsTr) for (const [i, h] of Object.entries(hsTr.cells)) if (h.kind === "def" && cells[+i] && cells[+i].kind === "hs" && !(hsTr.errors && hsTr.errors[i])) cells[+i].output = { def: true, defs: h.types || [] };
+      for (const i of typeT) if (cells[i]) cells[i].output = { types: p.types[i] || [] };
+      // All definition cells go along: show an error also at a cell that was
+      // not chosen (e.g. one that depends on the changed cell).
+      for (const [i, msg] of Object.entries(p.defErrors)) if (+i >= 0 && cells[+i]) cells[+i].output = { error: msg };
+      // On a wasm trap: the cell that stopped is the last cell begun if it has
+      // no @@end and no message, otherwise the cell after it (the line
+      // @@begin n may still have been in the buffer). An earlier cell that
+      // stopped with `error` does have a message.
+      let trapAt = -1;
+      if (r.trapped) {
+        let k = -1;
+        gen.exprCells.forEach((e, j) => { if (p.cells[e.n]) k = j; });
+        const last = k >= 0 ? p.cells[gen.exprCells[k].n] : null;
+        trapAt = last && !last.ended && last.error === NB.NO_MESSAGE ? k : k + 1;
+      }
+      gen.exprCells.forEach((e, j) => {
+        if (!cells[e.cell]) return;
+        const res = p.cells[e.n];
+        if (j === trapAt) cells[e.cell].output = { error: "The engine stopped in this cell (e.g. 1 / 0 in the browser). The next run builds the notebook again." };
+        else if (trapAt >= 0 && j > trapAt) cells[e.cell].output = { notRun: true, afterStop: true };
+        else if (!res) cells[e.cell].output = { notRun: true };
+        // An interactive Haskell cell (hnb_display.spp) is a Sapl interactive cell.
+        else if (e.hs && NB.hsSplitEof(res.error)) cells[e.cell].output = NB.hsSplitEof(res.error);
+        else if (e.hs && !(res.blocks && res.blocks[0] && res.blocks[0].kind === "interactive")) cells[e.cell].output = Object.assign(NB.hsCellOutput(res.blocks, e.hs), res.error ? { error: res.error } : {});
+        else if (res.error) cells[e.cell].output = { error: res.error };
+        else cells[e.cell].output = { blocks: res.blocks };
+      });
+      for (const k of [NB.HS_PRELUDE_CELL, NB.HS_GEN_CELL]) if (p.defErrors[k]) showBanner("Haskell (" + (k === NB.HS_GEN_CELL ? "generated" : "Prelude") + "): " + p.defErrors[k]);
+      const banner = [p.error, p.loose].filter(Boolean).join("\n");
+      if (banner) showBanner(banner);
+      if (r.ms) lastNbMs = r.ms;
+      // auto: which cells ran in Wasm (⚡ in the margin)
+      lastAuto = r.auto || null;
+      for (const e of gen.exprCells) {
+        const o = cells[e.cell] && cells[e.cell].output;
+        if (o) o.engine = lastAuto && lastAuto.wasm.includes(e.cell) ? "wasm" : (lastAuto && lastAuto.fallback.includes(e.cell) ? "fallback" : "");
+      }
+    }
+
+    let lastNbMs = null;
+    let lastAuto = null;
+
+    // ---- saved values ------------------------------------------------------
+    // After a run the REPL saves every evaluated `=:` value; in a later
+    // session (the page opened again) it restores it, if the cell and all it
+    // depends on are still the same (a hash per cell).
+    // WebSapl: in IndexedDB (path -> bytes), sent along once per worker.
+    // Workbench: the REPL itself writes to notebooks/.waarden/ (not in git).
+    // The IndexedDB store keeps its old name: browsers have values in it.
+    const VALUES_STORE = "waarden";
+    let valuesInWorker = new Set();   // folders the worker already has
+    let lastRestored = 0;
+
+    function valuesDir() {
+      if (settings.values === false) return null;
+      const key = fileName.replace(/^notebooks\//, "").replace(/\.spp$/, "").replace(/[^A-Za-z0-9_-]+/g, "_");
+      return (SERVER ? "notebooks/.waarden/" : "/nbwaarden/") + key;
+    }
+
+    function valuesDb() {
+      return new Promise((resolve, reject) => {
+        const rq = indexedDB.open("websapl_waarden", 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore(VALUES_STORE);
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      });
+    }
+
+    // The saved values in `dir`: [{ path, bytes }] (empty without IndexedDB,
+    // e.g. in a private window).
+    async function valuesLoad(dir) {
+      try {
+        const db = await valuesDb();
+        const range = IDBKeyRange.bound(dir + "/", dir + "/\uffff");
+        const tx = db.transaction(VALUES_STORE, "readonly").objectStore(VALUES_STORE);
+        const [keys, vals] = await Promise.all([tx.getAllKeys(range), tx.getAll(range)].map((rq) => new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); })));
+        return keys.map((k, i) => ({ path: k, bytes: vals[i] }));
+      } catch (_) { return []; }
+    }
+
+    async function valuesStore(saved) {
+      try {
+        const db = await valuesDb();
+        const st = db.transaction(VALUES_STORE, "readwrite").objectStore(VALUES_STORE);
+        for (const v of saved) {
+          for (const old of v.removed || []) st.delete(old);
+          st.put(v.bytes, v.path);
+        }
+      } catch (_) {}
+    }
+
+    // The model of an interactive cell: a new file after each step that
+    // changed it; a ball gives 25 a second. So only the last one per path
+    // goes to IndexedDB, once every half second (and when the page is
+    // left).
+    const valuesPending = new Map();
+    let valuesTimer = null;
+
+    function valuesStoreSoon(saved) {
+      for (const v of saved) {
+        const prev = valuesPending.get(v.path);
+        valuesPending.delete(v.path);   // to the back: the newest wins
+        valuesPending.set(v.path, { ...v, removed: [...new Set([...(prev ? prev.removed || [] : []), ...(v.removed || [])])] });
+      }
+      if (!valuesTimer) valuesTimer = setTimeout(valuesFlush, 500);
+    }
+
+    function valuesFlush() {
+      clearTimeout(valuesTimer);
+      valuesTimer = null;
+      if (!valuesPending.size) return;
+      const list = [...valuesPending.values()];
+      valuesPending.clear();
+      valuesStore(list);
+    }
+
+    addEventListener("pagehide", valuesFlush);
+
+    async function runLc(myGen) {
+      const inp = NB.lcInput(cells);
+      const r = await call({ type: "LC_RUN", stdin: inp.stdin }, TIMEOUT_MS);
+      if (myGen !== notebookGen) return;
+      if (!r.success) { showBanner("lc_repl: " + r.error); return; }
+      const byCell = NB.parseLcOutput(r.output, inp.lines);
+      cells.forEach((c, i) => { if (c.kind === "lc") c.output = { lc: byCell[i] || [] }; });
+    }
+
+    // Haskell cells: one module for all of them (NB.hsProgram), translated
+    // and run by the server; the output goes back per cell.
+    // The route of the last Haskell run: "hlite" (our own front end, Haskell
+    // lite) or "microhs" (MicroHs, for what Haskell lite does not know yet).
+    let lastHsRoute = "";
+    async function runHs(myGen) {
+      const prog = NB.hsProgram(cells);
+      const r = await call({ type: "HS_RUN", source: prog.source }, TIMEOUT_MS);
+      if (myGen !== notebookGen) return;
+      lastHsRoute = r && r.route ? r.route : "";
+      const allCells = prog.cells.map((h) => h.cell);
+      if (!r.success) { allCells.forEach((i) => { if (cells[i]) cells[i].output = { error: r.error }; }); return; }
+      if (r.compileError) {
+        const e = NB.hsCompileError(r.compileError, prog);
+        allCells.forEach((i) => { if (cells[i]) cells[i].output = i === e.cell ? { error: e.text } : { notRun: true }; });
+        if (e.cell === null) showBanner("Haskell: " + e.text);
+        return;
+      }
+      const p = NB.parseHsOutput(r.output, r.stderr, prog);
+      if (p.all) showBanner("Haskell: " + p.all);
+      for (const i of allCells) {
+        if (!cells[i]) continue;
+        const o = p.cells[i] || { notRun: true };
+        cells[i].output = o.error ? { hs: o.text || "", error: o.error } : o.defs ? null : o.notRun ? { notRun: true } : o.blocks ? { hs: o.text, hsBlocks: o.blocks } : { hs: o.text };
+      }
+      if (r.timedOut) showBanner(`Haskell: no answer within ${TIMEOUT_MS / 1000} s (an infinite computation?).`);
+    }
+
+    // A cell changed: its output and that of the cells that depend on it is
+    // out of date until the next run (shown in grey).
+    function markStale(i) {
+      const c = cells[i];
+      const set = c.kind === "stdin" ? cells.map((x, j) => (x.kind === "hs" && j > i && NB.hsCellKind(x.source) === "action" ? j : -1)).filter((j) => j >= 0)
+        : c.kind === "hs" && !SERVER ? (NB.hsCellKind(c.source) === "def" ? cells.map((x, j) => (x.kind === "hs" ? j : -1)).filter((j) => j >= 0) : [i])
+        : c.kind === "lc" || c.kind === "hs" ? cells.map((x, j) => (x.kind === c.kind && j >= i ? j : -1)).filter((j) => j >= 0)
+        : c.kind === "markdown" ? [] : [...NB.dependents(cells, i)];
+      for (const j of set) {
+        if (cells[j].output && !cells[j].stale) {
+          cells[j].stale = true;
+          const row = document.querySelector(`.cell[data-index="${j}"]`);
+          if (row) row.classList.add("stale");
+        }
+      }
+    }
+
+    // ---- weergave -------------------------------------------------------
+    function renderAll() {
+      const host = el("cells");
+      host.innerHTML = "";
+      cells.forEach((c, i) => host.appendChild(renderCell(c, i)));
+      el("nb-name").textContent = fileName;
+      host.querySelectorAll("textarea").forEach(autoGrow);
+      sweepWidgets();
+      applySlides();
+    }
+
+    function renderCell(c, i) {
+      const row = document.createElement("div");
+      row.className = "cell" + (c.stale ? " stale" : "") + (c.folded && c.kind !== "markdown" ? " folded" : "");
+      row.dataset.index = i;
+      row.dataset.kind = c.kind;
+      const gutter = document.createElement("div");
+      gutter.className = "gutter";
+      gutter.textContent = { code: `[${i + 1}]`, markdown: "md", lc: "λ", type: "::", hs: "hs" }[c.kind];
+      gutter.title = { code: "Sapl+ code", markdown: "text (Markdown)", lc: "lambda calculus (lc_repl)", type: "types of expressions", hs: "Haskell (Haskell lite, to the JMVM)" }[c.kind];
+      const body = document.createElement("div");
+      body.className = "cell-body";
+      body.appendChild(renderTools(i));
+      if (c.kind === "markdown" && !c.editing) {
+        const view = document.createElement("div");
+        view.className = "md-view";
+        view.innerHTML = c.source.trim() ? marked.parse(c.source) : "";
+        view.addEventListener("dblclick", () => { c.editing = true; renderAll(); focusCell(i); });
+        body.appendChild(view);
+      } else {
+        let sum = null;
+        if (c.kind !== "markdown") {
+          sum = document.createElement("div");
+          sum.className = "folded-summary";
+          sum.title = "Click to show the source";
+          sum.textContent = "▸ " + NB.cellSummary(c);
+          sum.addEventListener("click", () => { delete c.folded; save(); renderAll(); focusCell(i); });
+          body.appendChild(sum);
+        }
+        const ta = document.createElement("textarea");
+        ta.value = c.source;
+        ta.rows = 1;
+        ta.spellcheck = false;
+        ta.placeholder = { code: "definitions or a single expression", hs: "Haskell: definitions or a single expression, e.g. sum [x * x | x <- [1 .. 10]]", lc: "lambda calculus, e.g. I = λx.x  or  :nf (λx y.x) 1 2 (type \\ for λ)", type: "one expression per line", markdown: "text" }[c.kind];
+        ta.addEventListener("input", () => {
+          // In a λ cell a typed `\` becomes a λ at once (lc_repl accepts both,
+          // see lc_repl/README.md).
+          if (c.kind === "lc" && ta.value.includes("\\")) {
+            const pos = ta.selectionStart;
+            ta.value = ta.value.replace(/\\/g, "λ");
+            ta.selectionStart = ta.selectionEnd = pos;
+          }
+          c.source = ta.value;
+          if (sum) sum.textContent = "▸ " + NB.cellSummary(c);
+          autoGrow(ta); save(); markStale(i);
+        });
+        ta.addEventListener("keydown", (e) => onKey(e, ta, c));
+        ta.addEventListener("focus", () => row.classList.add("focus"));
+        ta.addEventListener("blur", () => {
+          row.classList.remove("focus");
+          if (c.kind === "markdown") { c.editing = false; renderAll(); }
+        });
+        body.appendChild(ta);
+      }
+      const out = document.createElement("div");
+      out.className = "out";
+      body.appendChild(out);
+      fillOutput(out, c);
+      row.append(gutter, body);
+      applyCellEngine(row, c);
+      return row;
+    }
+
+    function renderTools(i) {
+      const tools = document.createElement("div");
+      tools.className = "cell-tools";
+      const mk = (label, title, fn) => {
+        const b = document.createElement("button");
+        b.textContent = label; b.title = title;
+        b.addEventListener("mousedown", (e) => e.preventDefault());
+        b.addEventListener("click", fn);
+        tools.appendChild(b);
+      };
+      mk("▶", "Run this cell, with what depends on it (Shift+Enter)", () => runCell(i));
+      if (cells[i].kind !== "markdown") {
+        mk(cells[i].folded ? "show code" : "fold", cells[i].folded ? "Unfold the source of this cell" : "Fold the source of this cell (saved in the notebook)", () => {
+          if (cells[i].folded) delete cells[i].folded; else cells[i].folded = true;
+          save(); renderAll();
+        });
+      }
+      mk("↑", "Move up", () => move(i, -1));
+      mk("↓", "Move down", () => move(i, 1));
+      const next = { code: "markdown", markdown: "lc", lc: "type", type: "hs", hs: "stdin", stdin: "code" };
+      const label = { code: "code", markdown: "text", lc: "λ", type: "type", hs: "Haskell", stdin: "input" };
+      mk("kind: " + label[cells[i].kind], "Change the kind: code → text → λ → type → Haskell → input", () => {
+        cells[i].kind = next[cells[i].kind];
+        if (cells[i].kind === "markdown") delete cells[i].folded;
+        cells[i].output = null; cells[i].editing = cells[i].kind === "markdown"; save(); renderAll();
+      });
+      mk("✕", "Delete", () => { cells.splice(i, 1); save(); renderAll(); });
+      return tools;
+    }
+
+    const KIND_TITLES = { code: "Sapl+ code", markdown: "text (Markdown)", lc: "lambda calculus (lc_repl)", type: "types of expressions", hs: "Haskell (Haskell lite, to the JMVM)", stdin: "input (stdin) for the Haskell cells below" };
+
+    function applyCellEngine(row, c) {
+      if (!c) return;
+      const eng = (c.output && c.output.engine) || "";
+      row.dataset.engine = eng;
+      const g = row.querySelector(".gutter");
+      if (g) g.title = eng === "wasm" ? "this cell ran in WebAssembly (engine auto)" : eng === "fallback" ? "this cell did not work in WebAssembly and ran on the JMVM" : (KIND_TITLES[c.kind] || "");
+    }
+
+    function renderOutputs() {
+      document.querySelectorAll(".cell").forEach((row) => {
+        const c = cells[+row.dataset.index];
+        const out = row.querySelector(".out");
+        if (c) row.classList.toggle("stale", !!c.stale);
+        applyCellEngine(row, c);
+        if (c && out) fillOutput(out, c);
+      });
+      sweepWidgets();
+    }
+
+    function fillOutput(out, c) {
+      const o = c.output;
+      out.classList.toggle("def-out", !!(o && o.def && !(o.warnings && o.warnings.length)));
+      // A form stays while its cell runs again, and afterwards only gets new
+      // values if it is otherwise the same: otherwise a slider you are
+      // dragging would be replaced under your finger.
+      if (out._form && o && (o.pending || (c.stale && !o.blocks))) return;
+      if (out._form && o && o.blocks && o.blocks.length === 1 && o.blocks[0].kind === "form" && formSignature(c, o.blocks[0]) === out._form.sig) {
+        out._form.update(NB.parseForm(o.blocks[0].content));
+        return;
+      }
+      if (o && o.blocks && o.blocks.length && o.blocks[0].kind === "interactive") { out._form = null; return renderInteractive(out, c, o.blocks); }
+      out._form = null;
+      out.innerHTML = "";
+      if (!o || c.kind === "markdown") return;
+      const pre = (cls, text) => { const p = document.createElement("pre"); p.className = cls; p.textContent = text; out.appendChild(p); };
+      if (o.pending) return pre("note", "…");
+      if (o.types) {
+        for (const t of o.types) t.error ? pre("err", `${t.expr}: ${t.error}`) : pre("", `${t.expr} :: ${t.type}`);
+        return;
+      }
+      if (o.hs !== undefined) {
+        // A Display value (Haskell lite): table, Markdown, picture.
+        if (o.hsBlocks) renderBlocks(out, c, o.hsBlocks);
+        else if (o.hs) pre("print", o.hs);
+        // At the end of its input (getLine, getChar): an input box. A line
+        // typed there is added to the cell's input and the cell runs again
+        // from the start (1 December 2026); the lines stay until the cell
+        // changes.
+        if (NB.hsNeedsInput(o)) return renderHsInput(out, c);
+        if (o.error) pre("err", o.error);
+        if (NB.hsTyped(c).length) renderHsInput(out, c, true);
+        return;
+      }
+      if (o.lc) {
+        // lc_repl writes lambdas as `\`; shown here as λ.
+        const lam = (t) => t.replace(/\\/g, "λ");
+        for (const l of o.lc) {
+          pre("print", "lc> " + lam(l.line));
+          if (l.error) pre("err", l.error);
+          else if (l.notRun) pre("note", "not run: an earlier line stopped lc_repl");
+          else if (l.output) pre("", lam(l.output));
+        }
+        return;
+      }
+      if (o.def) {
+        // What the cell defines, with the type (the definition panel).
+        const ds = o.defs || [];
+        pre("ok", ds.length ? ds.map((d) => "✓ " + d.name + (d.type ? " :: " + d.type : "")).join("\n") : "✓ definitions");
+        // Type errors: the code still runs (Sapl does not check types when it
+        // runs), but the result may be nonsense.
+        for (const w of o.warnings || []) pre("warn", "type error: " + w);
+        // `=:` is not added automatically, but there is a hint.
+        const hint = c.kind === "hs" ? [] : NB.cafHintNames(c.source);
+        if (hint.length) pre("note", `tip: ${hint.join(", ")} ${hint.length === 1 ? "is" : "are"} computed again on every use; with "=:" (e.g. ${hint[0]} =: …) once, and shared`);
+        return;
+      }
+      if (o.error) return pre("err", o.error);
+      if (o.notRun) return pre("note", o.afterStop ? "not run: an earlier cell stopped" : "not run");
+      renderBlocks(out, c, o.blocks || []);
+    }
+
+    function renderHsInput(out, c, done) {
+      const row = document.createElement("div");
+      row.className = "hs-input";
+      if (!done) {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.placeholder = "input, then Enter";
+        inp.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          c.typed = NB.hsTyped(c).concat([inp.value]);
+          c.typedFor = c.source;
+          runCell(cells.indexOf(c));
+        });
+        row.appendChild(inp);
+        setTimeout(() => { if (document.activeElement === document.body || !document.activeElement) inp.focus({ preventScroll: true }); }, 0);
+      }
+      if (NB.hsTyped(c).length) {
+        const again = document.createElement("button");
+        again.textContent = "↺ start again";
+        again.title = "Forget the lines typed here and run the cell again";
+        again.addEventListener("click", () => { c.typed = []; runCell(cells.indexOf(c)); });
+        row.appendChild(again);
+      }
+      out.appendChild(row);
+    }
+
+    function renderBlocks(out, c, blocks) {
+      const pre = (cls, text) => { const p = document.createElement("pre"); p.className = cls; p.textContent = text; out.appendChild(p); };
+      for (const b of blocks) {
+        if (b.kind === "value" || b.kind === "text") pre("", b.content);
+        else if (b.kind === "print") pre("print", b.content);
+        else if (b.kind === "markdown") { const d = document.createElement("div"); d.className = "md-view"; d.innerHTML = marked.parse(b.content); out.appendChild(d); }
+        else if (b.kind === "table") out.appendChild(renderTable(b.content));
+        else if (b.kind === "form") renderForm(out, c, b);
+        else if (b.kind === "ui") { const d = document.createElement("div"); out.appendChild(d); try { const u = SaplUi.parseBlock(b.content); if (window.ITasksUi && ITasksUi.isITasksUi(u.tree)) ITasksUi.render(d, u.tree, () => {}, u.layout); else SaplUi.render(d, u.tree, () => {}, u.layout); } catch (e) { pre("err", "unreadable task UI: " + e.message); } }
+        else if (b.kind === "graphics") {
+          const cv = document.createElement("canvas");
+          out.appendChild(cv);
+          requestAnimationFrame(() => {
+            const r = new SaplGraphicsRenderer(cv);
+            r.renderOutput(b.content);
+            watchCanvas(cv, r, () => b.content);
+          });
+        }
+      }
+    }
+
+    // ---- interactive cells (D.interactive, D.animated; phase E) ----------
+    // One widget per key, which survives renderAll (it is hung into the new
+    // output). A click in the output or a key (when the output has the focus)
+    // goes to the session as `:nbmsg`; the answer is the new view. At most
+    // one event under way at a time; a tick only after the answer to the
+    // previous one. A widget stops as soon as its cell shows something else
+    // (run again, deleted, another notebook) or the session is gone.
+    const widgets = new Map();   // generation:key -> widget
+    window.__nbWidgets = widgets;   // for the tests (notebook_browser_test.js)
+    // Stopped keys (with the reason): such a cell shows its last view,
+    // without events, until it runs again. Otherwise the next view would
+    // make a widget of it again, with a key that after a restart may belong
+    // to another cell.
+    const deadToks = new Map();
+    // The keys come from the session, and a fresh session (a new process or
+    // a new worker) numbers again: the same key may then belong to a new
+    // cell while it is still known as stopped (that cell would then never
+    // start). Hence a generation, one higher each time all widgets
+    // stop; an output gets the generation of the moment it is first shown,
+    // and widgets and deadToks use `generation:key`.
+    let engineGen = 0;
+
+    function renderInteractive(out, c, blocks) {
+      const info = NB.parseInteractive(blocks[0].content);
+      if (!info) { out.innerHTML = '<pre class="err">unreadable interactive cell</pre>'; return; }
+      if (c.output && c.output.engineGen === undefined) Object.defineProperty(c.output, "engineGen", { value: engineGen, writable: true });
+      const key = `${c.output ? c.output.engineGen : engineGen}:${info.tok}`;
+      if (deadToks.has(key)) {
+        out.innerHTML = "";
+        renderBlocks(out, c, blocks.slice(1));
+        const p = document.createElement("pre"); p.className = "note"; p.textContent = deadToks.get(key) || "stopped: run the cell again"; out.appendChild(p);
+        return;
+      }
+      let w = widgets.get(key);
+      if (!w) w = makeWidget(c, info, key);
+      w.c = c;
+      if (w.root.parentNode !== out) { out.innerHTML = ""; out.appendChild(w.root); }
+      w.show(blocks.slice(1));
+    }
+
+    function makeWidget(c, info, key) {
+      const root = document.createElement("div");
+      root.className = "nb-interactive";
+      root.tabIndex = 0;
+      root.title = info.url ? `connected to ${info.url}: click or type (with the focus here)` : info.ms > 0 ? "interactive, with a clock: click or type (with the focus here)" : "interactive: click or type (with the focus here)";
+      const view = document.createElement("div");
+      const foot = document.createElement("div");
+      foot.className = "nb-interactive-foot";
+      root.append(view, foot);
+      const w = {
+        tok: info.tok, key, ms: info.ms, c, root, stopped: false, busy: false, queue: [], timer: null,
+        t0: performance.now(), parts: [], times: [], frames: 0,
+        // Per block one element that stays as long as the kind is the same: a
+        // picture on the same canvas (no new renderer per frame), a form with
+        // the same fields only gets new values (a field with the focus and a
+        // slider you are dragging stay).
+        show(blocks) {
+          const same = w.parts.length === blocks.length && blocks.every((b, i) => w.parts[i].kind === b.kind);
+          if (!same) { view.innerHTML = ""; w.parts = []; }
+          blocks.forEach((b, i) => {
+            let part = w.parts[i];
+            if (b.kind === "graphics") {
+              if (!part) {
+                part = { kind: b.kind, el: document.createElement("canvas"), renderer: null };
+                view.appendChild(part.el);
+              }
+              const content = b.content;
+              part.content = content;
+              requestAnimationFrame(() => {
+                if (!part.renderer) {
+                  part.renderer = new SaplGraphicsRenderer(part.el);
+                  watchCanvas(part.el, part.renderer, () => part.content);
+                }
+                part.renderer.renderOutput(content);
+              });
+            } else if (b.kind === "ui") {
+              // The UI of a task (lib/task.spp): one container that stays, the
+              // renderer reuses its elements by key (focus survives).
+              if (!part) {
+                part = { kind: b.kind, el: document.createElement("div") };
+                view.appendChild(part.el);
+              }
+              try { const u = SaplUi.parseBlock(b.content); const sendFn = (field, value) => widgetSend(w, NB.eventLine("input", field, value)); if (window.ITasksUi && ITasksUi.isITasksUi(u.tree)) ITasksUi.render(part.el, u.tree, sendFn, u.layout); else SaplUi.render(part.el, u.tree, sendFn, u.layout); }
+              catch (e) { part.el.textContent = "unreadable task UI: " + e.message; }
+            } else if (b.kind === "form") {
+              const f = NB.parseForm(b.content);
+              const sig = f ? formShape(f) : "";
+              if (part && part.sig === sig && f) part.form.update(f);
+              else {
+                const el = document.createElement("div");
+                const form = f ? buildForm(f, "", widgetFormHandlers(w, f)) : null;
+                if (form) el.appendChild(form.box); else el.innerHTML = '<pre class="err">onleesbaar formulier</pre>';
+                if (part) view.replaceChild(el, part.el); else view.appendChild(el);
+                part = { kind: b.kind, el, sig, form };
+              }
+            } else {
+              const el = document.createElement("div");
+              renderBlocks(el, w.c, [b]);
+              if (part) view.replaceChild(el, part.el); else view.appendChild(el);
+              part = { kind: b.kind, el };
+            }
+            w.parts[i] = part;
+          });
+          w.frames++;
+        },
+        point(e) {
+          const g = w.parts.find((p) => p.kind === "graphics" && p.renderer && p.el.contains(e.target));
+          if (g) return g.renderer.getEventPoint(e);
+          const r = view.getBoundingClientRect();
+          return { x: ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1, y: 1 - ((e.clientY - r.top) / Math.max(1, r.height)) * 2 };
+        },
+      };
+      root.addEventListener("click", (e) => {
+        // A click in a form is input, not a Click for the model.
+        if (e.target.closest && e.target.closest(".nb-form, .top-ui, .itasks-ui")) return;
+        root.focus();
+        const p = w.point(e);
+        widgetSend(w, NB.eventLine("click", p.x.toFixed(4), p.y.toFixed(4)));
+      });
+      root.addEventListener("keydown", (e) => {
+        if (e.target !== root || e.metaKey || e.ctrlKey || e.altKey) return;
+        // When presenting, PageDown/PageUp (a clicker) always turn the slide.
+        if (present && (e.key === "PageDown" || e.key === "PageUp")) return;
+        if (e.key === "Tab" || e.key === "Shift") return;
+        e.preventDefault();
+        widgetSend(w, NB.eventLine("key", e.key));
+      });
+      w.foot = foot;
+      widgets.set(key, w);
+      if (info.ms > 0) widgetTick(w);
+      if (info.url) widgetConnect(w, info.url);
+      return w;
+    }
+
+    // A connected cell (D.connected): one WebSocket per widget, closed in
+    // widgetStop. A line from the server becomes an event `message`; the
+    // messages update returns (@@send) go to the socket. Messages from the
+    // server never drop out of the queue (otherwise the view would silently
+    // stay at an old state).
+    // When the connection drops (the server restarts, the network hiccups),
+    // the cell gets `disconnected` and the page tries again, after 1, 2,
+    // 4, ... at most 10 s; when that works, the cell gets `connected` again
+    // (and reads again). An attempt that fails gives no new
+    // `disconnected`.
+    function widgetConnect(w, url) {
+      let ws;
+      try { ws = new WebSocket(url); } catch (e) { w.foot.textContent = `connection to ${url} failed: ${e.message}`; w.foot.className = "nb-interactive-foot err"; return; }
+      w.sock = ws;
+      let opened = false;
+      ws.onopen = () => {
+        opened = true; w.retryMs = 0;
+        if (w.offline) { w.offline = null; w.foot.className = "nb-interactive-foot"; }
+        widgetSend(w, NB.eventLine("connected"), false, true);
+      };
+      ws.onmessage = (e) => widgetSend(w, NB.eventLine("message", String(e.data)), false, true);
+      ws.onclose = () => {
+        if (w.stopped) return;
+        // The message stays below the cell (widgetResult would otherwise write
+        // the round trip there).
+        w.retryMs = Math.min(10000, (w.retryMs || 500) * 2);
+        w.offline = `connection to ${url} lost; trying again in ${Math.round(w.retryMs / 1000)} s`;
+        if (opened) widgetSend(w, NB.eventLine("disconnected"), false, true);
+        w.foot.textContent = w.offline; w.foot.className = "nb-interactive-foot err";
+        clearTimeout(w.retry);
+        w.retry = setTimeout(() => { if (!w.stopped) widgetConnect(w, url); }, w.retryMs);
+      };
+    }
+
+    // A compute process (lib/compute.spp, server/rekenen/host.js): the message
+    // `bron` from a cell becomes the input of the last run (what the
+    // engine compiled), so the compute process gets the same definitions
+    // with the same names. A cell does not know its own notebook; the page does.
+    function widgetSocketSend(w, line) {
+      if (line === "bron") line = "bron " + String(currentGen ? currentGen.input : "").replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r");
+      if (w.sock && w.sock.readyState === 1) { w.sock.send(line); return; }
+      w.foot.textContent = "not connected: message not sent"; w.foot.className = "nb-interactive-foot err";
+    }
+
+    // A form in an interactive cell: a change becomes an event
+    // `input <field> <value>` (D.Input, lib/display.spp), with "" as the
+    // field for the whole value and for the constructor of a sum type.
+    function widgetFormHandlers(w, f) {
+      const fieldName = (k) => (k === null || !f.fields || !f.fields[k] ? "" : f.fields[k].name);
+      return {
+        edit: (k, type, raw) => widgetSend(w, NB.eventLine("input", fieldName(k), raw === true ? "True" : raw === false ? "False" : String(raw))),
+        switchCon: (con) => widgetSend(w, NB.eventLine("input", "", con)),
+        canSwitch: (con) => NB.canSwitch(f, con),
+      };
+    }
+
+    // The next tick `ms` after sending the previous one (not after the
+    // answer): so the period is `ms` as long as a round trip is shorter.
+    function widgetTick(w, sentAt) {
+      clearTimeout(w.timer);
+      const wait = sentAt === undefined ? w.ms : Math.max(0, w.ms - (performance.now() - sentAt));
+      w.timer = setTimeout(() => {
+        if (w.stopped) return;
+        widgetSend(w, NB.eventLine("tick", String(Math.round(performance.now() - w.t0))), true);
+      }, wait);
+    }
+
+    function widgetSend(w, ev, isTick, keep) {
+      if (w.stopped) return;
+      // A tick does not wait in the queue: the next comes after the answer.
+      if (w.busy || running) {
+        if (isTick) { setTimeout(() => widgetSend(w, ev, true), Math.max(10, w.ms)); return; }
+        // A new value for the same field replaces the old one in the queue
+        // (a slider gives many changes in a row).
+        const m = ev.match(/^input\t[^\t]*\t/);
+        if (m) w.queue = w.queue.filter((q) => !q.startsWith(m[0]));
+        if (w.queue.length < 20 || keep) w.queue.push(ev);
+        if (running && !w.busy) setTimeout(() => widgetFlush(w), 50);
+        return;
+      }
+      w.busy = true;
+      const t = performance.now();
+      call({ type: "NB_MSG", tok: w.tok, event: ev, engine: currentEngine }, TIMEOUT_MS).then((r) => {
+        w.busy = false;
+        widgetResult(w, r, performance.now() - t);
+      }, (err) => {
+        w.busy = false;
+        stopAllWidgets(err.message);
+        showBanner(err.message);
+      }).then(() => {
+        if (!w.stopped) { if (isTick && !w.errored) widgetTick(w, t); widgetFlush(w); }
+      });
+    }
+
+    function widgetFlush(w) {
+      if (w.stopped || w.busy || !w.queue.length) return;
+      widgetSend(w, w.queue.shift());
+    }
+
+    function widgetResult(w, r, ms) {
+      w.times.push(ms);
+      if (w.times.length > 50) w.times.shift();
+      if (!r.success) return widgetStop(w, r.error || "the event failed");
+      if (r.trapped) return stopAllWidgets("the engine stopped: run the cell again");
+      if (!SERVER && r.saved && r.saved.length) valuesStoreSoon(r.saved);
+      const p = NB.parseNbOutput(r.output);
+      if (p.stale.includes(w.tok)) return widgetStop(w, "expired: run the cell again");
+      const res = Object.values(p.cells)[0];
+      if (!res) return widgetStop(w, p.error || "no answer from the session");
+      // An error in update or view: the model stays, and the clock stands
+      // still until a later event (a click or key) succeeds.
+      if (res.error) { w.foot.textContent = "error: " + res.error; w.foot.className = "nb-interactive-foot err"; clearTimeout(w.timer); w.errored = true; return; }
+      if (w.errored) { w.errored = false; if (w.ms > 0) widgetTick(w); }
+      for (const s of p.sends || []) if (s.tok === w.tok) widgetSocketSend(w, s.line);
+      if (w.c.output && w.c.output.blocks && w.c.output.blocks[0] && NB.parseInteractive(w.c.output.blocks[0].content)?.tok === w.tok) w.c.output.blocks = res.blocks;
+      w.show(res.blocks.slice(1));
+      const avg = w.times.reduce((a, b) => a + b, 0) / w.times.length;
+      if (w.offline) {
+        w.foot.className = "nb-interactive-foot err";
+        w.foot.textContent = w.offline;
+      } else {
+        let suffix = "";
+        let cls = "nb-interactive-foot";
+        if (currentEngine === "auto") {
+          const isWasm = r.engine === "wasm" || (w.c.output && w.c.output.engine === "wasm");
+          if (isWasm) {
+            suffix = " · ⚡ Wasm";
+            cls = "nb-interactive-foot wasm";
+          } else if (r.hot) {
+            suffix = " · JMVM (hot → next run: ⚡ Wasm)";
+            cls = "nb-interactive-foot hot";
+          } else {
+            suffix = " · JMVM";
+          }
+        } else if (currentEngine === "r2w") {
+          suffix = " · ⚡ Wasm";
+          cls = "nb-interactive-foot wasm";
+        }
+        w.foot.className = cls;
+        w.foot.textContent = `${Math.round(avg)} ms/event${suffix}`;
+      }
+    }
+
+    function widgetStop(w, why) {
+      if (w.stopped) return;
+      w.stopped = true;
+      clearTimeout(w.timer);
+      clearTimeout(w.retry);
+      if (w.sock) { try { w.sock.close(); } catch (e) {} }
+      widgets.delete(w.key);
+      deadToks.set(w.key, why || "stopped: run the cell again");
+      if (why && w.foot) { w.foot.textContent = why; w.foot.className = "nb-interactive-foot note"; }
+    }
+
+    function stopAllWidgets(why) {
+      for (const x of [...widgets.values()]) widgetStop(x, why);
+      engineGen++;
+    }
+
+    // Widgets whose cell is gone or shows something else stop.
+    function sweepWidgets() {
+      for (const w of [...widgets.values()]) {
+        const o = w.c.output;
+        const tok = o && o.blocks && o.blocks[0] && o.blocks[0].kind === "interactive" ? (NB.parseInteractive(o.blocks[0].content) || {}).tok : null;
+        if (!cells.includes(w.c) || tok !== w.tok) widgetStop(w, null);
+      }
+    }
+
+    // ---- formulieren (D.form, D.slider, D.choice; lib/display.spp) -------
+    // A change becomes Sapl text in the definition the cell names
+    // (`D.form options` -> `options = Options 3 10 True`), and that cell runs
+    // again with what depends on it. So the value is in the notebook itself.
+    function formSignature(c, b) {
+      const f = NB.parseForm(b.content);
+      if (!f) return "";
+      return [NB.formBinding(c.source), formShape(f)].join("|");
+    }
+
+    // What must stay the same to give a form only new values.
+    function formShape(f) {
+      const shape = f.kind === "record" || f.kind === "sum" ? f.fields.map((x) => x.name + ":" + x.type).join(",") + "|" + f.con
+        : f.kind === "slider" ? [f.type, f.lo, f.hi].join(",") : f.kind === "choice" ? f.options.join("\t") : f.type;
+      return f.kind + "|" + shape;
+    }
+
+    function renderForm(out, c, b) {
+      const f = NB.parseForm(b.content);
+      if (!f) { const p = document.createElement("pre"); p.className = "err"; p.textContent = "onleesbaar formulier"; out.appendChild(p); return; }
+      const name = NB.formBinding(c.source);
+      const def = name ? NB.findDefinition(cells, name) : null;
+      const oldArgs = def && f.kind === "sum" ? NB.definitionArgs(cells[def.cell].source, name) || [] : [];
+      const form = buildForm(f, name, def ? {
+        edit: (k, type, raw) => formEdit(name, k, type, raw),
+        switchCon: (con) => formSwitch(name, f, con),
+        canSwitch: (con) => NB.switchLiteral(f, con, oldArgs) !== null,
+      } : null);
+      out.appendChild(form.box);
+      if (!def) {
+        const p = document.createElement("pre");
+        p.className = "note";
+        p.textContent = name ? `read only: no definition ${name} = ... in a code cell` : "read only: give the name of a definition as the last argument, e.g. x = 5 and D.slider 0 10 x";
+        out.appendChild(p);
+      }
+      out._form = { sig: formSignature(c, b), update: form.update };
+    }
+
+    // The form itself (an ordinary cell and an interactive cell). `h` is
+    // null (read only) or { edit(k, kind, value), switchCon(con),
+    // canSwitch(con) }; k is the field number, or null for the whole value.
+    function buildForm(f, name, h) {
+      const box = document.createElement("div");
+      box.className = "nb-form";
+      const inputs = [];   // per field: { set(value) }
+      const edit = (k, type) => h ? (raw) => h.edit(k, type, raw) : null;
+      if (f.kind === "record") {
+        const con = document.createElement("div");
+        con.className = "con";
+        con.textContent = (name ? name + " :: " : "") + f.con;
+        box.appendChild(con);
+        f.fields.forEach((fl, k) => inputs.push(addInput(box, fl.name, fl.type, fl.value, fieldExtra(fl), edit(k, fl.type))));
+      } else if (f.kind === "sum") {
+        // A sum type: first the constructor, then the fields of that constructor.
+        const lab = document.createElement("label");
+        lab.textContent = (name ? name + " :: " : "") + f.type;
+        box.appendChild(lab);
+        const sel = document.createElement("select");
+        sel.className = "con-choice";
+        for (const a of f.alts) {
+          const op = document.createElement("option");
+          op.value = a.con; op.textContent = a.con;
+          if (h && a.con !== f.con && !h.canSwitch(a.con)) { op.disabled = true; op.title = "no default value for a field"; }
+          sel.appendChild(op);
+        }
+        sel.value = f.con;
+        if (h) sel.addEventListener("change", () => h.switchCon(sel.value));
+        else sel.disabled = true;
+        box.appendChild(sel);
+        f.fields.forEach((fl, k) => inputs.push(addInput(box, fl.name, fl.type, fl.value, fieldExtra(fl), edit(k, fl.type))));
+      } else {
+        inputs.push(addInput(box, name || "", f.type, f.value, f, edit(null, f.type)));
+      }
+      return {
+        box,
+        update: (g) => {
+          const vals = g.kind === "record" || g.kind === "sum" ? g.fields.map((x) => x.value) : [g.value];
+          vals.forEach((v, k) => inputs[k] && inputs[k].set(v));
+        },
+      };
+    }
+
+    // A field of an enumeration type (kind con): a drop-down list.
+    function fieldExtra(fl) { return fl.type === "con" ? { kind: "choice", options: fl.opts } : null; }
+
+    // One input element; `extra` is the slider or choice form itself.
+    function addInput(box, label, type, value, extra, onChange) {
+      const lab = document.createElement("label");
+      lab.textContent = label;
+      box.appendChild(lab);
+      let input, set;
+      const ro = !onChange;
+      if (extra && extra.kind === "slider") {
+        const wrap = document.createElement("div");
+        wrap.className = "slider";
+        input = document.createElement("input");
+        input.type = "range";
+        input.min = extra.lo; input.max = extra.hi;
+        input.step = type === "int" ? "1" : String((parseFloat(extra.hi) - parseFloat(extra.lo)) / 100 || 0.01);
+        input.value = value;
+        const shown = document.createElement("span");
+        shown.textContent = value;
+        input.addEventListener("input", () => { shown.textContent = input.value; if (onChange) onChange(input.value); });
+        wrap.append(input, shown);
+        box.appendChild(wrap);
+        set = (v) => { if (document.activeElement !== input) input.value = v; if (document.activeElement !== input) shown.textContent = v; };
+      } else if (extra && extra.kind === "choice") {
+        input = document.createElement("select");
+        for (const o of extra.options) { const op = document.createElement("option"); op.value = o; op.textContent = o; input.appendChild(op); }
+        input.value = value;
+        input.addEventListener("change", () => onChange && onChange(input.value));
+        box.appendChild(input);
+        // Not while the field has the focus: in an interactive cell the answer
+        // to a tick that was already under way may still show the old value.
+        set = (v) => { if (document.activeElement !== input) input.value = v; };
+      } else if (type === "bool") {
+        input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = value === "True";
+        input.addEventListener("change", () => onChange && onChange(input.checked));
+        box.appendChild(input);
+        set = (v) => { if (document.activeElement !== input) input.checked = v === "True"; };
+      } else if (type === "int" || type === "float" || type === "str" || type === "char") {
+        input = document.createElement("input");
+        input.type = type === "int" || type === "float" ? "number" : "text";
+        if (type === "float") input.step = "any";
+        input.value = value;
+        input.addEventListener("change", () => onChange && onChange(input.value));
+        box.appendChild(input);
+        set = (v) => { if (document.activeElement !== input) input.value = v; };
+      } else {
+        // A field without a known type (a list, another record): show it.
+        const span = document.createElement("span");
+        span.className = "ro";
+        span.textContent = value;
+        box.appendChild(span);
+        return { set: (v) => { span.textContent = v; } };
+      }
+      if (ro) input.disabled = true;
+      input._bad = (bad) => input.classList.toggle("bad", bad);
+      return { set: (v) => { input.classList.remove("bad"); set(v); }, input };
+    }
+
+    let formRunQueued = null;
+
+    function formEdit(name, field, type, raw) {
+      const lit = type === "raw" ? raw : NB.saplLiteral(type, raw);
+      const def = NB.findDefinition(cells, name);
+      if (lit === null || !def) return;   // invalid input: do nothing (the field stays as it is)
+      const r = NB.rewriteDefinition(cells[def.cell].source, name, field, lit);
+      if (r.error) { showBanner(r.error); return; }
+      cells[def.cell].source = r.source;
+      const ta = document.querySelector(`.cell[data-index="${def.cell}"] textarea`);
+      if (ta) { ta.value = r.source; autoGrow(ta); }
+      save();
+      // If something is running already (a slider gives many changes in a
+      // row), then once afterwards, with the last value.
+      if (running) formRunQueued = def.cell;
+      else runCell(def.cell);
+    }
+
+    // Another constructor of a sum type: the whole definition becomes the
+    // new value (fields that are in both constructors stay).
+    function formSwitch(name, f, con) {
+      const def = NB.findDefinition(cells, name);
+      if (!def) return;
+      const lit = NB.switchLiteral(f, con, NB.definitionArgs(cells[def.cell].source, name) || []);
+      if (lit === null) return;
+      formEdit(name, null, "raw", lit);
+    }
+
+    function renderTable(content) {
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const t = document.createElement("table");
+      content.split("\n").forEach((line, r) => {
+        const tr = document.createElement("tr");
+        for (const cellText of line.split("\t")) {
+          const td = document.createElement(r === 0 ? "th" : "td");
+          td.textContent = cellText;
+          // Numbers right, text left.
+          if (r > 0 && !/^\s*-?\d+(\.\d+)?(e[+-]?\d+)?\s*$/i.test(cellText)) td.style.textAlign = "left";
+          tr.appendChild(td);
+        }
+        t.appendChild(tr);
+      });
+      wrap.appendChild(t);
+      return wrap;
+    }
+
+    // ---- editing --------------------------------------------------------
+    function autoGrow(ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + 2 + "px"; }
+
+    function onKey(e, ta, c) {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runAll(); return; }
+      if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); runCell(cells.indexOf(c)); return; }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = ta.selectionStart;
+        ta.value = ta.value.slice(0, s) + "  " + ta.value.slice(ta.selectionEnd);
+        ta.selectionStart = ta.selectionEnd = s + 2;
+        c.source = ta.value; save();
+      }
+    }
+
+    function focusCell(i) {
+      const ta = document.querySelector(`.cell[data-index="${i}"] textarea`);
+      if (ta) ta.focus();
+    }
+
+    function move(i, d) {
+      const j = i + d;
+      if (j < 0 || j >= cells.length) return;
+      [cells[i], cells[j]] = [cells[j], cells[i]];
+      save(); renderAll();
+    }
+
+    function addCell(kind) {
+      cells.push({ kind, source: "", output: null, editing: kind === "markdown" });
+      save(); renderAll(); focusCell(cells.length - 1);
+    }
+
+    // ---- files ----------------------------------------------------------
+    function load(text, name, autoRun) {
+      notebookGen++;
+      pendingRunAll = !!autoRun;
+      formRunQueued = null;
+      lastAuto = null;
+      currentGen = null;
+      stopAllWidgets(null);
+      cells = NB.parseNotebook(text).map((c) => ({ ...c, output: null }));
+      settings = NB.parseSettings(text);
+      el("sel-order").value = settings.order;
+      el("chk-values").checked = settings.values !== false;
+      el("chk-hide-code").checked = !!settings.hideCode;
+      document.body.classList.toggle("hide-code", !!settings.hideCode);
+      applyStyle();
+      // engine= from the notebook, unless ?engine= is in the address bar
+      if (!SERVER && !new URLSearchParams(location.search).get("engine")) {
+        const eng = settings.engine || "jmvm";
+        if (eng !== currentEngine) {
+          currentEngine = eng;
+          if (el("sel-engine")) el("sel-engine").value = eng;
+          if (!autoRun && warmed && worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+        }
+      }
+      fileName = name || "notebook.spp";
+      save(); renderAll(); hideBanner();
+      loaded = true;
+      if (!(autoRun && ready && !running)) warmWhenReady();
+      if (!presentStarted) {
+        presentStarted = true;
+        // ?presenteer=1: present at once, with #dia=n on that slide.
+        if (new URLSearchParams(location.search).get("presenteer") === "1") {
+          const m = location.hash.match(/dia=(\d+)/);
+          setPresent(true, m ? Number(m[1]) - 1 : 0);
+        }
+      }
+      maybeAutoRun();
+    }
+
+    // ---- presentation mode -----------------------------------------------
+    // The same cells and the same session, only another view: the cells
+    // of one slide, larger, without the button bar. Code is hidden until you
+    // show it per slide (C); editing and running then work as always.
+    let present = false, slide = 0, presentCode = false, presentStarted = false;
+
+    function slideOf(i) {
+      const st = NB.slideStarts(cells);
+      let k = 0;
+      st.forEach((s, j) => { if (s <= i) k = j; });
+      return k;
+    }
+
+    // The cell where you are in the notebook: the one with the focus,
+    // otherwise the first one at the top of the screen.
+    function currentCellIndex() {
+      const rows = [...document.querySelectorAll("#cells .cell")];
+      const f = rows.find((r) => r.classList.contains("focus"));
+      if (f) return Number(f.dataset.index);
+      const top = document.querySelector("header").getBoundingClientRect().bottom;
+      const r = rows.find((x) => x.getBoundingClientRect().bottom > top + 8);
+      return r ? Number(r.dataset.index) : 0;
+    }
+
+    // A style sheet of its own (`stijl=path.css` in the settings, the path
+    // from websapl/) and the banner (`//%% [banner] ...`); see NB.parseSettings.
+    function applyStyle() {
+      let link = document.getElementById("nb-style");
+      if (settings.style) {
+        if (!link) { link = document.createElement("link"); link.rel = "stylesheet"; link.id = "nb-style"; document.head.appendChild(link); }
+        if (link.getAttribute("href") !== settings.style) link.setAttribute("href", settings.style);
+      } else if (link) link.remove();
+      document.body.classList.toggle("has-banner", !!settings.banner);
+    }
+
+    function applySlides() {
+      if (!present) return;
+      const st = NB.slideStarts(cells);
+      slide = Math.max(0, Math.min(slide, st.length - 1));
+      const a = st[slide], b = slide + 1 < st.length ? st[slide + 1] : cells.length;
+      document.querySelectorAll("#cells .cell").forEach((row) => {
+        const i = Number(row.dataset.index);
+        row.classList.toggle("off-slide", i < a || i >= b);
+      });
+      el("present-count").textContent = `${slide + 1} / ${st.length}`;
+      document.body.classList.toggle("first-slide", slide === 0);
+      if (settings.banner) {
+        const parts = settings.banner.split("|").map((x) => x.trim().replace(/\{dia\}/g, slide + 1).replace(/\{n\}/g, st.length));
+        while (parts.length < 3) parts.push("");
+        const sp = el("present-banner").children;
+        for (let k = 0; k < 3; k++) sp[k].textContent = parts[k];
+      }
+      document.body.classList.toggle("hide-code", !presentCode);
+      el("btn-present-code").classList.toggle("on", presentCode);
+      if (presentCode) document.querySelectorAll("#cells .cell:not(.off-slide) textarea").forEach(autoGrow);
+      history.replaceState(null, "", location.pathname + location.search + "#dia=" + (slide + 1));
+      redrawVisible();
+    }
+
+    // Draw a picture again at its current size when that changes: it was
+    // drawn before the canvas had its size, while its slide was hidden, or
+    // in the smaller notebook view. A hidden canvas (width 0) stays as it
+    // is.
+    function watchCanvas(cv, r, content) {
+      cv._redraw = () => {
+        if (!cv.getBoundingClientRect().width) return;
+        r.setupHighDPI();
+        r.renderOutput(content());
+      };
+      if (window.ResizeObserver) new ResizeObserver(() => cv._redraw()).observe(cv);
+    }
+
+    function redrawVisible() {
+      requestAnimationFrame(() => document.querySelectorAll("#cells .cell:not(.off-slide) canvas").forEach((cv) => cv._redraw && cv._redraw()));
+    }
+
+    function setPresent(on, at) {
+      present = on;
+      document.body.classList.toggle("present", on);
+      if (on) {
+        slide = at != null ? at : slideOf(currentCellIndex());
+        presentCode = false;
+        applySlides();
+        scrollTo(0, 0);
+        return;
+      }
+      const first = NB.slideStarts(cells)[slide] || 0;
+      document.querySelectorAll("#cells .cell.off-slide").forEach((r) => r.classList.remove("off-slide"));
+      document.body.classList.toggle("hide-code", !!settings.hideCode);
+      document.querySelectorAll("#cells textarea").forEach(autoGrow);
+      history.replaceState(null, "", location.pathname + location.search);
+      redrawVisible();
+      const row = document.querySelector(`.cell[data-index="${first}"]`);
+      if (row) { row.scrollIntoView({ block: "start" }); scrollBy(0, -(document.querySelector("header").offsetHeight + 12)); }
+    }
+
+    function goSlide(k) {
+      const n = NB.slideStarts(cells).length;
+      if (k < 0 || k >= n || k === slide) return;
+      slide = k;
+      applySlides();
+      scrollTo(0, 0);
+    }
+
+    function toggleTheme() {
+      const t = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", t);
+      try { localStorage.setItem("websapl_theme", t); } catch (_) {}
+    }
+
+    function toggleFullscreen() {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+    }
+
+    // Keys. Whoever types (a code cell, a form field) or works an
+    // interactive cell with the focus keeps their keys: then nothing turns
+    // the slide, except PageDown/PageUp (a clicker) in an
+    // interactive cell.
+    document.addEventListener("keydown", (e) => {
+      const t = e.target;
+      const typing = t && t.closest && t.closest("textarea, input, select, [contenteditable]");
+      const clicker = e.key === "PageDown" || e.key === "PageUp";
+      const busy = typing || (t && t.closest && t.closest(".nb-interactive") && !(present && clicker));
+      const mods = e.metaKey || e.ctrlKey || e.altKey;
+      if (!present) {
+        if (!busy && !mods && (e.key === "p" || e.key === "P")) { e.preventDefault(); setPresent(true); }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (busy) { t.blur(); return; }
+        setPresent(false);
+        return;
+      }
+      if (busy || mods) return;
+      const st = NB.slideStarts(cells);
+      const acts = {
+        PageDown: () => goSlide(slide + 1), ArrowRight: () => goSlide(slide + 1),
+        PageUp: () => goSlide(slide - 1), ArrowLeft: () => goSlide(slide - 1),
+        " ": () => goSlide(slide + (e.shiftKey ? -1 : 1)),
+        Home: () => goSlide(0), End: () => goSlide(st.length - 1),
+        c: () => { presentCode = !presentCode; applySlides(); },
+        t: toggleTheme, f: toggleFullscreen,
+      };
+      const act = acts[e.key.length === 1 && e.key !== " " ? e.key.toLowerCase() : e.key];
+      if (act) { e.preventDefault(); act(); }
+    });
+
+    function save() {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify({ fileName, text: NB.serializeNotebook(cells, settings) })); } catch (_) {}
+    }
+
+    async function saveToServer() {
+      let target = fileName.includes("/") ? fileName : null;
+      if (!target) {
+        target = prompt("Save as (path in the repository):", "notebooks/" + fileName);
+        if (!target) return;
+        fileName = target;
+        el("nb-name").textContent = fileName;
+      }
+      const res = await fetch("/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target, content: NB.serializeNotebook(cells, settings) }) });
+      setStatus(res.ok ? "saved: " + target : "save failed");
+      save();
+    }
+
+    function download() {
+      if (SERVER) return saveToServer();
+      const blob = new Blob([NB.serializeNotebook(cells, settings)], { type: "text/plain" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    async function loadExample(path, autoRun) {
+      if (SERVER) {
+        const res = await fetch("/api/file?path=" + encodeURIComponent(path));
+        if (!res.ok) return showBanner("Notebook not found: " + path);
+        return load((await res.json()).content, path, autoRun);
+      }
+      const res = await fetch(path + "?v=" + Date.now());
+      if (!res.ok) return showBanner("Example not found: " + path);
+      load(await res.text(), path.split("/").pop(), autoRun);
+    }
+
+    // Workbench: all notebooks under notebooks/ in the drop-down list.
+    async function listServerNotebooks() {
+      try {
+        const r = await (await fetch("/api/notebook/list")).json();
+        const sel = el("sel-example");
+        sel.innerHTML = '<option value="">Open notebook…</option>';
+        for (const p of r.notebooks) {
+          const o = document.createElement("option");
+          o.value = p; o.textContent = p.replace(/^notebooks\//, "");
+          sel.appendChild(o);
+        }
+      } catch (_) {}
+    }
+
+    function setStatus(t) {
+      const s = t;
+      el("status").textContent = s;
+      el("present-status").textContent = s;
+    }
+    function showBanner(t) { el("banner").textContent = t; el("banner").hidden = false; }
+    function hideBanner() { el("banner").hidden = true; }
+
+    el("btn-run").addEventListener("click", runAll);
+    el("btn-present").addEventListener("click", () => setPresent(true));
+    el("btn-present-prev").addEventListener("click", () => goSlide(slide - 1));
+    el("btn-present-next").addEventListener("click", () => goSlide(slide + 1));
+    el("btn-present-code").addEventListener("click", () => { presentCode = !presentCode; applySlides(); });
+    el("btn-present-run").addEventListener("click", runAll);
+    el("btn-present-theme").addEventListener("click", toggleTheme);
+    el("btn-present-full").addEventListener("click", toggleFullscreen);
+    el("btn-present-exit").addEventListener("click", () => setPresent(false));
+    if (el("sel-engine")) {
+      if (SERVER) el("sel-engine").style.display = "none";
+      else {
+        el("sel-engine").value = currentEngine;
+        el("sel-engine").addEventListener("change", (e) => {
+          const hadRun = running || cells.some((c) => c.output);
+          currentEngine = ENGINES.includes(e.target.value) ? e.target.value : "jmvm";
+          // saved in the notebook (engine=wasm|auto), like the order
+          if (currentEngine === "jmvm") delete settings.engine; else settings.engine = currentEngine;
+          save();
+          const u = new URL(location.href);
+          if (currentEngine === "jmvm") u.searchParams.delete("engine");
+          else u.searchParams.set("engine", currentEngine);
+          history.replaceState(null, "", u.pathname + u.search + u.hash);
+          stopAllWidgets("engine changed: run the cell again");
+          for (const c of cells) if (c.output) c.stale = true;
+          renderOutputs();
+          if (hadRun) {
+            if (running) {
+              notebookGen++;
+              formRunQueued = null;
+              currentGen = null;
+              pendingRunAll = true;
+              setStatus("running…");
+            } else if (ready) {
+              runAll();
+            } else {
+              pendingRunAll = true;
+            }
+          } else {
+            if (worker && ready) worker.postMessage({ type: "NB_WARM", engine: currentEngine });
+            setStatus("engine changed: run again");
+          }
+        });
+      }
+    }
+    el("sel-order").addEventListener("change", (e) => {
+      settings.order = e.target.value;
+      save();
+      setStatus("order changed: run again");
+    });
+    el("chk-values").addEventListener("change", (e) => {
+      settings.values = e.target.checked;
+      save();
+    });
+    el("chk-hide-code").addEventListener("change", (e) => {
+      if (e.target.checked) settings.hideCode = true; else delete settings.hideCode;
+      document.body.classList.toggle("hide-code", !!settings.hideCode);
+      if (!settings.hideCode) document.querySelectorAll("#cells textarea").forEach(autoGrow);
+      save();
+    });
+    el("btn-add-code").addEventListener("click", () => addCell("code"));
+    el("btn-add-md").addEventListener("click", () => addCell("markdown"));
+    el("btn-add-lc").addEventListener("click", () => addCell("lc"));
+    if (SERVER) el("btn-add-lc").hidden = false;   // lc_repl runs natively there
+    el("btn-add-hs").addEventListener("click", () => addCell("hs"));
+    el("btn-add-type").addEventListener("click", () => addCell("type"));
+    el("btn-save").addEventListener("click", download);
+    function clearUrlEngine() {
+      if (SERVER) return;
+      const u = new URL(location.href);
+      if (!u.searchParams.has("engine")) return;
+      u.searchParams.delete("engine");
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    }
+    el("sel-example").addEventListener("change", (e) => { if (e.target.value) { clearUrlEngine(); loadExample(e.target.value, true); } e.target.value = ""; });
+    el("file-open").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (f) { clearUrlEngine(); load(await f.text(), f.name); }
+      e.target.value = "";
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runAll(); } });
+
+    if (SERVER) {
+      listServerNotebooks();
+      el("btn-save").title = "Save in the repository";
+      const back = document.querySelector(".brand a");
+      back.href = "/"; back.textContent = "Workbench ›";
+    }
+
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(STORE_KEY) || "null"); } catch (_) {}
+    // ?nb=path: open that notebook (e.g. notebook.html?nb=notebooks/examples_en.spp).
+    const nbParam = new URLSearchParams(location.search).get("nb");
+    const appParam = new URLSearchParams(location.search).get("app") === "1";
+    if (appParam) document.body.classList.add("appmode");
+    const backAppBtn = el("appmode-back");
+    if (backAppBtn) {
+      backAppBtn.addEventListener("click", () => {
+        document.body.classList.toggle("appmode");
+        window.dispatchEvent(new Event("resize"));
+      });
+    }
+    if (nbParam) loadExample(nbParam);
+    else if (stored && stored.text) load(stored.text, stored.fileName);
+    else loadExample("notebooks/examples_en.spp");
+    startWorker();
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+// Stage-1 stdin-only bootstrap entrypoint for the Toolchain v2 core compiler.
+// Compiled by legacy preprocess/driver.jmvm + saplcomp.jmvm (no sysArg/main).
+import "toolchain/common/text.spp" as T
+import "toolchain/compiler/core_lib.spp" as CL
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+start =
+  let !inPath = readLine,
+      !outPath = readLine,
+      !targetStr = readLine,
+      !flagsStr = readLine,
+      !extDefsLine = readLine,
+      !extTypedefsLine = readLine,
+      !extCafsLine = readLine in
+  CL.runCore inPath outPath targetStr flagsStr extDefsLine extTypedefsLine extCafsLine <#>
+  printString "core: wrote " <#> printString outPath <#> printString "\n"

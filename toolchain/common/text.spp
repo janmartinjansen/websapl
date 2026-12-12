@@ -1,0 +1,180 @@
+// Text, byte-buffer, mangling, escaping, and LEB128 helpers for Toolchain v2.
+// Self-contained (imports only TcContainers) and 32-bit literal safe.
+module TcText
+
+import "toolchain/common/containers.spp" as C
+
+::list = Nil | Cons !x xs
+
+// == Character classification ================================================
+
+isDigit !c = (c >= '0') /\ (c <= '9')
+isUpper !c = (c >= 'A') /\ (c <= 'Z')
+isLower !c = (c >= 'a') /\ (c <= 'z')
+isAlpha !c = isUpper c \/ isLower c \/ eqnum c '_'
+isIdentStart !c = isAlpha c
+isIdentChar !c = isAlpha c \/ isDigit c
+isSpace !c = eqnum c 32 \/ eqnum c 9 \/ eqnum c 13 \/ eqnum c 10
+
+hexDigit !d = if (d < 10) (48 + d) (87 + d)
+
+// == Char-list operations ====================================================
+
+charsEq a b = C.charsEq a b
+charsCmp a b = C.charsCmp a b
+
+charsStartsWith Nil _ = True
+charsStartsWith (Cons _ _) Nil = False
+charsStartsWith (Cons p ps) (Cons c cs) = if (eqnum p c) (charsStartsWith ps cs) False
+
+charsEndsWith suf cs = charsStartsWith (C.reverse suf) (C.reverse cs)
+
+charsHas !ch Nil = False
+charsHas !ch (Cons c cs) = if (eqnum c ch) True (charsHas ch cs)
+
+charsTakeUntil !stop Nil = Nil
+charsTakeUntil !stop (Cons c cs) = if (eqnum c stop) Nil (Cons c (charsTakeUntil stop cs))
+
+charsDropUntil !stop Nil = Nil
+charsDropUntil !stop (Cons c cs) = if (eqnum c stop) cs (charsDropUntil stop cs)
+
+charsSplit !sep cs = charsSplitAcc sep cs Nil
+charsSplitAcc !sep Nil acc = Cons (C.reverse acc) Nil
+charsSplitAcc !sep (Cons c cs) acc =
+  if (eqnum c sep)
+    (Cons (C.reverse acc) (charsSplitAcc sep cs Nil))
+    (charsSplitAcc sep cs (Cons c acc))
+
+charsJoin sep Nil = Nil
+charsJoin sep (Cons x xs) = charsJoinRest sep x xs
+charsJoinRest sep x Nil = x
+charsJoinRest sep x (Cons y ys) = C.append x (C.append sep (charsJoinRest sep y ys))
+
+charsTrimStart Nil = Nil
+charsTrimStart (Cons c cs) = if (isSpace c) (charsTrimStart cs) (Cons c cs)
+
+charsTrimEnd cs = C.reverse (charsTrimStart (C.reverse cs))
+charsTrim cs = charsTrimEnd (charsTrimStart cs)
+
+// == Packed-string operations ================================================
+
+emptyStr = strcreate 0
+
+strEq a b = eqnum (strcmp a b) 0
+
+strStartsWith pre s =
+  let !np = strlen pre, !ns = strlen s in
+  if (np > ns) False (eqnum (strcmp (strslice s 0 np) pre) 0)
+
+strEndsWith suf s =
+  let !nk = strlen suf, !ns = strlen s in
+  if (nk > ns) False (eqnum (strcmp (strslice s (ns - nk) ns) suf) 0)
+
+strToChars s = strToCharsAt s 0 (strlen s)
+strToCharsAt s !i !n = if (i >= n) Nil (Cons (strat i s) (strToCharsAt s (i + 1) n))
+
+charsToStr cs = fillChars cs 0 (strcreate (C.length cs))
+fillChars Nil !i !buf = buf
+fillChars (Cons c cs) !i !buf = fillChars cs (i + 1) (update c i buf)
+
+// O(n log n) pairwise concatenation of packed strings.
+strConcat Nil = emptyStr
+strConcat (Cons s Nil) = s
+strConcat xs = strConcat (pairUp xs)
+pairUp Nil = Nil
+pairUp (Cons a Nil) = Cons a Nil
+pairUp (Cons a (Cons b rest)) = Cons (strappend a b) (pairUp rest)
+
+strJoin sep Nil = emptyStr
+strJoin sep (Cons x xs) = strConcat (Cons x (prependAll sep xs))
+prependAll sep Nil = Nil
+prependAll sep (Cons y ys) = Cons sep (Cons y (prependAll sep ys))
+
+// == Integer <-> text conversion =============================================
+
+intToChars !n = if (n < 0) (Cons '-' (posIntChars (0 - n) Nil)) (if (eqnum n 0) (Cons '0' Nil) (posIntChars n Nil))
+posIntChars !n acc = if (eqnum n 0) acc (posIntChars (n / 10) (Cons (48 + (n % 10)) acc))
+
+intToStr !n = charsToStr (intToChars n)
+
+parseIntChars Nil = 0
+parseIntChars (Cons c cs) = if (eqnum c '-') (0 - parseDigits cs 0) (parseDigits (Cons c cs) 0)
+parseDigits Nil !acc = acc
+parseDigits (Cons c cs) !acc = if (isDigit c) (parseDigits cs (acc * 10 + (c - 48))) acc
+
+parseIntStr s = parseIntChars (strToChars s)
+
+// == Identifier mangling & C string escaping =================================
+
+isMangleSafe !c = isUpper c \/ isLower c \/ isDigit c \/ eqnum c '_'
+
+mangleIdent Nil = Nil
+mangleIdent (Cons c cs) =
+  if (isMangleSafe c)
+    (Cons c (mangleIdent cs))
+    (let !n = ord c in Cons '_' (Cons (hexDigit (n / 16)) (Cons (hexDigit (n % 16)) (mangleIdent cs))))
+
+escapeCString Nil = Nil
+escapeCString (Cons c cs) = escapeCChar (ord c) c (escapeCString cs)
+
+escapeCChar !n !c rest
+  | eqnum n 10 = Cons 92 (Cons 'n' rest)
+  | eqnum n 9  = Cons 92 (Cons 't' rest)
+  | eqnum n 92 = Cons 92 (Cons 92 rest)
+  | eqnum n 34 = Cons 92 (Cons 34 rest)
+  | eqnum n 39 = Cons 92 (Cons 39 rest)
+  | otherwise  = Cons c rest
+
+// == Chunk-list string builder (Buf) =========================================
+
+::Buf = Buf !revChunks
+
+bufEmpty = Buf Nil
+
+bufAdd s (Buf xs) = if (eqnum (strlen s) 0) (Buf xs) (Buf (Cons s xs))
+
+bufAddChars cs b = bufAdd (charsToStr cs) b
+
+bufAddInt !n b = bufAdd (intToStr n) b
+
+bufAddLine s (Buf xs) = Buf (Cons "\n" (Cons s xs))
+
+bufJoin sep Nil b = b
+bufJoin sep (Cons x xs) b = bufJoinRest sep xs (bufAdd x b)
+bufJoinRest sep Nil b = b
+bufJoinRest sep (Cons y ys) b = bufJoinRest sep ys (bufAdd y (bufAdd sep b))
+
+bufAppend (Buf a) (Buf b) = Buf (C.append b a)
+
+bufFinish (Buf xs) = strConcat (C.reverse xs)
+
+// == LEB128 encoders (32-bit literal safe) ===================================
+
+modPos !v !m = let !r = v % m in if (r < 0) (r + m) r
+
+uLeb128 !v = if (v < 128) (Cons v Nil) (Cons ((v % 128) + 128) (uLeb128 (v / 128)))
+
+uLeb128Rev !v acc = if (v < 128) (Cons v acc) (uLeb128Rev (v / 128) (Cons ((v % 128) + 128) acc))
+
+sLeb128 !v =
+  let !b = modPos v 128, !rest = (v - b) / 128 in
+  if (eqnum rest 0 /\ b < 64)
+    (Cons b Nil)
+    (if (eqnum rest (0 - 1) /\ b >= 64)
+      (Cons b Nil)
+      (Cons (b + 128) (sLeb128 rest)))
+
+sLeb128Rev !v acc =
+  let !b = modPos v 128, !rest = (v - b) / 128 in
+  if (eqnum rest 0 /\ b < 64)
+    (Cons b acc)
+    (if (eqnum rest (0 - 1) /\ b >= 64)
+      (Cons b acc)
+      (sLeb128Rev rest (Cons (b + 128) acc)))
+
+// == Byte-buffer builder (reversed chunks of byte lists -> packed bytes) =====
+
+bytesFromList bs = charsToStr bs
+
+bytesLength (Cons b rest) = C.length b + bytesLength rest
+bytesLength Nil = 0

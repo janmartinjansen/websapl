@@ -1,0 +1,1702 @@
+// Recursive-descent Sapl+ parser, pattern/section/comprehension/record
+// desugarer, name resolver, and ==/!= call-site tagger for Toolchain v2.
+module TcSppParse
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_lex.spp" as L
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+isUpperStart Nil = False
+isUpperStart (Cons c _) = T.isUpper c
+
+isBoolLit n = T.charsEq n ['True'] \/ T.charsEq n ['False']
+
+// == Built-in & user operator tables =========================================
+
+::UserOpDecl = UserOpDecl !sym !prio !rightAssoc
+
+uodSym (UserOpDecl s _ _) = s
+uodPrio (UserOpDecl _ p _) = p
+uodRight (UserOpDecl _ _ r) = r
+
+opTable =:
+  C.cmFromList
+    (Cons (['*'], 20) (Cons (['%'], 20) (Cons (['/'], 20)
+    (Cons (['+'], 10) (Cons (['-'], 10)
+    (Cons (['<'], 4)  (Cons (['<='], 4) (Cons (['>'], 4) (Cons (['>='], 4)
+    (Cons (['=='], 3) (Cons (['!='], 3)
+    (Cons (A.slashBackslash, 1) (Cons (A.backslashSlash, 1) (Cons (['<#>'], 0) Nil))))))))))))))
+
+userOpPrio = 10
+consExprPrio = 7
+
+splitWords cs = splitWordsFrom (dropWs cs)
+dropWs (Cons c cs) = if (T.isSpace c) (dropWs cs) (Cons c cs)
+dropWs Nil = Nil
+
+splitWordsFrom Nil = Nil
+splitWordsFrom cs =
+  let !(w, rest) = takeWord Nil cs in
+  Cons w (splitWords rest)
+
+takeWord acc Nil = (C.reverse acc, Nil)
+takeWord acc (Cons c rest) =
+  if (T.isSpace c) (C.reverse acc, rest) (takeWord (Cons c acc) rest)
+
+startsWithOpDecl l =
+  case (splitWords l)
+    (Cons w _ -> T.charsEq w ['#operator'])
+    (Nil      -> False)
+
+extractOperatorDecls Nil = Nil
+extractOperatorDecls (Cons l rest) =
+  if (startsWithOpDecl l)
+    (Cons (parseOpDeclWords (splitWords l)) (extractOperatorDecls rest))
+    (extractOperatorDecls rest)
+
+parseOpDeclWords (Cons _ (Cons assoc (Cons prioW (Cons sym _)))) =
+  UserOpDecl sym (2000 - T.parseIntChars prioW) (T.charsEq assoc ['r'])
+parseOpDeclWords _ = error "#operator: expected '#operator <l|r> <priority> <symbol>'\n"
+
+resolveUserOpTokens Nil toks = toks
+resolveUserOpTokens userOps toks =
+  let opMap = C.cmFromList (C.map (\d -> (uodSym d, d)) userOps) in
+  C.map (resolveUserOpTok opMap) toks
+
+resolveUserOpTok opMap (L.TOp o) =
+  if (C.cmHas o opTable)
+    (L.TOp o)
+    (case (C.cmGet o opMap)
+      (C.Some (UserOpDecl s p r) -> L.TUserOp s p r)
+      (C.None -> L.TOp o))
+resolveUserOpTok _ t = t
+
+// == Plain .cfp case-field compatibility mode ===============================
+
+cfpReadSym = ['#cfp']
+cfpReadDecl =: UserOpDecl cfpReadSym 0 False
+
+hasCfpDecl Nil = False
+hasCfpDecl (Cons (UserOpDecl s _ _) rest) =
+  if (T.charsEq s cfpReadSym) True (hasCfpDecl rest)
+
+markCfpFields Nil = Nil
+markCfpFields (Cons L.TLParen rest) = Cons L.TLParen (markCfpBranch rest)
+markCfpFields (Cons t rest) = Cons t (markCfpFields rest)
+
+markCfpBranch Nil = Nil
+markCfpBranch (Cons (L.TIdent con) rest) =
+  if (onlyIdentsToArrow rest)
+    (Cons (L.TIdent con) (markCfpFieldIdents rest))
+    (markCfpFields (Cons (L.TIdent con) rest))
+markCfpBranch toks = markCfpFields toks
+
+onlyIdentsToArrow (Cons (L.TIdent _) rest) = onlyIdentsToArrow rest
+onlyIdentsToArrow (Cons L.TArrow _) = True
+onlyIdentsToArrow _ = False
+
+markCfpFieldIdents (Cons (L.TIdent v) rest) =
+  Cons (L.TIdent (if (isUpperStart v) (Cons '%' v) v)) (markCfpFieldIdents rest)
+markCfpFieldIdents toks = markCfpFields toks
+
+// == Tokens as binary operators ==============================================
+
+isBinOpTok (L.TOp o) = C.cmHas o opTable \/ T.charsEq o [':'] \/ isUserOpLex o
+isBinOpTok (L.TUserOp _ _ _) = True
+isBinOpTok _ = False
+
+// Any TOp except reserved non-binary tokens (=, !, :, ->, etc. already separated,
+// leaving standalone ':' as cons and unknown operators as default left-assoc 10).
+isUserOpLex _ = True
+
+tokOpName (L.TOp o) = o
+tokOpName (L.TUserOp s _ _) = s
+tokOpName _ = error "internal: tokOpName on non-operator\n"
+
+opPrioTok (L.TUserOp _ p _) = p
+opPrioTok (L.TOp o) =
+  if (T.charsEq o [':']) consExprPrio (C.cmGetOr o userOpPrio opTable)
+opPrioTok _ = 0 - 1
+
+opIsRightTok (L.TUserOp _ _ r) = r
+opIsRightTok (L.TOp o) = T.charsEq o [':'] \/ T.charsEq o ['<#>']
+opIsRightTok _ = False
+
+mkBinNode (L.TUserOp sym _ _) l r = A.SApp sym (Cons l (Cons r Nil))
+mkBinNode (L.TOp o) l r
+  | T.charsEq o [':']      = A.SCt A.consConName (Cons l (Cons r Nil))
+  | T.charsEq o A.eqOp     = A.SEq False 0 l r
+  | T.charsEq o A.neqOp    = A.SEq True 0 l r
+  | C.cmHas o opTable      = A.SPrim o (Cons l (Cons r Nil))
+  | otherwise              = A.SApp o (Cons l (Cons r Nil))
+mkBinNode _ _ _ = error "internal: mkBinNode on non-operator\n"
+
+// == F-strings & tuple helpers ===============================================
+
+tupleConName !k = C.append ['__Tuple'] (T.intToChars k)
+
+fstrSegExpr (L.FLitSeg cs) = A.SStr cs
+fstrSegExpr (L.FExprSeg cs) =
+  let !(e, rest) = parseExpr (L.tokenize cs) in
+  case rest
+    (Nil -> A.SApp ['__fstrShow'] (Cons (postParse e) Nil))
+    (_   -> error "parseExpr: unexpected trailing tokens inside f-string {...}\n")
+
+buildFStrExpr Nil = A.SStr Nil
+buildFStrExpr (Cons seg Nil) = fstrSegExpr seg
+buildFStrExpr (Cons seg rest) =
+  A.SApp ['strcat'] (Cons (fstrSegExpr seg) (Cons (buildFStrExpr rest) Nil))
+
+// == Expressions, atoms, sections, tuples ====================================
+
+isAtomicExpr (A.SVar _) = True
+isAtomicExpr (A.SNum _) = True
+isAtomicExpr (A.SChar _) = True
+isAtomicExpr (A.SBool _) = True
+isAtomicExpr (A.SFloatLit _) = True
+isAtomicExpr (A.SStr _) = True
+isAtomicExpr _ = False
+
+isZeroArgApp (A.SApp _ Nil) = True
+isZeroArgApp _ = False
+
+wrapSectionOp t inner =
+  if (case t (L.TUserOp _ _ _ -> True) (_ -> False))
+    (A.SVar (tokOpName t))
+    (A.SLambda (Cons ['__s1'] (Cons ['__s2'] Nil)) inner)
+
+finishOpValue L.TRParen t (Cons _ rest2) =
+  (wrapSectionOp t (mkBinNode t (A.SVar ['__s1']) (A.SVar ['__s2'])), rest2)
+finishOpValue _ t toks =
+  if (T.charsEq (tokOpName t) ['-'])
+    (error "parseExpr: (- e) is not a valid section; write (\\x -> x - e) or (0 - e)\n")
+    (let !(rhs, rest2) = parseExpr toks in
+     case rest2
+       (Cons L.TRParen rest3 ->
+         if (isAtomicExpr rhs)
+           (A.SLambda (Cons ['__s1'] Nil) (mkBinNode t (A.SVar ['__s1']) rhs), rest3)
+           (A.SLet (Cons (A.SLetBinding ['__se'] False rhs) Nil)
+              (A.SLambda (Cons ['__s1'] Nil) (mkBinNode t (A.SVar ['__s1']) (A.SVar ['__se']))), rest3))
+       (_ -> error "parseExpr: missing ) after operator or right section\n"))
+
+parseParenExpr (Cons t rest)
+  | case t (L.TRParen -> True) (_ -> False) = error "parseExpr: empty ()\n"
+  | isBinOpTok t =
+    case rest
+      (Cons r rest2 -> finishOpValue r t (Cons r rest2))
+      (Nil -> error "parseExpr: unexpected EOF in operator value\n")
+  | otherwise =
+    let !(e1, rest1) = parseExprOrSection (Cons t rest) in
+    case rest1
+      (Cons L.TRParen rest2 -> (e1, rest2))
+      (Cons L.TComma rest2 -> parseTupleTail (Cons e1 Nil) rest2)
+      (_ -> error "parseExpr: missing ) in parenthesized expression\n")
+parseParenExpr Nil = error "parseExpr: unexpected EOF after (\n"
+
+parseTupleTail acc toks =
+  let !(e, rest) = parseExpr toks,
+      acc2 = Cons e acc in
+  case rest
+    (Cons L.TComma rest2 -> parseTupleTail acc2 rest2)
+    (Cons L.TRParen rest2 ->
+      let es = C.reverse acc2 in
+      (A.SCt (tupleConName (C.length es)) es, rest2))
+    (_ -> error "parseExpr: , or ) expected in tuple\n")
+
+parseExprOrSection toks =
+  let !(e, rest) = parseExpr toks in
+  (e, rest)
+
+// Parse atom
+parseAtom Nil = error "parseAtom: unexpected end of expression\n"
+parseAtom (Cons t rest) = parseAtomTok t rest
+
+parseAtomTok (L.TIdent n) rest
+  | T.charsEq n ['case'] \/ T.charsEq n ['select'] = parseCaseExpr rest
+  | T.charsEq n ['let']      = parseNestedLet rest
+  | T.charsEq n ['in']       = error "parseAtom: 'let'/'in' not allowed here\n"
+  | T.charsEq n ['readLine'] = (A.SApp ['readLine'] Nil, rest)
+  | otherwise                = (A.SVar n, rest)
+parseAtomTok (L.TNum n) rest = (A.SNum n, rest)
+parseAtomTok (L.TChar c) rest = (A.SChar c, rest)
+parseAtomTok (L.TFloatStr s) rest = (A.SFloatLit s, rest)
+parseAtomTok (L.TStr s) rest = (A.SStr s, rest)
+parseAtomTok (L.TStrList s) rest = (A.SApp ['str2list'] (Cons (A.SStr s) Nil), rest)
+parseAtomTok (L.TFStr segs) rest = (buildFStrExpr segs, rest)
+parseAtomTok L.TLambda rest = parseLambda rest
+parseAtomTok L.TLBracket rest = parseBracketExpr rest
+parseAtomTok L.TLParen rest = parseParenExpr rest
+parseAtomTok _ _ = error "parseAtom: unexpected token\n"
+
+canStartArg (L.TIdent n) = boolNot (T.charsEq n ['let'] \/ T.charsEq n ['in'])
+canStartArg (L.TNum _) = True
+canStartArg (L.TChar _) = True
+canStartArg (L.TFloatStr _) = True
+canStartArg (L.TStr _) = True
+canStartArg (L.TStrList _) = True
+canStartArg (L.TFStr _) = True
+canStartArg L.TLParen = True
+canStartArg L.TLBracket = True
+canStartArg _ = False
+
+appendArg (A.SVar n) arg = A.SApp n (Cons arg Nil)
+appendArg (A.SApp n as) arg = A.SApp n (C.append as (Cons arg Nil))
+appendArg (A.SLambda ps body) arg =
+  A.SLet (Cons (A.SLetBinding ['__imm'] False (A.SLambda ps body)) Nil)
+         (A.SApp ['__imm'] (Cons arg Nil))
+appendArg (A.SLet lbs (A.SApp n as)) arg =
+  if (T.charsEq n ['__imm'])
+    (A.SLet lbs (A.SApp n (C.append as (Cons arg Nil))))
+    (error "parseApp: cannot apply non-function expression\n")
+appendArg _ _ = error "parseApp: cannot apply non-function expression\n"
+
+parseApp toks =
+  let !(hd, rest) = parseAtom toks in
+  collectApp hd rest
+
+collectApp hd Nil = (hd, Nil)
+collectApp hd (Cons t rest) =
+  if (canStartArg t)
+    (let !(arg, rest2) = parseAtom (Cons t rest) in
+     collectApp (appendArg hd arg) rest2)
+    (hd, Cons t rest)
+
+// Binary operator climbing, with left-section support when an infix op is
+// immediately followed by `)`.
+parseBinExpr !minP toks =
+  let !(lhs, rest) = parseApp toks in
+  climbBin minP lhs rest
+
+climbBin !minP lhs Nil = (lhs, Nil)
+climbBin !minP lhs (Cons t rest) =
+  if (isBinOpTok t)
+    (case rest
+      (Cons L.TRParen rest2 ->
+        if (eqnum minP 0)
+          (if (isAtomicExpr lhs)
+            (A.SLambda (Cons ['__s2'] Nil) (mkBinNode t lhs (A.SVar ['__s2'])), Cons L.TRParen rest2)
+            (A.SLet (Cons (A.SLetBinding ['__se'] False lhs) Nil)
+               (A.SLambda (Cons ['__s2'] Nil) (mkBinNode t (A.SVar ['__se']) (A.SVar ['__s2']))), Cons L.TRParen rest2))
+          (lhs, Cons t rest))
+      (_ ->
+        let !p = opPrioTok t in
+        if (p < minP)
+          (lhs, Cons t rest)
+          (let !nextMin = if (opIsRightTok t) p (p + 1),
+               !(rhs, rest2) = parseBinExpr nextMin rest in
+           climbBin minP (mkBinNode t lhs rhs) rest2)))
+    (lhs, Cons t rest)
+
+parseExpr toks =
+  let !(lhs, rest) = parseBinExpr 0 toks in
+  climbPipe lhs rest
+
+climbPipe lhs (Cons L.TPipeArrow rest) =
+  let !(rhs, rest2) = parseBinExpr 0 rest in
+  climbPipe (appendArg rhs lhs) rest2
+climbPipe lhs toks = (lhs, toks)
+
+// == Post-parse normalization ================================================
+
+postParse (A.SApp n as)
+  | T.charsEq n ['if'] /\ eqnum (C.length as) 3 =
+    case as (Cons c (Cons t (Cons e _)) -> A.SIf (postParse c) (postParse t) (postParse e))
+  | T.charsEq n ['try'] /\ eqnum (C.length as) 2 =
+    case as (Cons b (Cons h _) -> A.STry (postParse b) (postParse h))
+  | T.charsEq n ['throw'] /\ eqnum (C.length as) 2 =
+    case as (Cons nr (Cons p _) -> A.SThrow (postParse nr) (postParse p))
+  | isUpperStart n = A.SCt n (C.map postParse as)
+  | otherwise      = A.SApp n (C.map postParse as)
+postParse (A.SVar v)
+  | T.charsEq v ['True']  = A.SBool 1
+  | T.charsEq v ['False'] = A.SBool 0
+  | isUpperStart v        = A.SCt v Nil
+  | otherwise             = A.SVar v
+postParse (A.SIf c t e) = A.SIf (postParse c) (postParse t) (postParse e)
+postParse (A.SPrim o as) = A.SPrim o (C.map postParse as)
+postParse (A.SEq nq eid a b) = A.SEq nq eid (postParse a) (postParse b)
+postParse (A.SCt n as) = A.SCt n (C.map postParse as)
+postParse (A.SCase sc bs) = A.SCase (postParse sc) (C.map postParseBranch bs)
+postParse (A.SLet lbs b) = A.SLet (C.map postParseBind lbs) (postParse b)
+postParse (A.STry b h) = A.STry (postParse b) (postParse h)
+postParse (A.SThrow nr p) = A.SThrow (postParse nr) (postParse p)
+postParse (A.SLambda ps b) = A.SLambda ps (postParse b)
+postParse (A.SListComp hd qs) = A.SListComp (postParse hd) (C.map postParseQual qs)
+postParse e = e
+
+postParseBranch (A.SCaseBranch c vs b) = A.SCaseBranch c vs (postParse b)
+postParseBind (A.SLetBinding n s rhs) = A.SLetBinding n s (postParse rhs)
+postParseQual (A.SGen p e) = A.SGen p (postParse e)
+postParseQual (A.SFilter e) = A.SFilter (postParse e)
+
+// == Patterns & pattern compilation helpers (let/lambda/case) ================
+
+isPlainIdentPatTok (L.TIdent n) =
+  boolNot (isUpperStart n \/ isBoolLit n \/ T.charsEq n ['_'])
+isPlainIdentPatTok _ = False
+
+boolNot True = False
+boolNot False = True
+
+isPatStartTok (L.TIdent _) = True
+isPatStartTok (L.TNum _) = True
+isPatStartTok (L.TChar _) = True
+isPatStartTok L.TLParen = True
+isPatStartTok L.TLBracket = True
+isPatStartTok _ = False
+
+parsePat toks =
+  let !(p, rest) = parsePatAtom toks in
+  parsePatConsChain p rest
+
+parsePatConsChain p (Cons (L.TOp op) rest) =
+  if (T.charsEq op [':'])
+    (let !(p2, rest2) = parsePat rest in
+     (A.PCon A.consConName (Cons p (Cons p2 Nil)), rest2))
+    (p, Cons (L.TOp op) rest)
+parsePatConsChain p toks = (p, toks)
+
+parsePatAtom Nil = error "parsePat: unexpected end of pattern\n"
+parsePatAtom (Cons t rest) = parsePatAtomTok t rest
+
+parsePatAtomTok (L.TIdent n) rest
+  | T.charsEq n ['_']     = (A.PWild, rest)
+  | T.charsEq n ['True']  = (A.PLit 1, rest)
+  | T.charsEq n ['False'] = (A.PLit 0, rest)
+  | otherwise             = (A.PVar n False, rest)
+parsePatAtomTok (L.TBang) rest =
+  case rest
+    (Cons (L.TIdent n) rest2 -> (A.PVar n True, rest2))
+    (_ -> error "parsePat: identifier expected after !\n")
+parsePatAtomTok (L.TNum n) rest = (A.PLit n, rest)
+parsePatAtomTok (L.TChar c) rest = (A.PLit c, rest)
+parsePatAtomTok L.TLBracket rest = parsePatList Nil rest
+parsePatAtomTok L.TLParen rest = parsePatParen rest
+parsePatAtomTok _ _ = error "parsePat: unexpected token in pattern\n"
+
+parsePatList acc (Cons L.TRBracket rest) =
+  (C.foldr (\el r -> A.PCon A.consConName (Cons el (Cons r Nil))) (A.PCon A.nilConName Nil) (C.reverse acc), rest)
+parsePatList acc toks =
+  let !(p, rest) = parsePat toks in
+  case rest
+    (Cons L.TComma rest2 -> parsePatList (Cons p acc) rest2)
+    (Cons L.TRBracket rest2 ->
+      (C.foldr (\el r -> A.PCon A.consConName (Cons el (Cons r Nil))) (A.PCon A.nilConName Nil) (C.reverse (Cons p acc)), rest2))
+    (_ -> error "parsePat: , or ] expected in list pattern\n")
+
+parsePatParen (Cons (L.TIdent con) rest) =
+  case rest
+    (Cons L.TComma rest2 -> parsePatTuple (Cons (A.PVar con False) Nil) rest2)
+    (Cons L.TRParen rest2 -> (A.PVar con False, rest2))
+    (_ ->
+      if (isUpperStart con /\ boolNot (isBoolLit con))
+        (let !(args, rest2) = parsePatParenArgs rest in
+         case rest2
+           (Cons L.TRParen rest3 -> (A.PCon con args, rest3))
+           (Cons L.TComma rest3 -> parsePatTuple (Cons (A.PCon con args) Nil) rest3)
+           (_ ->
+             let !(p, r2) = parsePatConsChain (if (C.isNil args) (A.PVar con False) (A.PCon con args)) rest2 in
+             parsePatParenFinish p r2))
+        (let !(p, r2) = parsePat (Cons (L.TIdent con) rest) in parsePatParenFinish p r2))
+parsePatParen toks =
+  let !(p, rest) = parsePat toks in
+  parsePatParenFinish p rest
+
+parsePatParenFinish p (Cons L.TRParen rest) = (p, rest)
+parsePatParenFinish p (Cons L.TComma rest) = parsePatTuple (Cons p Nil) rest
+parsePatParenFinish _ _ = error "parsePat: missing ) or , in parenthesized pattern\n"
+
+parsePatTuple acc toks =
+  let !(p, rest) = parsePat toks,
+      acc2 = Cons p acc in
+  case rest
+    (Cons L.TComma rest2 -> parsePatTuple acc2 rest2)
+    (Cons L.TRParen rest2 ->
+      let ps = C.reverse acc2 in
+      (A.PCon (tupleConName (C.length ps)) ps, rest2))
+    (_ -> error "parsePat: , or ) expected in tuple pattern\n")
+
+parsePatParenArgs Nil = (Nil, Nil)
+parsePatParenArgs (Cons t rest) =
+  case t
+    (L.TRParen -> (Nil, Cons t rest))
+    (L.TComma  -> (Nil, Cons t rest))
+    (L.TOp o ->
+      if (T.charsEq o [':'])
+        (Nil, Cons t rest)
+        (parsePatParenArgsCont (Cons t rest)))
+    (_ -> parsePatParenArgsCont (Cons t rest))
+
+parsePatParenArgsCont toks =
+  let !(p, r1) = parsePatAtom toks,
+      !(ps, r2) = parsePatParenArgs r1 in
+  (Cons p ps, r2)
+
+// Nested pattern matcher `lpMatchF` shared by let, lambda, and nested case.
+lpFreshField !d !i = C.append ['__lf'] (C.append (T.intToChars d) (Cons '_' (T.intToChars i)))
+
+lpFieldName !d !i (A.PVar n _) = if (isUpperStart n) (lpFreshField d i) n
+lpFieldName !d !i _ = lpFreshField d i
+
+lpFieldNames !d !i Nil = Nil
+lpFieldNames !d !i (Cons a rest) = Cons (lpFieldName d i a) (lpFieldNames d (i + 1) rest)
+
+isPlainFieldPat (A.PVar n _) = boolNot (isUpperStart n)
+isPlainFieldPat A.PWild = True
+isPlainFieldPat _ = False
+
+letPatFail =: A.SApp ['error'] (Cons (A.SStr ['let pattern does not match the value']) Nil)
+caseFail =: A.SApp ['error'] (Cons (A.SStr ['no match in case']) Nil)
+
+lpMatch !d p scrut k = lpMatchF d p scrut k letPatFail
+
+lpMatchF !d (A.PVar n _) scrut k fail =
+  if (isUpperStart n) (lpMatchCon d n Nil scrut k fail) k
+lpMatchF !d A.PWild scrut k fail = k
+lpMatchF !d (A.PLit n) scrut k fail =
+  A.SIf (A.SApp ['eqnum'] (Cons scrut (Cons (A.SNum n) Nil))) k fail
+lpMatchF !d (A.PCon c args) scrut k fail = lpMatchCon d c args scrut k fail
+
+lpMatchCon !d c args scrut k fail =
+  let fields = lpFieldNames d 0 args,
+      body = lpMatchFields (d + 1) args fields k fail in
+  A.SCase scrut (Cons (A.SCaseBranch c fields body) (Cons (A.SCaseBranch A.wildConTag Nil fail) Nil))
+
+lpMatchFields !d Nil _ k _ = k
+lpMatchFields !d (Cons a rest) (Cons f fs) k fail =
+  let next = lpMatchFields d rest fs k fail in
+  if (isPlainFieldPat a) next (lpMatchF d a (A.SVar f) next fail)
+lpMatchFields _ _ _ k _ = k
+
+// == Lambdas =================================================================
+
+parseLambda toks = parseLambdaParams Nil toks
+
+parseLambdaParams acc (Cons L.TArrow rest) =
+  if (C.isNil acc)
+    (error "parseLambda: expected at least one parameter before ->\n")
+    (let !(body, rest2) = parseExpr rest in
+     (mkPatLambda (C.reverse acc) body, rest2))
+parseLambdaParams acc (Cons t rest) =
+  if (isPlainIdentPatTok t)
+    (let n = case t (L.TIdent nm -> nm) in
+     parseLambdaParams (Cons (A.PVar n False) acc) rest)
+    (if (isPatStartTok t)
+      (let !(p, rest2) = parsePatAtom (Cons t rest) in
+       parseLambdaParams (Cons p acc) rest2)
+      (error "parseLambda: unexpected token in lambda parameters\n"))
+parseLambdaParams _ Nil = error "parseLambda: missing ->\n"
+
+lamParamFresh !i = C.append ['__lap'] (T.intToChars i)
+lamFail =: A.SApp ['error'] (Cons (A.SStr ['lambda pattern does not match the value']) Nil)
+
+mkPatLambda ps body = mkPatLambdaAt 0 ps body
+mkPatLambdaAt _ Nil body = A.SLambda Nil body
+mkPatLambdaAt !i ps body =
+  let !(pnames, wrapped) = mkPatLambdaLoop i ps body in
+  A.SLambda pnames wrapped
+
+mkPatLambdaLoop _ Nil body = (Nil, body)
+mkPatLambdaLoop !i (Cons (A.PVar n _) rest) body =
+  if (isUpperStart n)
+    (let fnm = lamParamFresh i,
+         !(pns, b2) = mkPatLambdaLoop (i + 1) rest body in
+     (Cons fnm pns, lpMatchF 0 (A.PCon n Nil) (A.SVar fnm) b2 lamFail))
+    (let !(pns, b2) = mkPatLambdaLoop (i + 1) rest body in
+     (Cons n pns, b2))
+mkPatLambdaLoop !i (Cons A.PWild rest) body =
+  let fnm = lamParamFresh i,
+      !(pns, b2) = mkPatLambdaLoop (i + 1) rest body in
+  (Cons fnm pns, b2)
+mkPatLambdaLoop !i (Cons pat rest) body =
+  let fnm = lamParamFresh i,
+      !(pns, b2) = mkPatLambdaLoop (i + 1) rest body in
+  (Cons fnm pns, lpMatchF 0 pat (A.SVar fnm) b2 lamFail)
+
+// == Brackets: list literals, ranges, and ZF comprehensions ==================
+
+parseBracketExpr (Cons L.TRBracket rest) = (A.SCt A.nilConName Nil, rest)
+parseBracketExpr toks =
+  let !(e1, rest1) = parseExpr toks in
+  case rest1
+    (Cons L.TRBracket rest2 -> (A.SCt A.consConName (Cons e1 (Cons (A.SCt A.nilConName Nil) Nil)), rest2))
+    (Cons L.TComma rest2    -> parseBracketAfterComma (Cons e1 Nil) rest2)
+    (Cons L.TDotDot rest2   -> parseRangeFrom1 e1 rest2)
+    (Cons L.TPipe rest2     -> parseZF e1 Nil rest2)
+    (_ -> error "parseBracket: expected ], ,, .., or | in bracket expression\n")
+
+parseBracketAfterComma acc toks =
+  let !(e, rest) = parseExpr toks,
+      acc2 = Cons e acc in
+  case rest
+    (Cons L.TRBracket rest2 -> (buildListLit (C.reverse acc2), rest2))
+    (Cons L.TComma rest2    -> parseBracketAfterComma acc2 rest2)
+    (Cons L.TDotDot rest2   -> parseRangeFrom2 (C.reverse acc2) rest2)
+    (_ -> error "parseBracket: , or ] expected in list literal\n")
+
+buildListLit xs =
+  C.foldr (\el r -> A.SCt A.consConName (Cons el (Cons r Nil))) (A.SCt A.nilConName Nil) xs
+
+isCharLit (A.SChar _) = True
+isCharLit _ = False
+
+unboxCharBound (A.SChar c) = (A.SNum c, True)
+unboxCharBound e = (e, False)
+
+wrapCharRange !hasChar e =
+  if hasChar (A.SApp ['__rangeChars'] (Cons e Nil)) e
+
+parseRangeFrom1 e1 (Cons L.TRBracket rest) =
+  let !(b1, hc1) = unboxCharBound e1 in
+  (wrapCharRange hc1 (A.SApp ['__rangeGo'] (Cons b1 Nil)), rest)
+parseRangeFrom1 e1 toks =
+  let !(hi, rest) = parseExpr toks in
+  case rest
+    (Cons L.TRBracket rest2 ->
+      let !(b1, hc1) = unboxCharBound e1,
+          !(bh, hc2) = unboxCharBound hi in
+      (wrapCharRange (hc1 \/ hc2) (A.SApp ['__rangeStepGo'] (Cons b1 (Cons (A.SNum 1) (Cons bh Nil)))), rest2))
+    (_ -> error "parseRange: ] expected after range upper bound\n")
+
+parseRangeFrom2 (Cons e1 (Cons e2 Nil)) (Cons L.TRBracket rest) =
+  let !(b1, hc1) = unboxCharBound e1,
+      !(b2, hc2) = unboxCharBound e2,
+      step = A.SPrim ['-'] (Cons b2 (Cons b1 Nil)) in
+  (wrapCharRange (hc1 \/ hc2) (A.SApp ['__rangeStepGoOpen'] (Cons b1 (Cons step Nil))), rest)
+parseRangeFrom2 (Cons e1 (Cons e2 Nil)) toks =
+  let !(hi, rest) = parseExpr toks in
+  case rest
+    (Cons L.TRBracket rest2 ->
+      let !(b1, hc1) = unboxCharBound e1,
+          !(b2, hc2) = unboxCharBound e2,
+          !(bh, hch) = unboxCharBound hi,
+          step = A.SPrim ['-'] (Cons b2 (Cons b1 Nil)) in
+      (wrapCharRange (hc1 \/ hc2 \/ hch) (A.SApp ['__rangeStepGo'] (Cons b1 (Cons step (Cons bh Nil)))), rest2))
+    (_ -> error "parseRange: ] expected after range upper bound\n")
+parseRangeFrom2 _ _ = error "parseRange: [a,b..c] expects exactly 2 elements before ..\n"
+
+// ZF lookahead & parallel generators
+::QAhead = QAGen !k !rest | QAColonEq !rest | QANotGen
+
+qualAhead toks = qualAheadSt 0 0 0 toks
+
+qualAheadSt !depth !commas !atom Nil = QANotGen
+qualAheadSt !depth !commas !atom (Cons t rest) =
+  case t
+    (L.TLArrow ->
+      if (eqnum depth 0) (QAGen (commas + 1) rest) (qualAheadSt depth commas atom rest))
+    (L.TColonEq ->
+      if (eqnum depth 0) (if (eqnum commas 0) (QAColonEq rest) QANotGen) (qualAheadSt depth commas atom rest))
+    (L.TComma ->
+      if (eqnum depth 0) (qualAheadSt 0 (commas + 1) 0 rest) (qualAheadSt depth commas 0 rest))
+    (L.TRBracket ->
+      if (eqnum depth 0) QANotGen (qualAheadClose (depth - 1) commas rest))
+    (L.TRParen ->
+      if (eqnum depth 0) QANotGen (qualAheadClose (depth - 1) commas rest))
+    (L.TLParen ->
+      if (eqnum depth 0 /\ eqnum atom 1) QANotGen (qualAheadSt (depth + 1) commas atom rest))
+    (L.TLBracket ->
+      if (eqnum depth 0 /\ eqnum atom 1) QANotGen (qualAheadSt (depth + 1) commas atom rest))
+    (L.TBang ->
+      if (eqnum depth 0 /\ eqnum atom 1) QANotGen (qualAheadSt depth commas atom rest))
+    (L.TIdent _ -> qualAtom depth commas atom rest)
+    (L.TNum _   -> qualAtom depth commas atom rest)
+    (L.TChar _  -> qualAtom depth commas atom rest)
+    (L.TOp o ->
+      if (eqnum depth 0)
+        (if (T.charsEq o [':']) (qualAheadSt 0 commas 0 rest) QANotGen)
+        (qualAheadSt depth commas atom rest))
+    (_ -> if (eqnum depth 0) QANotGen (qualAheadSt depth commas atom rest))
+
+qualAheadClose !depth !commas rest =
+  if (eqnum depth 0) (qualAheadSt 0 commas 1 rest) (qualAheadSt depth commas 0 rest)
+
+qualAtom !depth !commas !atom rest =
+  if (eqnum depth 0 /\ eqnum atom 1)
+    QANotGen
+    (qualAheadSt depth commas (if (eqnum depth 0) 1 atom) rest)
+
+parseZF headE acc toks =
+  let !(q, rest) = parseOneQual toks,
+      acc2 = Cons q acc in
+  case rest
+    (Cons L.TComma rest2    -> parseZF headE acc2 rest2)
+    (Cons L.TRBracket rest2 -> (A.SListComp headE (C.reverse acc2), rest2))
+    (_ -> error "parseZF: , or ] expected after qualifier\n")
+
+parseOneQual toks =
+  case (qualAhead toks)
+    (QAGen k _   -> parseGenQualK k toks)
+    (QAColonEq _ -> parseColonEqQual toks)
+    (QANotGen    -> let !(e, rest) = parseExpr toks in (A.SFilter e, rest))
+
+parseColonEqQual toks =
+  let !(pat, rest) = parsePat toks in
+  case rest
+    (Cons L.TColonEq rest2 ->
+      let !(e, rest3) = parseExpr rest2 in
+      (A.SGen pat (A.SCt A.consConName (Cons e (Cons (A.SCt A.nilConName Nil) Nil))), rest3))
+    (_ -> error "parseZF: := expected in qualifier\n")
+
+parseGenQualK !k toks =
+  let !(pats, rest1) = parsePatListN k toks in
+  case rest1
+    (Cons L.TLArrow rest2 ->
+      let !(exprs, rest3) = parseExprListN k rest2 in
+      (A.SGen (nestPats pats) (nestZipExprs exprs), rest3))
+    (_ -> error "parseZF: <- expected after generator pattern(s)\n")
+
+parsePatListN !k toks =
+  let !(p, rest) = parsePat toks in
+  parsePatListNAcc (k - 1) (Cons p Nil) rest
+
+parsePatListNAcc 0 acc toks = (C.reverse acc, toks)
+parsePatListNAcc !n acc (Cons L.TComma rest) =
+  let !(p, r2) = parsePat rest in
+  parsePatListNAcc (n - 1) (Cons p acc) r2
+parsePatListNAcc _ _ _ = error "parseZF: expected , between parallel generator patterns\n"
+
+parseExprListN !k toks =
+  let !(e, rest) = parseExpr toks in
+  parseExprListNAcc (k - 1) (Cons e Nil) rest
+
+parseExprListNAcc 0 acc toks = (C.reverse acc, toks)
+parseExprListNAcc !n acc (Cons L.TComma rest) =
+  let !(e, r2) = parseExpr rest in
+  parseExprListNAcc (n - 1) (Cons e acc) r2
+parseExprListNAcc _ _ _ = error "parseZF: expected , between parallel generator expressions\n"
+
+nestPats (Cons p rest) = C.foldl (\acc x -> A.PCon (tupleConName 2) (Cons acc (Cons x Nil))) p rest
+nestPats Nil = error "nestPats: empty list\n"
+
+nestZipExprs (Cons e rest) = C.foldl (\acc x -> A.SApp ['__zip2'] (Cons acc (Cons x Nil))) e rest
+nestZipExprs Nil = error "nestZipExprs: empty list\n"
+
+// == Case expressions (flat & nested patterns) ===============================
+
+::RawBranch = RawFlat !cb | RawPat !pat !body
+::Row = Row !pats !body
+
+isBranchConName (Cons c cs) = eqnum c '_' \/ T.isUpper c
+isBranchConName Nil = False
+
+onlyLowerIdentsToArrow (Cons (L.TIdent v) rest) =
+  if (isUpperStart v) False (onlyLowerIdentsToArrow rest)
+onlyLowerIdentsToArrow (Cons L.TArrow _) = True
+onlyLowerIdentsToArrow _ = False
+
+isFlatBranchHead con rest =
+  onlyLowerIdentsToArrow rest /\
+    (isBranchConName con \/ (case rest (Cons (L.TIdent _) _ -> True) (_ -> False)))
+
+parseCaseExpr toks =
+  let !(scrut, rest) = parseAtom toks,
+      !(bs, rest2) = collectBranches rest in
+  if (allRawFlat bs)
+    (A.SCase scrut (C.map (\b -> case b (RawFlat cb -> cb) (_ -> error "internal\n")) bs), rest2)
+    (desugarPatCase scrut bs, rest2)
+
+allRawFlat Nil = True
+allRawFlat (Cons (RawFlat _) r) = allRawFlat r
+allRawFlat (Cons (RawPat _ _) _) = False
+
+collectBranches Nil = (Nil, Nil)
+collectBranches (Cons (L.TIdent n) rest) =
+  if (T.charsEq n ['nomatch']) (collectBranches rest) (Nil, Cons (L.TIdent n) rest)
+collectBranches (Cons L.TLParen rest) =
+  let !(b, rest2) = parseBranch rest,
+      !(bs, rest3) = collectBranches rest2 in
+  (Cons b bs, rest3)
+collectBranches toks = (Nil, toks)
+
+parseBranch Nil = error "parseBranch: empty case branch\n"
+parseBranch (Cons (L.TIdent con) rest) =
+  if (isFlatBranchHead con rest)
+    (parseBranchFields con Nil rest)
+    (parsePatBranch (Cons (L.TIdent con) rest))
+parseBranch toks = parsePatBranch toks
+
+parseBranchFields con acc (Cons (L.TIdent v) rest) =
+  parseBranchFields con (Cons v acc) rest
+parseBranchFields con acc (Cons L.TArrow rest) =
+  let !(body, rest2) = parseExpr rest in
+  case rest2
+    (Cons L.TRParen rest3 -> (RawFlat (A.SCaseBranch con (C.reverse acc) body), rest3))
+    (_ -> error "parseBranch: ) expected after case branch\n")
+parseBranchFields _ _ _ = error "parseBranch: missing ) or -> in case branch\n"
+
+parsePatBranch toks =
+  let !(pat, rest1) = parseBranchPat toks in
+  case rest1
+    (Cons L.TArrow rest2 ->
+      let !(body, rest3) = parseExpr rest2 in
+      case rest3
+        (Cons L.TRParen rest4 -> (RawPat pat body, rest4))
+        (_ -> error "parseBranch: ) expected after pattern branch\n"))
+    (_ -> error "parseBranch: -> expected after branch pattern\n")
+
+parseBranchPat (Cons (L.TIdent n) rest) =
+  if (isBranchConName n /\ boolNot (isBoolLit n) /\ boolNot (T.charsEq n ['_']))
+    (let !(args, r1) = parsePatArgsUntilArrow rest in
+     parsePatConsChain (if (C.isNil args) (A.PVar n False) (A.PCon n args)) r1)
+    (parsePat (Cons (L.TIdent n) rest))
+parseBranchPat toks = parsePat toks
+
+parsePatArgsUntilArrow Nil = error "parseBranch: missing -> in case branch\n"
+parsePatArgsUntilArrow (Cons t rest) =
+  case t
+    (L.TArrow -> (Nil, Cons L.TArrow rest))
+    (L.TOp o  -> if (T.charsEq o [':']) (Nil, Cons t rest) (parsePatArgsUntilArrowCont (Cons t rest)))
+    (_        -> parsePatArgsUntilArrowCont (Cons t rest))
+
+parsePatArgsUntilArrowCont toks =
+  let !(p, r1) = parsePatAtom toks,
+      !(ps, r2) = parsePatArgsUntilArrow r1 in
+  (Cons p ps, r2)
+
+// Nested case desugaring (`casePatChain` shared with multi-clause local functions)
+desugarPatCase scrut bs =
+  if (isPlainVarExpr scrut)
+    (desugarPatCaseOn scrut Nil bs)
+    (desugarPatCaseOn (A.SVar ['__cs']) (Cons (A.SLetBinding ['__cs'] (firstPatForces bs) scrut) Nil) bs)
+
+isPlainVarExpr (A.SVar v) = boolNot (isUpperStart v)
+isPlainVarExpr _ = False
+
+firstPatForces Nil = False
+firstPatForces (Cons b _) = patForces (rawBranchPat b)
+
+patForces (A.PVar n _) = isUpperStart n
+patForces A.PWild = False
+patForces _ = True
+
+rawBranchPat (RawFlat (A.SCaseBranch con vars _)) =
+  if (T.charsEq con ['_']) A.PWild (A.PCon con (A.mkVarPats vars))
+rawBranchPat (RawPat p _) = p
+
+rawBranchBody (RawFlat cb) = A.scbBody cb
+rawBranchBody (RawPat _ e) = e
+
+wrapLetIfAny Nil e = e
+wrapLetIfAny binds e = A.SLet binds e
+
+desugarPatCaseOn sv binds bs =
+  let rows = C.map (\b -> Row (Cons (rawBranchPat b) Nil) (rawBranchBody b)) bs,
+      !(jb, je) = casePatChain (Cons sv Nil) 2 rows caseFail in
+  wrapLetIfAny (C.append binds jb) je
+
+casePatChain _ _ Nil lastFail = (Nil, lastFail)
+casePatChain svs !k (Cons (Row ps body) rest) lastFail =
+  let !(rb, failE) = casePatChainStep svs k ps body rest lastFail in
+  (rb, failE)
+
+casePatChainStep svs !k ps body rest lastFail =
+  let !(restB, failE) = casePatChain svs (k + 1) rest lastFail in
+  if (canInlineFail ps failE)
+    (restB, caseRowMatch svs ps body failE)
+    (let jn = C.append ['__cf'] (T.intToChars k) in
+     (Cons (A.SLetBinding jn False failE) restB, caseRowMatch svs ps body (A.SVar jn)))
+
+caseRowMatch _ Nil body _ = body
+caseRowMatch (Cons sv svs) (Cons p ps) body failE =
+  casePatMatch sv p (caseRowMatch svs ps body failE) failE
+caseRowMatch _ _ body _ = body
+
+casePatMatch sv (A.PVar n _) body failE =
+  if (isUpperStart n)
+    (lpMatchF 0 (A.PVar n False) sv body failE)
+    (case sv
+      (A.SVar v -> if (T.charsEq v n) body (A.SLet (Cons (A.SLetBinding n False sv) Nil) body))
+      (_        -> A.SLet (Cons (A.SLetBinding n False sv) Nil) body))
+casePatMatch sv p body failE = lpMatchF 0 p sv body failE
+
+isSmallExpr (A.SVar _) = True
+isSmallExpr (A.SNum _) = True
+isSmallExpr (A.SApp f _) = T.charsEq f ['error']
+isSmallExpr _ = False
+
+canInlineFail ps failE =
+  if (isSmallExpr failE)
+    True
+    (if (sumFailPoints ps > 1)
+      False
+      (let boundSet = C.cmSetAll (patBoundNamesCols ps) C.cmEmpty,
+           fvs = A.freeVars Nil failE in
+       C.isNil (C.filter (\x -> C.cmHas x boundSet) fvs)))
+
+patBoundNamesCols Nil = Nil
+patBoundNamesCols (Cons p rest) =
+  C.append (A.patVars p) (C.append (patBoundNamesD 0 p) (patBoundNamesCols rest))
+
+patBoundNamesD !d (A.PCon _ args) = C.append (lpFieldNames d 0 args) (patBoundNamesList (d + 1) args)
+patBoundNamesD _ _ = Nil
+
+patBoundNamesList !d Nil = Nil
+patBoundNamesList !d (Cons p rest) = C.append (patBoundNamesD d p) (patBoundNamesList d rest)
+
+patFailPoints (A.PVar n _) = if (isUpperStart n) 1 0
+patFailPoints A.PWild = 0
+patFailPoints (A.PLit _) = 1
+patFailPoints (A.PCon _ args) = 1 + sumFailPoints args
+
+sumFailPoints Nil = 0
+sumFailPoints (Cons p rest) = patFailPoints p + sumFailPoints rest
+
+// == Let expressions (patterns, strict patterns, local clauses) ==============
+
+::RawBind = RawBinding !pat !strict !rhs
+          | RawFunClause !name !pats !rhs
+
+rbPat (RawBinding p _ _) = p
+rbStrict (RawBinding _ s _) = s
+rbRhs (RawBinding _ _ r) = r
+
+parseLetClause toks =
+  let !(bs, rest) = collectBindings toks,
+      !(body, rest2) = parseExpr rest in
+  case rest2
+    (Nil -> (expandLet bs (postParse body), Nil))
+    (_ -> error "parseLet: unexpected tokens after let body\n")
+
+parseNestedLet toks =
+  let !(bs, rest) = collectBindings toks,
+      !(body, rest2) = parseExpr rest in
+  (expandLet bs body, rest2)
+
+collectBindings toks =
+  let !(b, rest) = parseOneBinding toks in
+  afterOneBinding b rest
+
+afterOneBinding b (Cons (L.TIdent n) rest) =
+  if (T.charsEq n ['in']) (Cons b Nil, rest) (error "parseLet: , or in expected after let binding\n")
+afterOneBinding b (Cons L.TComma rest) =
+  let !(bs, rest2) = collectBindings rest in
+  (Cons b bs, rest2)
+afterOneBinding _ _ = error "parseLet: , or in expected after let binding\n"
+
+parseOneBinding (Cons L.TBang rest) =
+  let !(p, rest2) = parsePat rest in
+  case rest2
+    (Cons L.TEquals r3 ->
+      let !(e, r4) = parseExpr r3 in
+      (RawBinding (makePatStrict p) True (postParse e), r4))
+    (Cons L.TCafEq _ -> error "parseLet: =: is only valid at top level\n")
+    (_ -> error "parseLet: = expected after strict pattern in let\n")
+parseOneBinding toks =
+  let !(p, rest) = parsePat toks in
+  case p
+    (A.PVar n False ->
+      case rest
+        (Cons t r ->
+          if (isPatStartTok t)
+            (parseLocalFunParams n Nil (Cons t r))
+            (finishPlainBinding p rest))
+        (Nil -> error "parseLet: = expected after let binding\n"))
+    (_ -> finishPlainBinding p rest)
+
+makePatStrict (A.PVar n _) = A.PVar n True
+makePatStrict p = p
+
+finishPlainBinding p (Cons L.TEquals rest) =
+  let !(e, rest2) = parseExpr rest in
+  (RawBinding p False (postParse e), rest2)
+finishPlainBinding _ (Cons L.TCafEq _) = error "parseLet: =: is only valid at top level\n"
+finishPlainBinding _ _ = error "parseLet: = expected after let binding\n"
+
+parseLocalFunParams n acc (Cons L.TEquals rest) =
+  let !(e, rest2) = parseExpr rest in
+  (RawFunClause n (C.reverse acc) (postParse e), rest2)
+parseLocalFunParams _ _ (Cons L.TBang _) =
+  error "parseLet: ! is not allowed on local function parameters\n"
+parseLocalFunParams n acc (Cons t rest) =
+  if (isPatStartTok t)
+    (let !(p, rest2) = parsePatAtom (Cons t rest) in
+     parseLocalFunParams n (Cons p acc) rest2)
+    (error "parseLet: expected parameter patterns and = in local function\n")
+parseLocalFunParams _ _ Nil = error "parseLet: = expected after local function parameters\n"
+
+groupFunClauses Nil = Nil
+groupFunClauses (Cons (RawFunClause n ps rhs) rest) =
+  groupFunFrom n (Cons (Row ps rhs) Nil) rest
+groupFunClauses (Cons b rest) = Cons b (groupFunClauses rest)
+
+groupFunFrom n acc (Cons (RawFunClause n2 ps rhs) rest) =
+  if (T.charsEq n n2)
+    (groupFunFrom n (Cons (Row ps rhs) acc) rest)
+    (Cons (funClausesBind n (C.reverse acc)) (groupFunClauses (Cons (RawFunClause n2 ps rhs) rest)))
+groupFunFrom n acc rest = Cons (funClausesBind n (C.reverse acc)) (groupFunClauses rest)
+
+funClausesBind n (Cons r Nil) =
+  case r (Row ps rhs -> RawBinding (A.PVar n False) False (postParse (mkPatLambda ps rhs)))
+funClausesBind n rows =
+  let !ar = case rows (Cons (Row ps _) _ -> C.length ps),
+      !chk = checkRowArities n ar rows,
+      params = lamFreshList 0 ar,
+      !(jb, je) = casePatChain (A.mkVarExprs params) 2 rows
+                    (A.SApp ['error'] (Cons (A.SStr (C.append ['no match in local function '] n)) Nil)) in
+  RawBinding (A.PVar n False) False (postParse (A.SLambda params (wrapLetIfAny jb je)))
+
+lamFreshList !i !n = if (i >= n) Nil (Cons (lamParamFresh i) (lamFreshList (i + 1) n))
+
+checkRowArities _ _ Nil = True
+checkRowArities n !ar (Cons (Row ps _) rest) =
+  if (eqnum (C.length ps) ar)
+    (checkRowArities n ar rest)
+    (error (T.charsToStr (C.append ['parseLet: clauses of local function '] (C.append n [' differ in arity\n']))))
+
+checkNoDupLetNames bs = checkNoDupLetAcc C.cmEmpty bs
+checkNoDupLetAcc _ Nil = True
+checkNoDupLetAcc seen (Cons b rest) =
+  let n = case (rbPat b) (A.PVar nm _ -> nm) (_ -> Nil) in
+  if (C.isNil n)
+    (checkNoDupLetAcc seen rest)
+    (if (C.cmHas n seen)
+      (error (T.charsToStr (C.append ['parseLet: duplicate name '] (C.append n [' in same let\n']))))
+      (checkNoDupLetAcc (C.cmPut n True seen) rest))
+
+isTrivialLetPat (A.PVar n _) = boolNot (isUpperStart n)
+isTrivialLetPat _ = False
+
+expandLet bs0 body =
+  let bs = groupFunClauses bs0,
+      !chk = checkNoDupLetNames bs in
+  A.SLet (expandLetBinds 0 bs bs) (wrapStrictPats 0 bs body)
+
+expandLetBinds _ _ Nil = Nil
+expandLetBinds !k all (Cons b rest) =
+  if (isTrivialLetPat (rbPat b))
+    (Cons (A.SLetBinding (A.spatName (rbPat b)) (A.spatStrict (rbPat b)) (rbRhs b)) (expandLetBinds k all rest))
+    (C.append (expandPatBind all (C.append ['__lp'] (T.intToChars k)) b) (expandLetBinds (k + 1) all rest))
+
+expandPatBind all pv b =
+  let vars = C.filter (\v -> boolNot (T.charsEq v ['True'] \/ T.charsEq v ['False'])) (A.patVars (rbPat b)),
+      selVars = if (rbStrict b) (C.filter (rawBindsMention all) vars) vars in
+  Cons (A.SLetBinding pv (rbStrict b) (rbRhs b))
+       (C.map (\v -> A.SLetBinding v False (lpMatch 0 (rbPat b) (A.SVar pv) (A.SVar v))) selVars)
+
+wrapStrictPats _ Nil body = body
+wrapStrictPats !k (Cons b rest) body =
+  if (isTrivialLetPat (rbPat b))
+    (wrapStrictPats k rest body)
+    (if (rbStrict b)
+      (lpMatch 0 (rbPat b) (A.SVar (C.append ['__lp'] (T.intToChars k))) (wrapStrictPats (k + 1) rest body))
+      (wrapStrictPats (k + 1) rest body))
+
+rawBindsMention Nil _ = False
+rawBindsMention (Cons b rest) nm =
+  if (exprMentions nm (rbRhs b)) True (rawBindsMention rest nm)
+
+exprMentions nm (A.SVar v) = T.charsEq v nm
+exprMentions nm (A.SIf c t e) = exprMentions nm c \/ exprMentions nm t \/ exprMentions nm e
+exprMentions nm (A.SApp n as) = T.charsEq n nm \/ C.any (exprMentions nm) as
+exprMentions nm (A.SPrim _ as) = C.any (exprMentions nm) as
+exprMentions nm (A.SEq _ _ a b) = exprMentions nm a \/ exprMentions nm b
+exprMentions nm (A.SCt _ as) = C.any (exprMentions nm) as
+exprMentions nm (A.SCase sc bs) = exprMentions nm sc \/ C.any (\(A.SCaseBranch _ _ b) -> exprMentions nm b) bs
+exprMentions nm (A.SLet lbs b) = C.any (\(A.SLetBinding _ _ r) -> exprMentions nm r) lbs \/ exprMentions nm b
+exprMentions nm (A.STry b h) = exprMentions nm b \/ exprMentions nm h
+exprMentions nm (A.SThrow nr p) = exprMentions nm nr \/ exprMentions nm p
+exprMentions nm (A.SLambda _ b) = exprMentions nm b
+exprMentions nm (A.SListComp _ _) = True
+exprMentions _ _ = False
+
+// == Clauses, guards, CAFs, ADTs, Records ====================================
+
+parseClauseHead toks =
+  case toks
+    (Cons (L.TIdent n) rest -> (n, rest))
+    (Cons L.TLParen (Cons t (Cons L.TRParen rest)) ->
+      if (isBinOpTok t) (tokOpName t, rest) (error "parseClause: operator expected inside ()\n"))
+    (_ -> error "parseClause: function name expected\n")
+
+parseClauseParams acc (Cons L.TEquals rest) = (C.reverse acc, False, Cons L.TEquals rest)
+parseClauseParams acc (Cons L.TCafEq rest) = (C.reverse acc, True, rest)
+parseClauseParams acc (Cons L.TPipe rest) = (C.reverse acc, False, Cons L.TPipe rest)
+parseClauseParams acc (Cons L.TBang rest) =
+  case rest
+    (Cons (L.TIdent n) rest2 -> parseClauseParams (Cons (A.PVar n True) acc) rest2)
+    (_ -> error "parseClause: identifier expected after !\n")
+parseClauseParams acc toks =
+  case toks
+    (Nil -> error "parseClause: missing = or | in clause\n")
+    (Cons t rest ->
+      if (isPatStartTok t)
+        (let !(p, rest2) = parsePatAtom toks in parseClauseParams (Cons p acc) rest2)
+        (error "parseClause: unexpected token in clause parameters\n"))
+
+parseGuardsLoop acc (Cons L.TPipe rest) =
+  let !(cond, rest2) = parseExpr rest in
+  case rest2
+    (Cons L.TEquals bodyToks ->
+      if (case cond (A.SVar n -> T.charsEq n ['otherwise']) (_ -> False))
+        (let !(body, extra) = parseRhsBody bodyToks in
+         (A.SGuardedClosed (C.reverse acc) body, extra))
+        (case bodyToks
+          (Cons (L.TIdent kw) bodyRest ->
+            if (T.charsEq kw ['let'])
+              (let !(b, r3) = parseLetExprPost bodyRest in
+               parseGuardsAfter (Cons (A.SGuard (postParse cond) b) acc) r3)
+              (let !(b, r3) = parseExpr bodyToks in
+               parseGuardsAfter (Cons (A.SGuard (postParse cond) (postParse b)) acc) r3))
+          (_ ->
+            let !(b, r3) = parseExpr bodyToks in
+            parseGuardsAfter (Cons (A.SGuard (postParse cond) (postParse b)) acc) r3)))
+    (_ -> error "parseGuard: = expected after guard condition\n")
+parseGuardsLoop acc Nil = (A.SGuardedOpen (C.reverse acc), Nil)
+parseGuardsLoop _ _ = error "parseGuard: | expected\n"
+
+parseGuardsAfter acc Nil = (A.SGuardedOpen (C.reverse acc), Nil)
+parseGuardsAfter acc (Cons L.TPipe rest) = parseGuardsLoop acc (Cons L.TPipe rest)
+parseGuardsAfter _ _ = error "parseGuard: unexpected trailing tokens after guard body\n"
+
+parseLetExprPost toks =
+  let !(bs, rest) = collectBindings toks,
+      !(body, rest2) = parseExpr rest in
+  (expandLet bs (postParse body), rest2)
+
+parseRhsBody (Cons (L.TIdent kw) rest) =
+  if (T.charsEq kw ['let'])
+    (let !(b, rest2) = parseLetExprPost rest in
+     case rest2
+       (Nil -> (b, Nil))
+       (_   -> error "parseLet: unexpected tokens after let body\n"))
+    (parseRhsExpr (Cons (L.TIdent kw) rest))
+parseRhsBody toks = parseRhsExpr toks
+
+parseRhsExpr toks =
+  let !(e, rest) = parseExpr toks in
+  case rest
+    (Nil -> (postParse e, Nil))
+    (_   -> error "parseClause: unexpected trailing tokens in expression\n")
+
+parseClauseLine userOps line =
+  let toks0 = L.tokenize line,
+      toks1 = resolveUserOpTokens userOps toks0,
+      toks  = if (hasCfpDecl userOps) (markCfpFields toks1) toks1 in
+  buildClauseFromToks toks
+
+buildClauseFromToks Nil = (Nil, False, Nil)
+buildClauseFromToks toks =
+  let !(name, rest1) = parseClauseHead toks,
+      !(pats, isCaf, rhsToks) = parseClauseParams Nil rest1 in
+  if isCaf
+    (if (boolNot (C.isNil pats))
+      (error "parseClause: CAF (=:) cannot take parameters\n")
+      (if (T.charsEq name ['start'])
+        (error "parseClause: 'start =:' is not allowed\n")
+        (let !(body, extra) = parseRhsBody rhsToks in
+         (Cons (A.SClause name Nil (A.SPlain body)) Nil, True, extra))))
+    (case rhsToks
+      (Cons L.TEquals bodyToks ->
+        let !(body, extra) = parseRhsBody bodyToks in
+        (Cons (A.SClause name pats (A.SPlain body)) Nil, False, extra))
+      (Cons L.TPipe restG ->
+        let !(grhs, extra) = parseGuardsLoop Nil (Cons L.TPipe restG) in
+        (Cons (A.SClause name pats grhs) Nil, False, extra))
+      (_ -> error "parseClause: missing = or | in clause\n"))
+
+// == Types, ADTs, and Records ================================================
+
+::AdtOrRecord = AOAdt !adt | AORecord !rec
+
+parseTy (Cons (L.TIdent n) rest) =
+  if (isUpperStart n)
+    (parseTyArgs n Nil rest)
+    (A.STyVar n, rest)
+parseTy (Cons L.TLBracket rest) =
+  let !(el, rest2) = parseTy rest in
+  case rest2
+    (Cons L.TRBracket rest3 -> (A.STyList el, rest3))
+    (_ -> error "parseAdt: ] expected in list type\n")
+parseTy (Cons L.TLParen rest) =
+  let !(t, rest2) = parseTy rest in
+  case rest2
+    (Cons L.TRParen rest3 -> (t, rest3))
+    (_ -> error "parseAdt: ) expected in parenthesized type\n")
+parseTy _ = error "parseAdt: expected type after :\n"
+
+parseTyArgs n acc (Cons (L.TIdent a) rest) =
+  if (isUpperStart a)
+    (parseTyArgs n (Cons (A.STyCon a Nil) acc) rest)
+    (parseTyArgs n (Cons (A.STyVar a) acc) rest)
+parseTyArgs n acc (Cons L.TLBracket rest) =
+  let !(a, r2) = parseTy (Cons L.TLBracket rest) in
+  parseTyArgs n (Cons a acc) r2
+parseTyArgs n acc (Cons L.TLParen rest) =
+  let !(a, r2) = parseTy (Cons L.TLParen rest) in
+  parseTyArgs n (Cons a acc) r2
+parseTyArgs n acc toks = (A.STyCon n (C.reverse acc), toks)
+
+parseAdtDecl line =
+  let toks = L.tokenize (C.drop 2 line) in
+  case toks
+    (Cons (L.TIdent n) rest -> parseAdtHead n Nil rest)
+    (_ -> error "parseAdt: type name expected after ::\n")
+
+parseAdtHead n ps (Cons L.TEquals rest) =
+  dispatchAfterAdtEq n (C.reverse ps) rest
+parseAdtHead n ps (Cons (L.TIdent p) rest) =
+  if (isUpperStart p)
+    (error "parseAdt: = expected after type name\n")
+    (parseAdtHead n (Cons p ps) rest)
+parseAdtHead _ _ _ = error "parseAdt: = expected after type name\n"
+
+dispatchAfterAdtEq n ps (Cons L.TLBrace rest) =
+  case ps
+    (Nil -> AORecord (A.SRecordDecl n (collectRecordFields rest)))
+    (_   -> error "parseAdt: a record cannot have type parameters\n")
+dispatchAfterAdtEq n ps toks =
+  AOAdt (A.SAdt n ps (collectAdtCons toks))
+
+collectRecordFields toks =
+  let !(f, rest) = parseRecordField toks in
+  case rest
+    (Cons L.TComma rest2  -> Cons f (collectRecordFields rest2))
+    (Cons L.TRBrace rest2 ->
+      case rest2
+        (Nil -> Cons f Nil)
+        (_   -> error "parseAdt: unexpected tokens after }\n"))
+    (_ -> error "parseAdt: , or } expected in record declaration\n")
+
+parseRecordField (Cons L.TBang (Cons (L.TIdent fn) rest)) =
+  parseRecordFieldColon fn True rest
+parseRecordField (Cons (L.TIdent fn) rest) =
+  parseRecordFieldColon fn False rest
+parseRecordField _ = error "parseAdt: field name or !field expected in record\n"
+
+parseRecordFieldColon fn strict (Cons (L.TOp o) rest) =
+  if (T.charsEq o [':'])
+    (let !(ty, rest2) = parseTy rest in (A.SRecordField fn strict ty, rest2))
+    (error "parseAdt: : expected after field name\n")
+parseRecordFieldColon _ _ _ = error "parseAdt: : expected after field name\n"
+
+collectAdtCons toks =
+  let !(c, rest) = parseAdtCon toks in
+  case rest
+    (Nil -> Cons c Nil)
+    (Cons L.TPipe rest2 -> Cons c (collectAdtCons rest2))
+    (_ -> error "parseAdt: | expected between constructors\n")
+
+parseAdtCon (Cons (L.TIdent cn) rest) =
+  case rest
+    (Cons L.TLBrace r2 ->
+      let !(rfs, r3) = collectTypedConFields r2,
+          flags = C.map A.srecFieldStrict rfs,
+          fields = C.map (\f -> A.SConField (A.srecFieldName f) Nil Nil (A.srecFieldType f)) rfs in
+      (A.SAdtCon cn flags fields, r3))
+    (_ ->
+      let !(flags, r2) = collectAdtConFlags rest in
+      (A.SAdtCon cn flags Nil, r2))
+parseAdtCon _ = error "parseAdt: constructor name expected\n"
+
+collectTypedConFields toks =
+  let !(f, rest) = parseRecordField toks in
+  case rest
+    (Cons L.TComma rest2 ->
+      let !(fs, rest3) = collectTypedConFields rest2 in (Cons f fs, rest3))
+    (Cons L.TRBrace rest2 -> (Cons f Nil, rest2))
+    (_ -> error "parseAdt: , or } expected in typed constructor\n")
+
+collectAdtConFlags Nil = (Nil, Nil)
+collectAdtConFlags (Cons L.TPipe rest) = (Nil, Cons L.TPipe rest)
+collectAdtConFlags (Cons L.TBang (Cons (L.TIdent _) rest)) =
+  let !(fs, r2) = collectAdtConFlags rest in (Cons True fs, r2)
+collectAdtConFlags (Cons (L.TIdent _) rest) =
+  let !(fs, r2) = collectAdtConFlags rest in (Cons False fs, r2)
+collectAdtConFlags _ = error "parseAdt: field name or | expected\n"
+
+// == Clause grouping & duplicate checking ====================================
+
+groupClauses Nil = Nil
+groupClauses (Cons c rest) =
+  let n = A.sclauseName c,
+      !(same, others) = takeSameClause n rest in
+  Cons (A.SFuncGroup n (Cons c same) False) (groupClauses others)
+
+takeSameClause n (Cons c rest) =
+  if (T.charsEq (A.sclauseName c) n)
+    (let !(s, o) = takeSameClause n rest in (Cons c s, o))
+    (Nil, Cons c rest)
+takeSameClause _ Nil = (Nil, Nil)
+
+checkCafGroups Nil _ = True
+checkCafGroups (Cons cname rest) groups =
+  let gs = C.filter (\g -> T.charsEq (A.sfgName g) cname) groups in
+  case gs
+    (Cons (A.SFuncGroup _ cs _) _ ->
+      if (eqnum (C.length cs) 1)
+        (checkCafGroups rest groups)
+        (error (T.charsToStr (C.append ['parseProgram: CAF '] (C.append cname [' can only have 1 clause\n'])))))
+    (_ -> checkCafGroups rest groups)
+
+checkNoDuplicateGroupNames groups = checkDupGroupAcc C.cmEmpty groups
+checkDupGroupAcc _ Nil = True
+checkDupGroupAcc seen (Cons (A.SFuncGroup n _ _) rest) =
+  if (C.cmHas n seen)
+    (error (T.charsToStr (C.append ['parseProgram: duplicate definition of '] (C.append n ['\n']))))
+    (checkDupGroupAcc (C.cmPut n True seen) rest)
+
+// == Record expansion & __alts_<Type> ========================================
+
+capFirst Nil = Nil
+capFirst (Cons c cs) = Cons (if (T.isLower c) (c - 32) c) cs
+
+setterName f = C.append ['set'] (capFirst f)
+
+expandRecords records groups0 =
+  let gmap = C.cmSetAll (C.map A.sfgName groups0) C.cmEmpty,
+      canShow = C.cmHas ['strcat'] gmap /\ C.cmHas ['showVal'] gmap in
+  expandRecList canShow records (Nil, Nil)
+
+expandRecList _ Nil acc = acc
+expandRecList !canShow (Cons rd rest) (adtsAcc, gsAcc) =
+  let tn = A.srecTypeName rd,
+      fs = A.srecFields rd,
+      !chk = if (C.all A.srecFieldStrict fs) True
+               (error "records: every record field must be strict (!field)\n"),
+      flags = C.map A.srecFieldStrict fs,
+      cfields = C.map (\f -> A.SConField (A.srecFieldName f) (A.srecFieldName f) (setterName (A.srecFieldName f)) (A.srecFieldType f)) fs,
+      adt = A.SAdt tn Nil (Cons (A.SAdtCon tn flags cfields) Nil),
+      getters = buildRecGetters 0 fs,
+      setters = buildRecSetters tn 0 (C.length fs) fs,
+      ftab = buildRecFieldsTable tn fs,
+      showG = if canShow (Cons (buildRecShow tn fs) Nil) Nil,
+      newGs = C.append getters (C.append setters (Cons ftab showG)) in
+  expandRecList canShow rest (C.append adtsAcc (Cons adt Nil), C.append gsAcc newGs)
+
+buildRecGetters _ Nil = Nil
+buildRecGetters !i (Cons f rest) =
+  let fn = A.srecFieldName f,
+      body = A.SApp ['getField'] (Cons (A.SVar ['__r']) (Cons (A.SNum i) Nil)),
+      g = A.SFuncGroup fn (Cons (A.SClause fn (Cons (A.PVar ['__r'] False) Nil) (A.SPlain body)) Nil) False in
+  Cons g (buildRecGetters (i + 1) rest)
+
+buildRecSetters _ _ _ Nil = Nil
+buildRecSetters tn !i !n (Cons f rest) =
+  let fn = setterName (A.srecFieldName f),
+      args = buildSetterArgs 0 i n,
+      body = A.SCt tn args,
+      g = A.SFuncGroup fn (Cons (A.SClause fn (Cons (A.PVar ['__r'] False) (Cons (A.PVar ['__v'] False) Nil)) (A.SPlain body)) Nil) False in
+  Cons g (buildRecSetters tn (i + 1) n rest)
+
+buildSetterArgs !j !i !n =
+  if (j >= n)
+    Nil
+    (let arg = if (eqnum j i) (A.SVar ['__v']) (A.SApp ['getField'] (Cons (A.SVar ['__r']) (Cons (A.SNum j) Nil))) in
+     Cons arg (buildSetterArgs (j + 1) i n))
+
+buildRecFieldsTable tn fs =
+  let nm = C.append ['__fields_'] tn,
+      lst = C.foldr (\f acc ->
+              A.SCt A.consConName
+                (Cons (A.SCt A.consConName (Cons (A.SStr (A.srecFieldName f))
+                        (Cons (A.SCt A.consConName (Cons (A.SStr (A.styChars (A.srecFieldType f))) (Cons (A.SCt A.nilConName Nil) Nil))) Nil)))
+                      (Cons acc Nil)))
+              (A.SCt A.nilConName Nil) fs in
+  A.SFuncGroup nm (Cons (A.SClause nm Nil (A.SPlain lst)) Nil) False
+
+buildRecShow tn fs =
+  let nm = C.append ['show_'] tn,
+      body = A.SApp ['strcat'] (Cons (A.SStr (C.append tn [' { '])) (Cons (buildShowChain 0 True fs) Nil)) in
+  A.SFuncGroup nm (Cons (A.SClause nm (Cons (A.PVar ['__r'] True) Nil) (A.SPlain body)) Nil) False
+
+buildShowChain _ _ Nil = A.SStr [' }']
+buildShowChain !i !isFirst (Cons f rest) =
+  let lbl = if isFirst (C.append (A.srecFieldName f) [' = ']) (C.append [', '] (C.append (A.srecFieldName f) [' = '])),
+      gf = A.SApp ['getField'] (Cons (A.SVar ['__r']) (Cons (A.SNum i) Nil)),
+      valE = if (T.charsEq (A.styChars (A.srecFieldType f)) ['Bool'])
+               (A.SIf gf (A.SStr ['True']) (A.SStr ['False']))
+               (A.SApp ['showVal'] (Cons gf Nil)) in
+  A.SApp ['strcat'] (Cons (A.SStr lbl) (Cons (A.SApp ['strcat'] (Cons valE (Cons (buildShowChain (i + 1) False rest) Nil))) Nil))
+
+altsGroups Nil = Nil
+altsGroups (Cons (A.SAdt tn _ cs) rest) =
+  if (C.any (\c -> boolNot (C.isNil (A.sadtConFields c))) cs)
+    (let nm = C.append ['__alts_'] tn,
+         txt = T.charsJoin [';'] (C.map altConChars cs),
+         g = A.SFuncGroup nm (Cons (A.SClause nm Nil (A.SPlain (A.SStr txt))) Nil) False in
+     Cons g (altsGroups rest))
+    (altsGroups rest)
+
+altConChars (A.SAdtCon cn flags fields) =
+  if (C.isNil fields)
+    (C.append cn (C.concatMap (\_ -> [',,?']) flags))
+    (C.append cn (C.concatMap (\f -> C.append [','] (C.append (A.scfName f) (C.append [','] (A.styChars (A.scfTy f))))) fields))
+
+// == Tuple ADT synthesis =====================================================
+
+tupleArityOf n =
+  if (T.charsStartsWith ['__Tuple'] n)
+    (C.Some (T.parseIntChars (C.drop 7 n)))
+    C.None
+
+tupleAritiesGroups gs =
+  C.foldl (\m (A.SFuncGroup _ cs _) -> C.foldl tupArClause m cs) C.imEmpty gs
+
+tupArClause m (A.SClause _ ps rhs) =
+  let m1 = C.foldl tupArPat m ps in
+  tupArRhs m1 rhs
+
+tupArPat m (A.PCon n as) =
+  let m1 = case (tupleArityOf n) (C.Some k -> C.imPut k True m) (C.None -> m) in
+  C.foldl tupArPat m1 as
+tupArPat m _ = m
+
+tupArRhs m (A.SPlain b) = tupArExpr m b
+tupArRhs m (A.SGuardedClosed gs eb) = tupArExpr (C.foldl (\m1 (A.SGuard c b) -> tupArExpr (tupArExpr m1 c) b) m gs) eb
+tupArRhs m (A.SGuardedOpen gs) = C.foldl (\m1 (A.SGuard c b) -> tupArExpr (tupArExpr m1 c) b) m gs
+
+tupArExpr m (A.SCt n as) =
+  let m1 = case (tupleArityOf n) (C.Some k -> C.imPut k True m) (C.None -> m) in
+  C.foldl tupArExpr m1 as
+tupArExpr m (A.SIf c t e) = tupArExpr (tupArExpr (tupArExpr m c) t) e
+tupArExpr m (A.SApp _ as) = C.foldl tupArExpr m as
+tupArExpr m (A.SPrim _ as) = C.foldl tupArExpr m as
+tupArExpr m (A.SEq _ _ a b) = tupArExpr (tupArExpr m a) b
+tupArExpr m (A.SCase sc bs) = C.foldl (\m1 (A.SCaseBranch con _ b) ->
+  let m2 = case (tupleArityOf con) (C.Some k -> C.imPut k True m1) (C.None -> m1) in
+  tupArExpr m2 b) (tupArExpr m sc) bs
+tupArExpr m (A.SLet lbs b) = tupArExpr (C.foldl (\m1 (A.SLetBinding _ _ r) -> tupArExpr m1 r) m lbs) b
+tupArExpr m (A.STry b h) = tupArExpr (tupArExpr m b) h
+tupArExpr m (A.SThrow nr p) = tupArExpr (tupArExpr m nr) p
+tupArExpr m (A.SLambda _ b) = tupArExpr m b
+tupArExpr m (A.SListComp hd qs) =
+  C.foldl (\m1 q -> case q (A.SGen p e -> tupArPat (tupArExpr m1 e) p) (A.SFilter e -> tupArExpr m1 e)) (tupArExpr m hd) qs
+tupArExpr m _ = m
+
+imKeys m = imKeysAcc 0 1 m Nil
+imKeysAcc !k !bit C.ImEmpty acc = acc
+imKeysAcc !k !bit (C.ImNode h z o) acc =
+  let acc1 = case h (C.Some _ -> Cons k acc) (C.None -> acc),
+      acc2 = imKeysAcc k (bit * 2) z acc1 in
+  imKeysAcc (k + bit) (bit * 2) o acc2
+
+tupleAdtsFromGroups gs =
+  let m = tupleAritiesGroups gs,
+      ks = imKeys m in
+  C.map (\k -> A.SAdt (tupleConName k) Nil (Cons (A.SAdtCon (tupleConName k) (C.map (\_ -> False) (C.range 0 k)) Nil) Nil)) ks
+
+// == Name and pattern resolution =============================================
+
+conSetOfAdts adts =
+  let base = C.cmSetAll (Cons ['Nil'] (Cons ['Cons'] Nil)) C.cmEmpty in
+  C.foldl (\m (A.SAdt _ _ cs) -> C.foldl (\m2 (A.SAdtCon cn _ _) -> C.cmPut cn True m2) m cs) base adts
+
+resolveProgram adts groups =
+  let conSet = conSetOfAdts adts,
+      topSet = C.cmSetAll (C.map A.sfgName groups) C.cmEmpty in
+  C.map (resolveGroup conSet topSet) groups
+
+resolveGroup conSet topSet (A.SFuncGroup n cs isCfp) =
+  A.SFuncGroup n (C.map (resolveClause conSet topSet) cs) isCfp
+
+resolveClause conSet topSet (A.SClause n ps rhs) =
+  let ps2 = C.map (resolvePat conSet) ps,
+      locs = C.cmSetAll (A.patVarsList ps2) C.cmEmpty in
+  A.SClause n ps2 (resolveRhs conSet topSet locs rhs)
+
+resolvePat conSet (A.PVar n False) =
+  if (C.cmHas n conSet \/ isUpperStart n) (A.PCon n Nil) (A.PVar n False)
+resolvePat conSet (A.PCon c args) = A.PCon c (C.map (resolvePat conSet) args)
+resolvePat _ p = p
+
+resolveRhs conSet topSet locs (A.SPlain b) = A.SPlain (resolveExpr conSet topSet locs b)
+resolveRhs conSet topSet locs (A.SGuardedClosed gs eb) =
+  A.SGuardedClosed (C.map (\(A.SGuard c b) -> A.SGuard (resolveExpr conSet topSet locs c) (resolveExpr conSet topSet locs b)) gs)
+                   (resolveExpr conSet topSet locs eb)
+resolveRhs conSet topSet locs (A.SGuardedOpen gs) =
+  A.SGuardedOpen (C.map (\(A.SGuard c b) -> A.SGuard (resolveExpr conSet topSet locs c) (resolveExpr conSet topSet locs b)) gs)
+
+resolveExpr conSet topSet locs (A.SVar v) =
+  if (C.cmHas v locs) (A.SVar v) (if (C.cmHas v topSet) (A.SApp v Nil) (A.SVar v))
+resolveExpr conSet topSet locs (A.SCt n as) =
+  let as2 = C.map (resolveExpr conSet topSet locs) as in
+  if (C.cmHas n conSet) (A.SCt n as2) (if (C.cmHas n topSet) (A.SApp n as2) (A.SCt n as2))
+resolveExpr conSet topSet locs (A.SApp n as) =
+  A.SApp n (C.map (resolveExpr conSet topSet locs) as)
+resolveExpr conSet topSet locs (A.SPrim o as) =
+  A.SPrim o (C.map (resolveExpr conSet topSet locs) as)
+resolveExpr conSet topSet locs (A.SEq nq eid a b) =
+  A.SEq nq eid (resolveExpr conSet topSet locs a) (resolveExpr conSet topSet locs b)
+resolveExpr conSet topSet locs (A.SIf c t e) =
+  A.SIf (resolveExpr conSet topSet locs c) (resolveExpr conSet topSet locs t) (resolveExpr conSet topSet locs e)
+resolveExpr conSet topSet locs (A.SCase sc bs) =
+  A.SCase (resolveExpr conSet topSet locs sc)
+    (C.map (\(A.SCaseBranch c vs b) -> A.SCaseBranch c vs (resolveExpr conSet topSet (C.cmSetAll vs locs) b)) bs)
+resolveExpr conSet topSet locs (A.SLet lbs b) =
+  let locs2 = C.cmSetAll (C.map A.slbName lbs) locs in
+  A.SLet (C.map (\(A.SLetBinding n s r) -> A.SLetBinding n s (resolveExpr conSet topSet locs2 r)) lbs)
+         (resolveExpr conSet topSet locs2 b)
+resolveExpr conSet topSet locs (A.STry b h) =
+  A.STry (resolveExpr conSet topSet locs b) (resolveExpr conSet topSet locs h)
+resolveExpr conSet topSet locs (A.SThrow nr p) =
+  A.SThrow (resolveExpr conSet topSet locs nr) (resolveExpr conSet topSet locs p)
+resolveExpr conSet topSet locs (A.SLambda ps b) =
+  A.SLambda ps (resolveExpr conSet topSet (C.cmSetAll ps locs) b)
+resolveExpr conSet topSet locs (A.SListComp hd qs) =
+  let !(qs2, locs2) = resolveQuals conSet topSet locs qs in
+  A.SListComp (resolveExpr conSet topSet locs2 hd) qs2
+resolveExpr _ _ _ e = e
+
+resolveQuals _ _ locs Nil = (Nil, locs)
+resolveQuals conSet topSet locs (Cons (A.SGen p e) rest) =
+  let e2 = resolveExpr conSet topSet locs e,
+      p2 = resolvePat conSet p,
+      locs2 = C.cmSetAll (A.patVars p2) locs,
+      !(r2, lf) = resolveQuals conSet topSet locs2 rest in
+  (Cons (A.SGen p2 e2) r2, lf)
+resolveQuals conSet topSet locs (Cons (A.SFilter e) rest) =
+  let e2 = resolveExpr conSet topSet locs e,
+      !(r2, lf) = resolveQuals conSet topSet locs rest in
+  (Cons (A.SFilter e2) r2, lf)
+
+// == Synthetic helpers injected on demand ====================================
+
+groupsUseName nm gs = C.any (\(A.SFuncGroup _ cs _) -> C.any (clauseUsesName nm) cs) gs
+
+clauseUsesName nm (A.SClause _ _ (A.SPlain b)) = exprUsesName nm b
+clauseUsesName nm (A.SClause _ _ (A.SGuardedClosed gs eb)) =
+  C.any (guardUsesName nm) gs \/ exprUsesName nm eb
+clauseUsesName nm (A.SClause _ _ (A.SGuardedOpen gs)) = C.any (guardUsesName nm) gs
+
+guardUsesName nm (A.SGuard c b) = exprUsesName nm c \/ exprUsesName nm b
+
+exprUsesName nm (A.SIf c t e) = exprUsesName nm c \/ exprUsesName nm t \/ exprUsesName nm e
+exprUsesName nm (A.SApp n as) = T.charsEq n nm \/ C.any (exprUsesName nm) as
+exprUsesName nm (A.SPrim _ as) = C.any (exprUsesName nm) as
+exprUsesName nm (A.SEq _ _ a b) = exprUsesName nm a \/ exprUsesName nm b
+exprUsesName nm (A.SCt _ as) = C.any (exprUsesName nm) as
+exprUsesName nm (A.SCase sc bs) = exprUsesName nm sc \/ C.any (\(A.SCaseBranch _ _ b) -> exprUsesName nm b) bs
+exprUsesName nm (A.SLet lbs b) = C.any (\(A.SLetBinding _ _ r) -> exprUsesName nm r) lbs \/ exprUsesName nm b
+exprUsesName nm (A.STry b h) = exprUsesName nm b \/ exprUsesName nm h
+exprUsesName nm (A.SThrow nr p) = exprUsesName nm nr \/ exprUsesName nm p
+exprUsesName nm (A.SLambda _ b) = exprUsesName nm b
+exprUsesName nm (A.SListComp hd qs) =
+  exprUsesName nm hd \/ C.any (\q -> case q (A.SGen _ e -> exprUsesName nm e) (A.SFilter e -> exprUsesName nm e)) qs
+exprUsesName _ _ = False
+
+rangeStepGoGroup =:
+  let recCall = A.SApp ['__rangeStepGo']
+                  (Cons (A.SPrim ['+'] (Cons (A.SVar ['__rsg_cur']) (Cons (A.SVar ['__rsg_step']) Nil)))
+                  (Cons (A.SVar ['__rsg_step']) (Cons (A.SVar ['__rsg_to']) Nil))),
+      asc = A.SIf (A.SPrim ['>'] (Cons (A.SVar ['__rsg_cur']) (Cons (A.SVar ['__rsg_to']) Nil)))
+                  (A.SCt A.nilConName Nil)
+                  (A.SCt A.consConName (Cons (A.SVar ['__rsg_cur']) (Cons recCall Nil))),
+      dsc = A.SIf (A.SPrim ['<'] (Cons (A.SVar ['__rsg_cur']) (Cons (A.SVar ['__rsg_to']) Nil)))
+                  (A.SCt A.nilConName Nil)
+                  (A.SCt A.consConName (Cons (A.SVar ['__rsg_cur']) (Cons recCall Nil))),
+      body = A.SIf (A.SPrim ['>='] (Cons (A.SVar ['__rsg_step']) (Cons (A.SNum 0) Nil))) asc dsc,
+      ps = Cons (A.PVar ['__rsg_cur'] False) (Cons (A.PVar ['__rsg_step'] False) (Cons (A.PVar ['__rsg_to'] False) Nil)) in
+  A.SFuncGroup ['__rangeStepGo'] (Cons (A.SClause ['__rangeStepGo'] ps (A.SPlain body)) Nil) False
+
+rangeGoGroup =:
+  let rec = A.SApp ['__rangeGo'] (Cons (A.SPrim ['+'] (Cons (A.SVar ['__rg_cur']) (Cons (A.SNum 1) Nil))) Nil),
+      body = A.SCt A.consConName (Cons (A.SVar ['__rg_cur']) (Cons rec Nil)) in
+  A.SFuncGroup ['__rangeGo'] (Cons (A.SClause ['__rangeGo'] (Cons (A.PVar ['__rg_cur'] False) Nil) (A.SPlain body)) Nil) False
+
+rangeStepGoOpenGroup =:
+  let rec = A.SApp ['__rangeStepGoOpen']
+              (Cons (A.SPrim ['+'] (Cons (A.SVar ['__rsgo_cur']) (Cons (A.SVar ['__rsgo_step']) Nil)))
+              (Cons (A.SVar ['__rsgo_step']) Nil)),
+      body = A.SCt A.consConName (Cons (A.SVar ['__rsgo_cur']) (Cons rec Nil)),
+      ps = Cons (A.PVar ['__rsgo_cur'] False) (Cons (A.PVar ['__rsgo_step'] False) Nil) in
+  A.SFuncGroup ['__rangeStepGoOpen'] (Cons (A.SClause ['__rangeStepGoOpen'] ps (A.SPlain body)) Nil) False
+
+rangeCharsGroup =:
+  let bNil = A.SCaseBranch A.nilConName Nil (A.SCt A.nilConName Nil),
+      bCons = A.SCaseBranch A.consConName (Cons ['__cl_x'] (Cons ['__cl_r'] Nil))
+                (A.SCt A.consConName (Cons (A.SApp ['chr'] (Cons (A.SVar ['__cl_x']) Nil))
+                                           (Cons (A.SApp ['__rangeChars'] (Cons (A.SVar ['__cl_r']) Nil)) Nil))),
+      body = A.SCase (A.SVar ['__cl_xs']) (Cons bNil (Cons bCons Nil)) in
+  A.SFuncGroup ['__rangeChars'] (Cons (A.SClause ['__rangeChars'] (Cons (A.PVar ['__cl_xs'] False) Nil) (A.SPlain body)) Nil) False
+
+zip2Group =:
+  let pair = A.SCt ['__Tuple2'] (Cons (A.SVar ['__z2_x']) (Cons (A.SVar ['__z2_y']) Nil)),
+      rec = A.SApp ['__zip2'] (Cons (A.SVar ['__z2_xs2']) (Cons (A.SVar ['__z2_ys2']) Nil)),
+      inNil = A.SCaseBranch A.nilConName Nil (A.SCt A.nilConName Nil),
+      inCons = A.SCaseBranch A.consConName (Cons ['__z2_y'] (Cons ['__z2_ys2'] Nil)) (A.SCt A.consConName (Cons pair (Cons rec Nil))),
+      inCase = A.SCase (A.SVar ['__z2_ys']) (Cons inNil (Cons inCons Nil)),
+      outNil = A.SCaseBranch A.nilConName Nil (A.SCt A.nilConName Nil),
+      outCons = A.SCaseBranch A.consConName (Cons ['__z2_x'] (Cons ['__z2_xs2'] Nil)) inCase,
+      body = A.SCase (A.SVar ['__z2_xs']) (Cons outNil (Cons outCons Nil)),
+      ps = Cons (A.PVar ['__z2_xs'] False) (Cons (A.PVar ['__z2_ys'] False) Nil) in
+  A.SFuncGroup ['__zip2'] (Cons (A.SClause ['__zip2'] ps (A.SPlain body)) Nil) False
+
+fstrShowGroup =:
+  let tid = A.SVar ['__fs_tid'],
+      x = A.SVar ['__fs_x'],
+      bInt = A.SApp ['list2str'] (Cons (A.SApp ['itoa'] (Cons x Nil)) Nil),
+      bFlt = A.SApp ['ftoa'] (Cons x Nil),
+      bChr = A.SApp ['list2str'] (Cons (A.SCt A.consConName (Cons x (Cons (A.SCt A.nilConName Nil) Nil))) Nil),
+      bCon = A.SApp ['constrName'] (Cons x Nil),
+      chain =
+        A.SIf (A.SPrim A.eqOp (Cons tid (Cons (A.SNum 1) Nil))) bInt
+        (A.SIf (A.SPrim A.eqOp (Cons tid (Cons (A.SNum 2) Nil))) bFlt
+        (A.SIf (A.SPrim A.eqOp (Cons tid (Cons (A.SNum 3) Nil))) x
+        (A.SIf (A.SPrim A.eqOp (Cons tid (Cons (A.SNum (0 - 1)) Nil))) bChr bCon))),
+      body = A.SLet (Cons (A.SLetBinding ['__fs_tid'] False (A.SApp ['typeId'] (Cons x Nil))) Nil) chain in
+  A.SFuncGroup ['__fstrShow'] (Cons (A.SClause ['__fstrShow'] (Cons (A.PVar ['__fs_x'] False) Nil) (A.SPlain body)) Nil) False
+
+addRangeIfUsed groups full =
+  if (groupsUseName ['__rangeStepGo'] groups \/ groupsUseName ['__rangeGo'] groups \/ groupsUseName ['__rangeStepGoOpen'] groups)
+    (C.append full (Cons rangeStepGoGroup (Cons rangeGoGroup (Cons rangeStepGoOpenGroup
+      (if (groupsUseName ['__rangeChars'] groups) (Cons rangeCharsGroup Nil) Nil)))))
+    full
+
+addZip2IfUsed groups full =
+  if (groupsUseName ['__zip2'] groups) (C.append full (Cons zip2Group Nil)) full
+
+addFStrIfUsed groups full =
+  if (groupsUseName ['__fstrShow'] groups) (C.append full (Cons fstrShowGroup Nil)) full
+
+// == Top-level program parsing ===============================================
+
+isBlankLine Nil = True
+isBlankLine (Cons c rest) = if (T.isSpace c) (isBlankLine rest) False
+
+parseLines userOps Nil (clsAcc, helpersAcc, adtsAcc, recsAcc, cafsAcc) =
+  (C.reverse clsAcc, C.reverse helpersAcc, C.reverse adtsAcc, C.reverse recsAcc, C.reverse cafsAcc)
+parseLines userOps (Cons line rest) (clsAcc, helpersAcc, adtsAcc, recsAcc, cafsAcc)
+  | isBlankLine line \/ startsWithOpDecl line =
+    parseLines userOps rest (clsAcc, helpersAcc, adtsAcc, recsAcc, cafsAcc)
+  | L.startsWithDoubleColon (L.skipSpaces line) =
+    case (parseAdtDecl (L.skipSpaces line))
+      (AOAdt adt   -> parseLines userOps rest (clsAcc, helpersAcc, Cons adt adtsAcc, recsAcc, cafsAcc))
+      (AORecord rd -> parseLines userOps rest (clsAcc, helpersAcc, adtsAcc, Cons rd recsAcc, cafsAcc))
+  | otherwise =
+    let !(cs, isCaf, extra) = parseClauseLine userOps line,
+        cafs2 = if isCaf
+                  (case cs (Cons c _ -> Cons (A.sclauseName c) cafsAcc) (Nil -> cafsAcc))
+                  cafsAcc in
+    parseLines userOps rest (C.append (C.reverse cs) clsAcc, C.append (C.reverse extra) helpersAcc, adtsAcc, recsAcc, cafs2)
+
+parseProgramText text = parseProgramTextOps Nil False text
+parseProgramTextCfp text = parseProgramTextOps (Cons cfpReadDecl Nil) True text
+
+parseProgramTextOps extraOps !isCfp text =
+  let text1 = if isCfp text (L.expandMultilineStrings text),
+      lns = L.mergeContinuations (C.map L.stripComment (A.linesOf text1)),
+      userOps = C.append extraOps (extractOperatorDecls lns),
+      !(cls, helpers, plAdts, plRecs, cafs) = parseLines userOps lns (Nil, Nil, Nil, Nil, Nil),
+      groups0 = C.map (\(A.SFuncGroup n cs _) -> A.SFuncGroup n cs isCfp) (groupClauses (C.append cls helpers)),
+      tupleAdts = tupleAdtsFromGroups groups0,
+      !(reAdts, reGroups0) = expandRecords plRecs groups0,
+      reGroups = C.map (\(A.SFuncGroup n cs _) -> A.SFuncGroup n cs isCfp) reGroups0,
+      altsGs = C.map (\(A.SFuncGroup n cs _) -> A.SFuncGroup n cs isCfp) (altsGroups plAdts),
+      groups = C.append groups0 (C.append reGroups altsGs),
+      adts = C.append reAdts (C.append tupleAdts plAdts),
+      !chk1 = checkNoDuplicateGroupNames groups,
+      !chk2 = checkCafGroups cafs groups,
+      resolved = resolveProgram adts groups,
+      finalGs = addFStrIfUsed groups (addZip2IfUsed groups (addRangeIfUsed groups resolved)) in
+  A.SProgram finalGs adts cafs
+
+// == Unique eqId assignment for == / != call sites ===========================
+
+tagEqIds (A.SProgram gs adts cafs) =
+  let !(gs2, n) = tagEqGroups 1 gs in
+  (A.SProgram gs2 adts cafs, n)
+
+tagEqGroups !id Nil = (Nil, id)
+tagEqGroups !id (Cons (A.SFuncGroup n cs isCfp) rest) =
+  if isCfp
+    (let !(rest2, id2) = tagEqGroups id rest in
+     (Cons (A.SFuncGroup n cs True) rest2, id2))
+    (let !(cs2, id1) = tagEqClauses id cs,
+         !(rest2, id2) = tagEqGroups id1 rest in
+     (Cons (A.SFuncGroup n cs2 False) rest2, id2))
+
+tagEqClauses !id Nil = (Nil, id)
+tagEqClauses !id (Cons (A.SClause n ps rhs) rest) =
+  let !(rhs2, id1) = tagEqRhs id rhs,
+      !(rest2, id2) = tagEqClauses id1 rest in
+  (Cons (A.SClause n ps rhs2) rest2, id2)
+
+tagEqRhs !id (A.SPlain b) =
+  let !(b2, id1) = tagEqExpr id b in (A.SPlain b2, id1)
+tagEqRhs !id (A.SGuardedClosed gs eb) =
+  let !(gs2, id1) = tagEqGuards id gs,
+      !(eb2, id2) = tagEqExpr id1 eb in
+  (A.SGuardedClosed gs2 eb2, id2)
+tagEqRhs !id (A.SGuardedOpen gs) =
+  let !(gs2, id1) = tagEqGuards id gs in (A.SGuardedOpen gs2, id1)
+
+tagEqGuards !id Nil = (Nil, id)
+tagEqGuards !id (Cons (A.SGuard c b) rest) =
+  let !(c2, id1) = tagEqExpr id c,
+      !(b2, id2) = tagEqExpr id1 b,
+      !(rest2, id3) = tagEqGuards id2 rest in
+  (Cons (A.SGuard c2 b2) rest2, id3)
+
+tagEqExpr !id (A.SEq nq _ a b) =
+  let !myId = id,
+      !(a2, id1) = tagEqExpr (id + 1) a,
+      !(b2, id2) = tagEqExpr id1 b in
+  (A.SEq nq myId a2 b2, id2)
+tagEqExpr !id (A.SIf c t e) =
+  let !(c2, id1) = tagEqExpr id c,
+      !(t2, id2) = tagEqExpr id1 t,
+      !(e2, id3) = tagEqExpr id2 e in
+  (A.SIf c2 t2 e2, id3)
+tagEqExpr !id (A.SApp n as) =
+  let !(as2, id1) = tagEqList id as in (A.SApp n as2, id1)
+tagEqExpr !id (A.SPrim o as) =
+  let !(as2, id1) = tagEqList id as in (A.SPrim o as2, id1)
+tagEqExpr !id (A.SCt n as) =
+  let !(as2, id1) = tagEqList id as in (A.SCt n as2, id1)
+tagEqExpr !id (A.SCase sc bs) =
+  let !(sc2, id1) = tagEqExpr id sc,
+      !(bs2, id2) = tagEqBranches id1 bs in
+  (A.SCase sc2 bs2, id2)
+tagEqExpr !id (A.SLet lbs b) =
+  let !(lbs2, id1) = tagEqBinds id lbs,
+      !(b2, id2) = tagEqExpr id1 b in
+  (A.SLet lbs2 b2, id2)
+tagEqExpr !id (A.STry b h) =
+  let !(b2, id1) = tagEqExpr id b,
+      !(h2, id2) = tagEqExpr id1 h in
+  (A.STry b2 h2, id2)
+tagEqExpr !id (A.SThrow nr p) =
+  let !(nr2, id1) = tagEqExpr id nr,
+      !(p2, id2) = tagEqExpr id1 p in
+  (A.SThrow nr2 p2, id2)
+tagEqExpr !id (A.SLambda ps b) =
+  let !(b2, id1) = tagEqExpr id b in (A.SLambda ps b2, id1)
+tagEqExpr !id (A.SListComp hd qs) =
+  let !(hd2, id1) = tagEqExpr id hd,
+      !(qs2, id2) = tagEqQuals id1 qs in
+  (A.SListComp hd2 qs2, id2)
+tagEqExpr !id e = (e, id)
+
+tagEqList !id Nil = (Nil, id)
+tagEqList !id (Cons e rest) =
+  let !(e2, id1) = tagEqExpr id e,
+      !(rest2, id2) = tagEqList id1 rest in
+  (Cons e2 rest2, id2)
+
+tagEqBranches !id Nil = (Nil, id)
+tagEqBranches !id (Cons (A.SCaseBranch c vs b) rest) =
+  let !(b2, id1) = tagEqExpr id b,
+      !(rest2, id2) = tagEqBranches id1 rest in
+  (Cons (A.SCaseBranch c vs b2) rest2, id2)
+
+tagEqBinds !id Nil = (Nil, id)
+tagEqBinds !id (Cons (A.SLetBinding n s r) rest) =
+  let !(r2, id1) = tagEqExpr id r,
+      !(rest2, id2) = tagEqBinds id1 rest in
+  (Cons (A.SLetBinding n s r2) rest2, id2)
+
+tagEqQuals !id Nil = (Nil, id)
+tagEqQuals !id (Cons (A.SGen p e) rest) =
+  let !(e2, id1) = tagEqExpr id e,
+      !(rest2, id2) = tagEqQuals id1 rest in
+  (Cons (A.SGen p e2) rest2, id2)
+tagEqQuals !id (Cons (A.SFilter e) rest) =
+  let !(e2, id1) = tagEqExpr id e,
+      !(rest2, id2) = tagEqQuals id1 rest in
+  (Cons (A.SFilter e2) rest2, id2)

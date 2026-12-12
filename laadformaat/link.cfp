@@ -1,0 +1,591 @@
+// link.cfp: linking a REPL chunk with the session, in Sapl (10 October 2026,
+// docs/2026-10-10_samenvoegen_in_sapl_plan.md). What vm.cpp's
+// loadChunkExperiment did in C (types by name, external names, CAF slots,
+// shifting), but with the session's metadata as a value (LkImg) instead
+// of in global C tables. Output: a linked chunk (a .jvb with
+// absolute addresses, without open labels, with the entry in it) that the VM only
+// copies with `lookup "@install:<bytes>"`, plus the new LkImg.
+//
+// Self-contained (no stdlib), all names start with `lk`: the REPL takes it in
+// with #import. Only words of 4 bytes (like every chunk from gen1).
+
+// == Bytes =====================================================================
+
+lkByte s !i = ord (strat i s)
+lkU32 s !i = lkByte s i + 256 * lkByte s (i + 1) + 65536 * lkByte s (i + 2) + 16777216 * lkByte s (i + 3)
+lkTwo31 = 65536 * 32768
+lkTwo32 = 65536 * 65536
+lkSigned !u = if (u >= lkTwo31) (u - lkTwo32) u
+lkI32 s !i = lkSigned (lkU32 s i)
+
+lkZeroFrom s !i = if (lkByte s i == 0) i (lkZeroFrom s (i + 1))
+lkCStr s !i = strslice s i (lkZeroFrom s i)
+
+lkStrEq a b = if (strlen a == strlen b) (lkStrEqAt a b 0 (strlen a)) False
+lkStrEqAt a b !i !n = if (i >= n) True (if (lkByte a i == lkByte b i) (lkStrEqAt a b (i + 1) n) False)
+
+lkEndsLazy s = if (strlen s > 5) (lkStrEq (strslice s (strlen s - 5) (strlen s)) "_lazy") False
+
+// == Lists ===================================================================
+
+::LkL = LkNil | LkCons x xs
+
+lkRev xs = lkRevAcc xs LkNil
+lkRevAcc xs acc = case xs (LkNil -> acc) (LkCons x r -> lkRevAcc r (LkCons x acc))
+lkLen xs = lkLenAcc xs 0
+lkLenAcc xs !n = case xs (LkNil -> n) (LkCons x r -> lkLenAcc r (n + 1))
+lkAppend xs ys = case xs (LkNil -> ys) (LkCons x r -> LkCons x (lkAppend r ys))
+lkNth xs !k = case xs (LkNil -> error "link: index outside the list") (LkCons x r -> if (k == 0) x (lkNth r (k - 1)))
+
+// == A tree by name (hash, then the name) =======================================
+
+::LkT = LkLeaf | LkNode !h k v l r
+
+lkHash s = lkHashAt s 0 (strlen s) 7
+lkHashAt s !i !n !h = if (i >= n) h (lkHashAt s (i + 1) n ((h * 31 + lkByte s i) % 1000003))
+
+lkGet t key d = lkGetH t (lkHash key) key d
+lkGetH t !h key d = case t (LkLeaf -> d) (LkNode h2 k v l r -> lkGetN h h2 key k v l r d)
+lkGetN h h2 key k v l r d =
+  if (h < h2) (lkGetH l h key d)
+  (if (h > h2) (lkGetH r h key d)
+  (if (lkStrEq key k) v (lkGetH r h key d)))
+
+lkPut t key v = lkPutH t (lkHash key) key v
+lkPutH t !h key v = case t (LkLeaf -> LkNode h key v LkLeaf LkLeaf) (LkNode h2 k v2 l r -> lkPutN h h2 key v k v2 l r)
+lkPutN h h2 key v k v2 l r =
+  if (h < h2) (LkNode h2 k v2 (lkPutH l h key v) r)
+  (if (h > h2) (LkNode h2 k v2 l (lkPutH r h key v))
+  (if (lkStrEq key k) (LkNode h2 k v l r) (LkNode h2 k v2 l (lkPutH r h key v))))
+
+// == Reading a .jvb ============================================================
+// LkJ: the bytes and the offsets of the sections (-1: missing).
+
+::LkJ = LkJ bytes !code !ncode !strs !pool !funcs !types !labels !flts !fltsLen
+
+lkRead s =
+  if (strlen s < 16) (error "link: not a .jvb")
+  (if (lkStrEq (strslice s 0 4) "JVB0") (lkReadOk s) (error "link: not a .jvb"))
+lkReadOk s =
+  if (lkU32 s 8 == 4)
+    (LkJ s (lkSec s 1 0) (lkSec s 1 1 / 4) (lkSec s 2 0) (lkSec s 3 0) (lkSec s 4 0) (lkSec s 5 0) (lkSec s 6 0) (lkSec s 8 0) (lkSec s 8 1))
+    (error "link: only words of 4 bytes")
+
+// Offset (which 0) or length (which 1) of section id, or -1.
+lkSec s !id !which = lkSecFind s id 0 (lkU32 s 12) which
+lkSecFind s !id !k !n !which = if (k >= n) (0 - 1) (lkSecAt s id k n which)
+lkSecAt s id k n which = if (lkU32 s (16 + 12 * k) == id) (lkU32 s (20 + 12 * k + 4 * which)) (lkSecFind s id (k + 1) n which)
+
+lkjBytes j = case j (LkJ s c nc st p f t l fl fll -> s)
+lkjWord j !k = case j (LkJ s c nc st p f t l fl fll -> lkI32 s (c + 4 * k))
+lkjNCode j = case j (LkJ s c nc st p f t l fl fll -> nc)
+lkjName j !o = case j (LkJ s c nc st p f t l fl fll -> lkCStr s (p + o))
+lkjNStr j = case j (LkJ s c nc st p f t l fl fll -> lkU32 s st)
+lkjStr j !k = case j (LkJ s c nc st p f t l fl fll -> lkCStr s (st + 4 + 4 * lkU32 s st + lkU32 s (st + 4 + 4 * k)))
+lkjNFunc j = case j (LkJ s c nc st p f t l fl fll -> lkU32 s f)
+lkjFuncField j !k !fld = case j (LkJ s c nc st p f t l fl fll -> lkU32 s (f + 4 + 20 * k + 4 * fld))
+lkjNLabel j = case j (LkJ s c nc st p f t l fl fll -> lkU32 s l)
+lkjLabelName j !k = case j (LkJ s c nc st p f t l fl fll -> lkCStr s (p + lkU32 s (l + 8 + 8 * k)))
+lkjTypesOff j = case j (LkJ s c nc st p f t l fl fll -> t)
+lkjFlts j = case j (LkJ s c nc st p f t l fl fll -> if (fl < 0) "" (strslice s fl (fl + fll)))
+
+// The chunk's function items: LkFn address name arity strictness lazy.
+::LkFn = LkFn !addr name !arity strict !lazy
+
+lkjFuncs j = lkjFuncsFrom j 0 (lkjNFunc j)
+lkjFuncsFrom j !k !n = if (k >= n) LkNil (LkCons (lkjFunc j k) (lkjFuncsFrom j (k + 1) n))
+lkjFunc j k = LkFn (lkjFuncField j k 0) (lkjName j (lkjFuncField j k 1)) (lkjFuncField j k 2) (lkjName j (lkjFuncField j k 3)) (lkjFuncField j k 4)
+
+lkFnAddr f = case f (LkFn a n ar st lz -> a)
+lkFnName f = case f (LkFn a n ar st lz -> n)
+
+// The types: LkTy type-id name constructors (LkL of LkC name arity).
+::LkTy = LkTy !tid name cons
+::LkC = LkC name !arity
+
+lkjTypes j = case j (LkJ s c nc st p f t l fl fll -> lkjTypesAt j s (t + 8) (lkU32 s (t + 4)))
+lkjTypesAt j s !pos !n = if (n == 0) LkNil (lkjTypeAt j s pos n (lkU32 s (pos + 8)))
+lkjTypeAt j s pos n nc =
+  LkCons (LkTy (lkU32 s pos) (lkjName j (lkU32 s (pos + 4))) (lkjCons j s (pos + 12) nc))
+         (lkjTypesAt j s (pos + 12 + 8 * nc) (n - 1))
+lkjCons j s !pos !n = if (n == 0) LkNil (LkCons (LkC (lkjName j (lkU32 s pos)) (lkU32 s (pos + 4))) (lkjCons j s (pos + 8) (n - 1)))
+
+lkTyTid t = case t (LkTy i n cs -> i)
+lkTyName t = case t (LkTy i n cs -> n)
+lkTyCons t = case t (LkTy i n cs -> cs)
+
+lkSameCons as bs =
+  case as
+    (LkNil -> lkIsNil bs)
+    (LkCons a ar -> lkSameConsC a ar bs)
+lkSameConsC a ar bs = case bs (LkNil -> False) (LkCons b br -> if (lkSameC a b) (lkSameCons ar br) False)
+lkSameC a b = case a (LkC n1 a1 -> case b (LkC n2 a2 -> if (a1 == a2) (lkStrEq n1 n2) False))
+lkIsNil xs = case xs (LkNil -> True) (LkCons x r -> False)
+
+// == The session: LkImg ==========================================================
+// funcs: name -> LkF count previous last (the addresses of the function items
+// with that name, in load order; two per function: strict, then lazy);
+// types: the loaded types (LkTy, in load order); cafs: name -> slot;
+// nextTid/nextCaf: the next free slot according to this session (the VM can
+// be further, after an :undo: then the VM's count wins, see lkLink).
+
+::LkImg = LkImg funcs types cafs !nextTid !nextCaf
+::LkF = LkF !cnt !prev !last vers
+
+lkImgFuncsOf i = case i (LkImg f t c nt nc -> f)
+lkImgTypesOf i = case i (LkImg f t c nt nc -> t)
+lkImgCafsOf i = case i (LkImg f t c nt nc -> c)
+lkImgNextTid i = case i (LkImg f t c nt nc -> nt)
+lkImgNextCaf i = case i (LkImg f t c nt nc -> nc)
+
+// `vers`: all addresses of the function items with this name, in load order
+// (two per version: strict, lazy; 11 October 2026), so that an older
+// version can be found too.
+lkNoF = LkF 0 0 0 LkNil
+lkFAdd f !addr = case f (LkF c p l v -> LkF (c + 1) l addr (lkAppend v (LkCons addr LkNil)))
+lkAddFunc t name !addr = lkPut t name (lkFAdd (lkGet t name lkNoF) addr)
+
+// The address of the last version: the strict entry (the last item but one)
+// or the lazy one (the last); -1 if the name is unknown.
+lkFuncAddr img name !lazy = lkFuncAddrF (lkGet (lkImgFuncsOf img) name lkNoF) lazy
+lkFuncAddrF f !lazy = case f (LkF c p l v -> if (c == 0) (0 - 1) (if (lazy == 1) l (if (c >= 2) p l)))
+
+// The initial state: the functions of the running program that are in `defs`
+// (the prelude's interface: per line a name, then arity and
+// strictness), and all types of the running program. The addresses per name
+// come from `lookup "@meta:faddrs:<name>"` (the VM searches in C), so that only
+// the ~70 names of the prelude come by and not all functions of the REPL.
+lkInitial defs =
+  let !ts = lookup "@meta:types",
+      !pool = lookup "@meta:pool" in
+  LkImg (lkInitNames defs 0 (strlen defs) LkLeaf) (lkInitTypes ts pool 2 (get 1 ts)) LkLeaf (lkMaxTid ts 2 (get 1 ts) 4 + 1) 0
+
+// Per line the first word, with the addresses of its function items.
+lkInitNames s !i !n t = if (i >= n) t (lkInitLine s i n t (lkWordEnd s i n))
+lkInitLine s i n t e = lkInitNames s (lkLineEnd s e n + 1) n (lkInitName s i e t)
+lkInitName s i e t = if (e > i) (lkInitAddrs t (strslice s i e) (lookup (strappend "@meta:faddrs:" (strslice s i e))) 0) t
+lkInitAddrs t name addrs !k = if (k >= strlen addrs) t (lkInitAddrs (lkAddFunc t name (get k addrs)) name addrs (k + 1))
+lkWordEnd s !i !n = if (i >= n) i (if (lkByte s i <= 32) i (lkWordEnd s (i + 1) n))
+lkLineEnd s !i !n = if (i >= n) i (if (lkByte s i == 10) i (lkLineEnd s (i + 1) n))
+
+lkInitTypes ts pool !pos !n = if (n == 0) LkNil (lkInitType ts pool pos n (get (pos + 2) ts))
+lkInitType ts pool pos n nc =
+  LkCons (LkTy (get pos ts) (lkCStr pool (get (pos + 1) ts)) (lkInitCons ts pool (pos + 3) nc))
+         (lkInitTypes ts pool (pos + 3 + 2 * nc) (n - 1))
+lkInitCons ts pool !pos !n = if (n == 0) LkNil (LkCons (LkC (lkCStr pool (get pos ts)) (get (pos + 1) ts)) (lkInitCons ts pool (pos + 2) (n - 1)))
+lkMaxTid ts !pos !n !m = if (n == 0) m (lkMaxTid ts (pos + 3 + 2 * get (pos + 2) ts) (n - 1) (lkMax m (get pos ts)))
+lkMax !a !b = if (a > b) a b
+
+// == Linking ====================================================================
+
+// The result: the linked chunk (bytes for @install) and the new session.
+::LkR = LkR linked img
+
+lkLinked r = case r (LkR b i -> b)
+lkNewImg r = case r (LkR b i -> i)
+
+// The limits come from the VM (the chunk goes after the code; new types and
+// CAFs after everything there is already, also what an :undo took out of the session).
+lkLink img bytes =
+  let !j = lkRead bytes,
+      !base = lookup "@meta:codeend",
+      !nstr0 = lookup "@meta:nstrings",
+      !vmCafs = lookup "@meta:ncafs",
+      !vmTid = lookup "@meta:nexttid" in
+  lkLinkJ img j base nstr0 (lkMax (lkImgNextCaf img) vmCafs) (lkMax (lkImgNextTid img) vmTid)
+
+::LkTm = LkTm !from !to !isNew
+
+lkLinkJ img j !base !nstr0 !caf0 !tid0 =
+  let funcs = lkjFuncs j,
+      tmap = lkTidMap (lkImgTypesOf img) (lkjTypes j) tid0,
+      cafs = lkCafs img j funcs 0 0 caf0,
+      tsize = lkjNCode j - 1,
+      !chk = lkCheckRefs img j cafs 0 tsize,
+      start = lkStartAddr funcs,
+      code = lkCode img j tmap cafs base nstr0 0 tsize LkNil LkNil,
+      entry = lkEntry j cafs base start,
+      newFuncs = lkChunkFuncs funcs base,
+      newTypes = lkNewTypes (lkjTypes j) tmap in
+  LkR (lkWriteLinked j code entry base nstr0 newFuncs newTypes)
+      (LkImg (lkImgFuncs (lkImgFuncsOf img) newFuncs) (lkAppend (lkImgTypesOf img) newTypes) (lkImgCafs (lkImgCafsOf img) cafs)
+             (lkTidAfter tmap tid0) (lkCafAfter cafs caf0))
+
+// -- types: the same type if name and constructors are equal (the most recently
+// loaded one), otherwise a new type id.
+lkTidMap known chunkTypes !next =
+  case chunkTypes
+    (LkNil -> LkNil)
+    (LkCons t r -> lkTidMapT known t r next (lkFindType known t (0 - 1)))
+lkTidMapT known t r next found =
+  if (found >= 0) (LkCons (LkTm (lkTyTid t) found 0) (lkTidMap known r next))
+  (LkCons (LkTm (lkTyTid t) next 1) (lkTidMap known r (next + 1)))
+lkFindType known t !found =
+  case known
+    (LkNil -> found)
+    (LkCons k r -> lkFindType r t (lkFindTypeK k t found))
+lkFindTypeK k t found = if (lkStrEq (lkTyName k) (lkTyName t)) (lkFindTypeC k t found) found
+lkFindTypeC k t found = if (lkSameCons (lkTyCons k) (lkTyCons t)) (lkTyTid k) found
+
+lkTidOf tmap !from = case tmap (LkNil -> 0 - 1) (LkCons m r -> case m (LkTm f t n -> if (f == from) t (lkTidOf r from)))
+lkTidAfter tmap !next = case tmap (LkNil -> next) (LkCons m r -> case m (LkTm f t n -> lkTidAfter r (if (n == 1) (lkMax next (t + 1)) next)))
+
+lkNewTypes chunkTypes tmap =
+  case chunkTypes
+    (LkNil -> LkNil)
+    (LkCons t r -> lkNewTypesT t r tmap (lkIsNewTid tmap (lkTyTid t)))
+lkNewTypesT t r tmap isNew =
+  if (isNew) (LkCons (LkTy (lkTidOf tmap (lkTyTid t)) (lkTyName t) (lkTyCons t)) (lkNewTypes r tmap)) (lkNewTypes r tmap)
+lkIsNewTid tmap !from = case tmap (LkNil -> False) (LkCons m r -> case m (LkTm f t n -> if (f == from) (n == 1) (lkIsNewTid r from)))
+
+// -- CAFs: the prologue, per CAF `pushfunc 0 L; create 1 3; setcaf k`.
+::LkCaf = LkCaf name !at !own !slot
+
+lkCafName c = case c (LkCaf n a o s -> n)
+lkCafAtOf c = case c (LkCaf n a o s -> a)
+lkCafOwnOf c = case c (LkCaf n a o s -> o)
+lkCafSlot c = case c (LkCaf n a o s -> s)
+
+lkCafs img j funcs !i !k !next =
+  if (lkIsCafTriple j i) (lkCafAt img j funcs i k next (lkjWord j (i + 2))) LkNil
+lkIsCafTriple j !i =
+  if (i + 9 > lkjNCode j - 1) False
+  (if (lkjWord j i == lkOp_PUSHFUNCNR) (if (lkjWord j (i + 3) == lkOp_CREATE) (if (lkjWord j (i + 6) == lkOp__AUX) (lkjWord j (i + 7) == lkAux_SetCaf) False) False) False)
+lkCafAt img j funcs i k next w =
+  if (lkjWord j (i + 8) == k) (lkCafW img j funcs i k next w) (error "loadcode: CAFs in the prologue not in slot order")
+lkCafW img j funcs i k next w =
+  if (w >= 0) (lkCafOwn img j funcs i k next (lkFuncNameAt funcs w ""))
+  (lkCafExt img j funcs i k next (lkjLabelName j (0 - w - 1)))
+lkCafOwn img j funcs i k next name =
+  if (strlen name == 0) (error "loadcode: own CAF without a name in the metadata")
+  (lkCafRest name (LkCaf name i 1 next) (lkCafs img j funcs (i + 9) (k + 1) (next + 1)))
+lkCafExt img j funcs i k next name = lkCafExtS img j funcs i k next name (lkGet (lkImgCafsOf img) name (0 - 1))
+lkCafExtS img j funcs i k next name slot =
+  if (slot < 0) (error (strappend "loadcode: unknown CAF " name))
+  (lkCafRest name (LkCaf name i 0 slot) (lkCafs img j funcs (i + 9) (k + 1) next))
+lkCafRest name c rest = if (lkCafHas rest name) (error (strappend "loadcode: CAF twice in the prologue: " name)) (LkCons c rest)
+lkCafHas cs name = case cs (LkNil -> False) (LkCons c r -> if (lkStrEq (lkCafName c) name) True (lkCafHas r name))
+
+// The name of the (last) function item at address a.
+lkFuncNameAt fs !a found = case fs (LkNil -> found) (LkCons f r -> lkFuncNameAt r a (if (lkFnAddr f == a) (lkFnName f) found))
+
+lkCafAfter cafs !next = case cafs (LkNil -> next) (LkCons c r -> lkCafAfter r (if (lkCafOwnOf c == 1) (lkMax next (lkCafSlot c + 1)) next))
+
+lkImgCafs t cafs = case cafs (LkNil -> t) (LkCons c r -> lkImgCafs (if (lkCafOwnOf c == 1) (lkPut t (lkCafName c) (lkCafSlot c)) t) r)
+
+// -- the length of an instruction: lkGLen in the generated block below
+// (from vm/instructions.tab; until 12 October 2026 a table of its own, by hand).
+lkLen1 j !i = lkGLen j i (lkjWord j i)
+
+// === BEGIN GEGENEREERD door vm/generate.cfp uit vm/instructions.tab: niet met de hand bewerken (bash vm/generate.sh) ===
+// The opcodes and the subcodes of _AUX.
+lkOp_BIPUSH = 0
+lkOp_IADD = 1
+lkOp_ISUB = 2
+lkOp_IMULT = 3
+lkOp_IDIV = 4
+lkOp_IMOD = 5
+lkOp_IFLTLV = 6
+lkOp_IFEQ = 7
+lkOp_IFNEQ = 8
+lkOp_IFLT = 9
+lkOp_IFLE = 10
+lkOp_IFCMP = 11
+lkOp_CALL = 12
+lkOp_IRETURN = 13
+lkOp_IRETURN_CONST = 14
+lkOp_INC = 15
+lkOp_DEC = 16
+lkOp_DUP = 17
+lkOp_PRINT = 18
+lkOp_LOAD = 19
+lkOp_STORE = 20
+lkOp_LOADADD = 21
+lkOp_SWAP = 22
+lkOp_UPDSP = 23
+lkOp_STOP = 24
+lkOp_CREATE = 25
+lkOp_PUSHFUNCNR = 26
+lkOp_JMPT_LV = 27
+lkOp_LOAD_FORCE = 28
+lkOp_UPDATE = 29
+lkOp_LOAD_EVAL = 30
+lkOp_EVAL = 31
+lkOp_BOX = 32
+lkOp_CCREATE = 33
+lkOp_DEBUG = 34
+lkOp_JMP = 35
+lkOp_TAILCALL = 36
+lkOp_JMPT = 37
+lkOp_ARRAY_CREATE_STATIC = 38
+lkOp_ARRAY_CREATE_DYNAMIC = 39
+lkOp_ARRAY_GET = 40
+lkOp_ARRAY_SET = 41
+lkOp_ARRAY_SIZE = 42
+lkOp_CCREATE_RETURN = 43
+lkOp_LOAD_TAILCALL = 44
+lkOp_EVAL_LOCAL = 45
+lkOp_FDIV = 46
+lkOp_FLOATOP = 47
+lkOp_LOAD2 = 48
+lkOp_PUSHC = 49
+lkOp__AUX = 50
+lkOp_FORCE = 51
+lkOp_EVALAP = 52
+lkAux_IsValue = 0
+lkAux_GetType = 1
+lkAux_NewArray = 2
+lkAux_IsType = 3
+lkAux_JMPTable = 4
+lkAux_GetMeta = 5
+lkAux_SetMeta = 6
+lkAux_Apply = 7
+lkAux_SetJMP = 8
+lkAux_GoJMP = 9
+lkAux_PopJMP = 10
+lkAux_SysCall = 11
+lkAux_GetTypeId = 12
+lkAux_GetConstrName = 13
+lkAux_GetField = 14
+lkAux_MakeConstr = 15
+lkAux_GetFuncName = 16
+lkAux_GetFuncArity = 17
+lkAux_GetFuncRemaining = 18
+lkAux_ApplyDynamic = 19
+lkAux_Lookup = 20
+lkAux_ArrAppend = 21
+lkAux_ArrSlice = 22
+lkAux_ArrCopy = 23
+lkAux_PushCaf = 24
+lkAux_Ord = 25
+lkAux_Chr = 26
+lkAux_SetCaf = 27
+lkAux_Pop = 28
+lkAux_FuncAddr = 29
+lkAux_FieldIsValue = 30
+lkAux_Pack = 31
+lkAux_PackMax = 32
+lkAux_Unpack = 33
+lkAux_MArrNew = 34
+lkAux_MArrRead = 35
+lkAux_MArrWrite = 36
+lkAux_MArrSize = 37
+lkAux_StrCmp = 38
+lkAux_SetField = 39
+
+// The length of the instruction at i (opcode op); an unknown opcode or subcode is an error.
+lkGLen j !i !op = if (op < 0) (lkGOnbekend 0) (if (op > 52) (lkGOnbekend 0) (if (op < 31) (if (op < 21) (if (op < 7) (if (op < 1) 2 (if (op < 6) 1 4)) (if (op < 15) (if (op < 14) 2 3) (if (op < 18) 1 2))) (if (op < 25) (if (op < 23) (if (op < 22) 3 1) (if (op < 24) 2 1)) (if (op < 29) (if (op < 27) 3 (lkGOnbekend 0)) (if (op < 30) 1 (lkGOnbekend 0))))) (if (op < 40) (if (op < 36) (if (op < 33) 1 (if (op < 34) 5 2)) (if (op < 38) (if (op < 37) 3 (2 + lkjWord j (i + 1))) (if (op < 39) 3 2))) (if (op < 49) (if (op < 47) (if (op < 43) 1 (lkGOnbekend 0)) (if (op < 48) (if (lkjWord j (i + 1) == 26) 3 2) (lkGOnbekend 0))) (if (op < 51) (if (op < 50) 2 (lkGLenAux j i (lkjWord j (i + 1)))) (if (op < 52) 1 2))))))
+lkGLenAux j !i !sub = if (sub < 0) (lkGOnbekend 1) (if (sub > 39) (lkGOnbekend 1) (if (sub < 8) (if (sub < 4) (if (sub < 2) (if (sub < 1) 3 2) (if (sub < 3) 3 4)) (if (sub < 6) (if (sub < 5) (3 + lkjWord j (i + 2)) 3) (if (sub < 7) 4 2))) (if (sub < 24) (if (sub < 11) (if (sub < 9) 4 2) (if (sub < 12) 3 2)) (if (sub < 27) (if (sub < 25) 3 2) (if (sub < 28) 3 2)))))
+lkGOnbekend !k = if (k == 0) (error "loadcode: onbekende opcode") (error "loadcode: onbekende subcode van _AUX")
+
+// The position (from the opcode) of the operand the linker adjusts, or 0: an
+// address (code/func), a string (str), a type id (type), a CAF (caf).
+lkGAdresPos !op sub = if (op == 50) (lkGAdresPosAux sub) (if (op == 12) 1 (if (op == 26) 2 (if (op == 36) 2 0)))
+lkGAdresPosAux !sub = 0
+lkGStrPos !op sub = if (op == 50) (lkGStrPosAux sub) (if (op == 38) 2 0)
+lkGStrPosAux !sub = 0
+lkGTypePos !op sub = if (op == 50) (lkGTypePosAux sub) (if (op == 33) 3 0)
+lkGTypePosAux !sub = 0
+lkGCafPos !op sub = if (op == 50) (lkGCafPosAux sub) 0
+lkGCafPosAux !sub = (if (sub == 24) 2 (if (sub == 27) 2 0))
+// === EINDE GEGENEREERD ===
+
+// -- checks in advance: every external name exists, pushcaf/setcaf within the prologue
+lkCheckRefs img j cafs !i !n = if (i >= n) 0 (lkCheckAt img j cafs i n (lkjWord j i))
+// Per instruction: an address operand (code/func) must be an own address or a
+// known external name, a CAF operand within the chunk's CAFs.
+lkCheckAt img j cafs i n !op = lkCheckAt2 img j cafs i n (lkGAdresPos op (lkjWord j (i + 1))) (lkGCafPos op (lkjWord j (i + 1)))
+lkCheckAt2 img j cafs i n !ap !cp =
+  if (ap > 0) (lkCheckW img j cafs i n (lkjWord j (i + ap)))
+  (if (cp > 0) (lkCheckCaf img j cafs i n (lkjWord j (i + cp))) (lkCheckRefs img j cafs (i + lkLen1 j i) n))
+lkCheckCaf img j cafs i n !k =
+  if (k < 0) (error "loadcode: pushcaf/setcaf outside the chunk's CAFs")
+  (if (k >= lkLen cafs) (error "loadcode: pushcaf/setcaf outside the chunk's CAFs") (lkCheckRefs img j cafs (i + lkLen1 j i) n))
+lkCheckW img j cafs i n !w =
+  if (w >= 0) (lkCheckRefs img j cafs (i + lkLen1 j i) n)
+  (if (lkExtAddr img j w < 0) (error (strappend "loadcode: unknown name " (lkjLabelName j (0 - w - 1)))) (lkCheckRefs img j cafs (i + lkLen1 j i) n))
+
+// The address of an open label -(k+1): the last version of the name.
+lkExtAddr img j !w = lkExtAddrN img (lkjLabelName j (0 - w - 1))
+lkExtAddrN img n = if (lkEndsLazy n) (lkFuncAddr img (strslice n 0 (strlen n - 5)) 1) (lkFuncAddr img n 0)
+
+lkStartAddr fs = case fs (LkNil -> error "loadcode: no start in the chunk") (LkCons f r -> if (lkStrEq (lkFnName f) "start") (lkFnAddr f) (lkStartAddr r))
+
+// -- the code: copying and shifting. Accumulators (reversed): the words
+// and the strings (in order of appearance, with their new number).
+::LkCode = LkCode words strs
+
+lkCode img j tmap cafs !base !nstr0 !i !n ws ss =
+  if (i >= n) (LkCode (lkRev ws) (lkRev ss))
+  (lkCodeAt img j tmap cafs base nstr0 i n ws ss (lkjWord j i) (lkLen1 j i))
+lkCodeAt img j tmap cafs base nstr0 i n ws ss !op !len =
+  lkCode img j tmap cafs base nstr0 (i + len) n (lkCopy img j tmap cafs base nstr0 ss op i 0 len ws) (lkStrsAt j ss op i)
+lkStrsAt j ss !op !i = lkStrsAtP j ss i (lkGStrPos op (lkjWord j (i + 1)))
+lkStrsAtP j ss !i !p = if (p == 0) ss (LkCons (lkjStr j (lkjWord j (i + p))) ss)
+
+// Word k of the instruction at i, possibly adjusted.
+lkCopy img j tmap cafs base nstr0 ss !op !i !k !len ws =
+  if (k >= len) ws
+  (lkCopy img j tmap cafs base nstr0 ss op i (k + 1) len (LkCons (lkPatch img j tmap cafs base nstr0 ss op i k (lkjWord j (i + k))) ws))
+// Per kind of operand (the positions from the generated block): an address
+// shifts (or becomes an external name), a string gets its new number,
+// a type id the session's one, a CAF its slot in the table.
+lkPatch img j tmap cafs base nstr0 ss !op !i !k !w =
+  if (k == 0) w (lkPatchK img j tmap cafs base nstr0 ss op k w (lkjWord j (i + 1)))
+lkPatchK img j tmap cafs base nstr0 ss !op !k !w sub =
+  if (k == lkGAdresPos op sub) (lkTarget img j base w)
+  (if (k == lkGStrPos op sub) (nstr0 + lkLen ss)
+  (if (k == lkGTypePos op sub) (lkTidPatch tmap w)
+  (if (k == lkGCafPos op sub) (lkCafSlot (lkNth cafs w)) w)))
+lkTarget img j !base !w = if (w < 0) (lkExtAddr img j w) (w + base)
+lkTidPatch tmap !w = if (w == 0) w (lkTidPatchF w (lkTidOf tmap w))
+lkTidPatchF !w !t = if (t < 0) w t
+
+// -- the entry: the own CAF triples (to their real slot), then `start`.
+lkEntry j cafs !base !start = lkAppend (lkEntryCafs j cafs base) (LkCons lkOp_TAILCALL (LkCons 0 (LkCons (start + base) LkNil)))
+lkEntryCafs j cafs base = case cafs (LkNil -> LkNil) (LkCons c r -> lkAppend (lkEntryCaf j c base) (lkEntryCafs j r base))
+lkEntryCaf j c base = if (lkCafOwnOf c == 1) (lkTriple j (lkCafAtOf c) base (lkCafSlot c) 0) LkNil
+lkTriple j !at !base !slot !k =
+  if (k >= 9) LkNil
+  (LkCons (lkTripleW j at base slot k) (lkTriple j at base slot (k + 1)))
+lkTripleW j !at !base !slot !k = if (k == 2) (lkjWord j (at + 2) + base) (if (k == 8) slot (lkjWord j (at + k)))
+
+// -- the functions of the chunk (without `start`), with their real address.
+lkChunkFuncs fs !base =
+  case fs
+    (LkNil -> LkNil)
+    (LkCons f r -> if (lkStrEq (lkFnName f) "start") (lkChunkFuncs r base) (LkCons (lkShift f base) (lkChunkFuncs r base)))
+lkShift f base = case f (LkFn a n ar st lz -> LkFn (a + base) n ar st lz)
+
+lkImgFuncs t fs = case fs (LkNil -> t) (LkCons f r -> lkImgFuncs (lkAddFunc t (lkFnName f) (lkFnAddr f)) r)
+
+// == Writing the linked chunk ===============================================
+// A .jvb with CODE (from base, with the entry after it and 999999 as the
+// end word), STRS (only the new strings), POOL, FUNCS (absolute), TYPES
+// (only the new ones, with their real type id), LABELS (empty), FLTS (unchanged:
+// the positions are relative to CODE) and LINK (section 9: base, entry,
+// number of strings before it). The pool simply repeats names.
+
+// LkS0: raw bytes without a terminating zero (the chunk's FLTS section).
+::LkO = LkW !v | LkS s | LkZ !n | LkS0 s
+
+lkWriteLinked j code entry !base !nstr0 funcs types =
+  case code (LkCode ws ss -> lkWriteLinkedC j ws ss entry base nstr0 funcs types)
+lkWriteLinkedC j ws ss entry base nstr0 funcs types =
+  let words = lkAppend ws (lkAppend entry (LkCons 999999 LkNil)),
+      entryAddr = base + lkLen ws,
+      names = lkAppend (lkFnNames funcs) (lkTyNames types),
+      offs = lkOffsets names 0,
+      codeSec = lkMapW words,
+      strSec = LkCons (LkW (lkLen ss)) (lkAppend (lkMapW (lkOffsets ss 0)) (lkMapS ss)),
+      poolSec = lkMapS names,
+      fnSec = LkCons (LkW (lkLen funcs)) (lkFnItems funcs offs),
+      tySec = LkCons (LkW (lkLen types)) (LkCons (LkW (lkLen types)) (lkTyItems types (lkDrop (2 * lkLen funcs) offs))),
+      lbSec = LkCons (LkW 0) LkNil,
+      linkSec = LkCons (LkW base) (LkCons (LkW entryAddr) (LkCons (LkW nstr0) LkNil)),
+      flts = lkjFlts j,
+      secs = lkSecs codeSec strSec poolSec fnSec tySec lbSec linkSec flts in
+  lkFile (if (strlen flts > 0) 1 0) secs
+
+lkDrop !k xs = if (k == 0) xs (case xs (LkNil -> LkNil) (LkCons x r -> lkDrop (k - 1) r))
+lkMapW xs = case xs (LkNil -> LkNil) (LkCons x r -> LkCons (LkW x) (lkMapW r))
+lkMapS xs = case xs (LkNil -> LkNil) (LkCons x r -> LkCons (LkS x) (lkMapS r))
+lkOffsets xs !off = case xs (LkNil -> LkNil) (LkCons x r -> LkCons off (lkOffsets r (off + strlen x + 1)))
+
+// Per function two names in the pool: the name and the strictness.
+lkFnNames fs = case fs (LkNil -> LkNil) (LkCons f r -> case f (LkFn a n ar st lz -> LkCons n (LkCons st (lkFnNames r))))
+lkFnItems fs offs =
+  case fs
+    (LkNil -> LkNil)
+    (LkCons f r -> lkFnItem f (lkNth offs 0) (lkNth offs 1) (lkFnItems r (lkDrop 2 offs)))
+lkFnItem f no so rest = case f (LkFn a n ar st lz -> LkCons (LkW a) (LkCons (LkW no) (LkCons (LkW ar) (LkCons (LkW so) (LkCons (LkW lz) rest)))))
+
+lkTyNames ts = case ts (LkNil -> LkNil) (LkCons t r -> LkCons (lkTyName t) (lkAppend (lkConNames (lkTyCons t)) (lkTyNames r)))
+lkConNames cs = case cs (LkNil -> LkNil) (LkCons c r -> case c (LkC n a -> LkCons n (lkConNames r)))
+lkTyItems ts offs =
+  case ts
+    (LkNil -> LkNil)
+    (LkCons t r -> lkTyItem t offs (lkTyItems r (lkDrop (1 + lkLen (lkTyCons t)) offs)))
+lkTyItem t offs rest =
+  LkCons (LkW (lkTyTid t)) (LkCons (LkW (lkNth offs 0)) (LkCons (LkW (lkLen (lkTyCons t))) (lkConItems (lkTyCons t) (lkDrop 1 offs) rest)))
+lkConItems cs offs rest = case cs (LkNil -> rest) (LkCons c r -> case c (LkC n a -> LkCons (LkW (lkNth offs 0)) (LkCons (LkW a) (lkConItems r (lkDrop 1 offs) rest))))
+
+::LkSec = LkSec !id items !size
+
+lkSecs codeSec strSec poolSec fnSec tySec lbSec linkSec flts =
+  let base = LkCons (lkMkSec 1 codeSec) (LkCons (lkMkSec 2 strSec) (LkCons (lkMkSec 3 poolSec) (LkCons (lkMkSec 4 fnSec) (LkCons (lkMkSec 5 tySec) (LkCons (lkMkSec 6 lbSec) (LkCons (lkMkSec 9 linkSec) LkNil)))))) in
+  lkSecsF base flts
+lkSecsF base flts = if (strlen flts > 0) (lkAppend base (LkCons (LkSec 8 (LkCons (LkS0 flts) LkNil) (strlen flts)) LkNil)) base
+
+lkMkSec id items = LkSec id items (lkOutSize items 0)
+lkOutSize xs !n = case xs (LkNil -> n) (LkCons o r -> lkOutSize r (n + lkOutLen o))
+lkOutLen o = case o (LkW v -> 4) (LkS s -> strlen s + 1) (LkZ k -> k) (LkS0 s -> strlen s)
+lkAlign8 !n = ((n + 7) / 8) * 8
+
+lkFile version secs =
+  let ns = lkLen secs,
+      first = 16 + 12 * ns,
+      total = lkTotal secs first,
+      arr0 = lkPutStr "JVB0" 0 (strcreate total),
+      arr1 = lkPut32 version 4 arr0,
+      arr2 = lkPut32 4 8 arr1,
+      arr3 = lkPut32 ns 12 arr2 in
+  lkFillSecs secs 16 first arr3
+
+lkTotal secs !off = case secs (LkNil -> off) (LkCons s r -> case s (LkSec id items size -> lkTotal r (lkAlign8 off + size)))
+
+lkFillSecs secs !tpos !off arr =
+  case secs
+    (LkNil -> arr)
+    (LkCons s r -> lkFillSec s r tpos off arr)
+lkFillSec s r tpos off arr =
+  case s (LkSec id items size -> lkFillSecs r (tpos + 12) (lkAlign8 off + size)
+            (lkFillItems items (lkAlign8 off) (lkPut32 size (tpos + 8) (lkPut32 (lkAlign8 off) (tpos + 4) (lkPut32 id tpos arr)))))
+
+lkFillItems items !pos arr = case items (LkNil -> arr) (LkCons o r -> lkFillItems r (pos + lkOutLen o) (lkFillItem o pos arr))
+lkFillItem o !pos arr = case o (LkW v -> lkPut32 v pos arr) (LkS s -> lkPutStr s pos arr) (LkZ k -> arr) (LkS0 s -> lkPutStr s pos arr)
+
+lkU32Of !v = if (v < 0) (v + lkTwo32) v
+lkPut32 !v0 !idx arr = lkPut32U (lkU32Of v0) idx arr
+lkPut32U !v !idx arr =
+  update (v / 16777216) (idx + 3) (update ((v / 65536) % 256) (idx + 2) (update ((v / 256) % 256) (idx + 1) (update (v % 256) idx arr)))
+lkPutStr s !idx arr = lkPutStrAt s 0 (strlen s) idx arr
+lkPutStrAt s !i !n !idx arr = if (i >= n) arr (lkPutStrAt s (i + 1) n (idx + 1) (update (lkByte s i) idx arr))
+
+// Make the Img real (the strict fields evaluated), so that an error in
+// linking does not only turn up later outside a try.
+lkSeal img = case img (LkImg f t c nt nc -> img)
+
+// == Reflection on the Img (11 October 2026, reflection plan phase B) ==============
+// lookup and funcName as Sapl functions on the session, with funcAddr (the VM
+// gives the address behind a function value) and `lookup "@fn:<address>"` (the VM
+// makes a function value from an address).
+
+// The function value of the current version of `name`, or 0 (unknown).
+lkLookupFn img name = lkLookupAddr (lkFuncAddr img name 0)
+lkLookupAddr !a = if (a < 0) 0 (lookup (strappend "@fn:" (lkItoa a)))
+
+// The name at an address (the strict or lazy entry of the current version),
+// or "" (unknown, or an older version: the Img remembers only the last one).
+lkNameOf img !addr = lkNameIn (lkImgFuncsOf img) addr
+lkNameIn t !addr = case t (LkLeaf -> "") (LkNode h k v l r -> lkNameNode k v l r addr)
+lkNameNode k v l r !addr = if (lkFHas v addr) k (lkNameOr (lkNameIn l addr) r addr)
+lkNameOr found r !addr = if (strlen found > 0) found (lkNameIn r addr)
+lkFHas f !addr = case f (LkF c p l v -> lkMemberI addr v)
+lkMemberI !x xs = case xs (LkNil -> False) (LkCons y r -> if (x == y) True (lkMemberI x r))
+
+// The name of a function value according to the session (funcName in Sapl).
+lkFuncNameOf img v = lkNameOf img (funcAddr v)
+
+// How many versions of `name` are loaded (two items per version: strict, lazy).
+lkVersions img name = lkVersionsF (lkGet (lkImgFuncsOf img) name lkNoF)
+lkVersionsF f = case f (LkF c p l v -> c / 2)
+
+// All addresses of `name` as text ("s1 l1 s2 l2 ..."), oldest first.
+lkVersAddrs img name = lkVersText (lkGet (lkImgFuncsOf img) name lkNoF)
+lkVersText f = case f (LkF c p l v -> lkJoinNums v)
+lkJoinNums xs = case xs (LkNil -> "") (LkCons x r -> lkJoinRest (lkItoa x) r)
+lkJoinRest s r = case r (LkNil -> s) (LkCons y r2 -> lkJoinRest (strappend s (strappend " " (lkItoa y))) r2)
+
+lkItoa !n = if (n < 10) (lkDigit n) (strappend (lkItoa (n / 10)) (lkDigit (n % 10)))
+lkDigit !d = strslice "0123456789" d (d + 1)

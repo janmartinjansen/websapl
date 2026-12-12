@@ -1,0 +1,1222 @@
+// haskell_lite/types.spp -- the type checker of Haskell lite (H1;
+// docs/2026-11-04_haskell_lite_frontend_plan.md): Hindley-Milner with let
+// polymorphism, on the AST after fixity.spp.
+//
+// - A type is TV n (a variable) or TC name args ("->", "[]", "(,)", "Int",
+//   "IO", ...). A rigid variable from a signature (while checking it) is
+//   TC "?n" Nil. An applied type variable (m a, H4) is TA (TV m) args; as
+//   soon as m becomes a type, walk normalizes it: m := TC "Maybe" [] turns
+//   TA m [a] into TC "Maybe" [a] (mkAp). A type constructor with too few
+//   arguments (Maybe, Either e) is thus an ordinary value for m. No kinds: an
+//   error in those usually gives an error in unification.
+// - The substitution is one persistent map (IMap, on the bits of n) for the
+//   whole program, with one counter: every variable can still be looked up
+//   afterwards (for H1b, the types at == and show).
+// - A signature is checked by making its variables rigid. A function with a
+//   signature is used elsewhere with that signature; the functions without a
+//   signature are inferred and generalized together per strongly connected
+//   group (in the order of their dependencies).
+// - let and where are generalized (as in Haskell 2010); all bindings of one
+//   let form one recursive group.
+// - Classes (H2): Eq, Ord, Show, Num and Integral are built in (tables
+//   below); instances for Int, Char, (), lists and tuples, and via deriving
+//   for data. A scheme has constraints (Forall vs ps t). Every instantiation
+//   adds its constraints to the wanted ones (St ... w); at generalization
+//   those are simplified (instances), what is on a generalized variable
+//   becomes the context, what is ambiguous becomes Int for Num (otherwise an
+//   error). A function without arguments and without a signature is not
+//   overloaded (monomorphism restriction): its constraints are solved at the
+//   end. A local binding with constraints is not generalized. A number has
+//   type Num a => a.
+//
+// A type error stops with a message "type error in f (line n): ...".
+module Types
+
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/lexer.spp" as Lx
+
+::list = Nil | Cons !x xs
+
+::Ty = TV n | TC nm args | TA h args
+// ps: the constraints [(class, type)].
+::Sch = Forall vs ps t
+::Opt = None | Some x
+::IMap = IE | IN o l r
+// ann: per use of a global name (key line*4096+column) the name and the type
+// it is used at (for specialize.spp). w: the wanted constraints
+// [(class, type, where)].
+::St = St sub n ann w
+// globs and locs: [(name, Sch)], syns: [(name, (params, P.Type))], wh: where
+// we are, (function, line), for messages; der: the classes and instances
+// (KI, H3).
+::Env = Env globs locs syns wh der
+
+not b = if b False True
+
+len [] = 0
+len (x : xs) = 1 + len xs
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+
+rev xs = revA xs Nil
+revA [] acc = acc
+revA (x : xs) acc = revA xs (Cons x acc)
+
+memS x [] = False
+memS x (y : ys) = x == y \/ memS x ys
+
+memI x [] = False
+memI x (y : ys) = eqnum x y \/ memI x ys
+
+lookS n [] = None
+lookS n ((m, v) : rest) = if (n == m) (Some v) (lookS n rest)
+
+lookI n [] = None
+lookI n ((m, v) : rest) = if (eqnum n m) (Some v) (lookI n rest)
+
+itoa n = T.itoa n
+cat3 a b c = strappend a (strappend b c)
+
+// == The substitution =============================================================
+
+// A map from n >= 0 to a value, along the bits of n (lowest first).
+imGet k IE = None
+imGet k (IN o l r) = if (eqnum k 0) o (if (eqnum (k % 2) 0) (imGet (k / 2) l) (imGet (k / 2) r))
+
+imSet k v IE = imSet k v (IN None IE IE)
+imSet k v (IN o l r) = if (eqnum k 0) (IN (Some v) l r)
+  (if (eqnum (k % 2) 0) (IN o (imSet (k / 2) v l) r) (IN o l (imSet (k / 2) v r)))
+
+st0 = St IE 1 IE Nil
+
+stSub (St s n a w) = s
+stAnn (St s n a w) = a
+stW (St s n a w) = w
+setW (St s n a w) w2 = St s n a w2
+
+fresh (St s n a w) = (TV n, St s (n + 1) a w)
+
+walk (TV n) st = case (imGet n (stSub st)) (None -> TV n) (Some t -> walk t st)
+walk (TA h as) st = case (walk h st) (TV n -> TA (TV n) as) (t -> walk (mkAp t as) st)
+walk t st = t
+
+// t applied to extra arguments.
+mkAp t [] = t
+mkAp (TC c bs) as = TC c (appendL bs as)
+mkAp (TA h bs) as = TA h (appendL bs as)
+mkAp (TV n) as = TA (TV n) as
+
+zonk t st = zonkW (walk t st) st
+zonkW (TV n) st = TV n
+zonkW (TC c as) st = TC c (zonkL as st)
+zonkW (TA h as) st = TA h (zonkL as st)
+zonkL [] st = Nil
+zonkL (a : as) st = Cons (zonk a st) (zonkL as st)
+
+occurs n t st = occW n (walk t st) st
+occW n (TV m) st = eqnum n m
+occW n (TC c as) st = occL n as st
+occW n (TA h as) st = occW n h st \/ occL n as st
+occL n [] st = False
+occL n (a : as) st = occurs n a st \/ occL n as st
+
+bindV n t (St s k a w) = St (imSet n t s) k a w
+
+unify wh a b st = unifyW wh (walk a st) (walk b st) st
+
+unifyW wh (TV n) (TV m) st = if (eqnum n m) st (bindV n (TV m) st)
+unifyW wh (TV n) (TC c as) st = if (occurs n (TC c as) st) (tyErr wh "an infinite type" (TV n) (TC c as) st) (bindV n (TC c as) st)
+unifyW wh (TC c as) (TV n) st = unifyW wh (TV n) (TC c as) st
+unifyW wh (TV n) (TA h as) st = if (occurs n (TA h as) st) (tyErr wh "an infinite type" (TV n) (TA h as) st) (bindV n (TA h as) st)
+unifyW wh (TA h as) (TV n) st = unifyW wh (TV n) (TA h as) st
+// m b1..bk against T a1..an: m := T a1..a(n-k), the rest unified from the right.
+unifyW wh (TA (TV n) as) (TC c bs) st = let k = len bs - len as in
+  if (k < 0) (tyErr wh "different types" (TA (TV n) as) (TC c bs) st)
+  (let hd = TC c (takeL k bs) in
+   if (occurs n hd st) (tyErr wh "an infinite type" (TA (TV n) as) (TC c bs) st)
+   (unifyL wh as (dropL k bs) (bindV n hd st)))
+unifyW wh (TC c bs) (TA h as) st = unifyW wh (TA h as) (TC c bs) st
+unifyW wh (TA (TV n) as) (TA (TV m) bs) st = let la = len as, lb = len bs in
+  if (eqnum la lb) (unifyL wh as bs (unify wh (TV n) (TV m) st))
+  (if (la < lb) (unifyL wh as (dropL (lb - la) bs) (unify wh (TV n) (TA (TV m) (takeL (lb - la) bs)) st))
+   (unifyL wh (dropL (la - lb) as) bs (unify wh (TA (TV n) (takeL (la - lb) as)) (TV m) st)))
+unifyW wh (TC a as) (TC b bs) st = if (a == b /\ eqnum (len as) (len bs)) (unifyL wh as bs st) (tyErr wh "different types" (TC a as) (TC b bs) st)
+
+unifyL wh [] [] st = st
+unifyL wh (a : as) (b : bs) st = unifyL wh as bs (unify wh a b st)
+
+takeL k xs = if (k <= 0) Nil (case xs ([] -> Nil) (y : ys -> Cons y (takeL (k - 1) ys)))
+dropL k xs = if (k <= 0) xs (case xs ([] -> Nil) (y : ys -> dropL (k - 1) ys))
+
+unifyAll wh t [] st = st
+unifyAll wh t (u : us) st = unifyAll wh t us (unify wh t u st)
+
+tyErr wh msg a b st = error (strappend "type error " (strappend wh (strappend ": " (strappend msg (strappend ", " (showTy2 a b st))))))
+
+// == Making and printing types ====================================================
+
+tFun a b = TC "->" (Cons a (Cons b Nil))
+tList a = TC "[]" (Cons a Nil)
+tInt = TC "Int" Nil
+tDouble = TC "Double" Nil
+tInteger = TC "Integer" Nil
+tChar = TC "Char" Nil
+tBool = TC "Bool" Nil
+tUnit = TC "()" Nil
+tIO a = TC "IO" (Cons a Nil)
+tTuple ts = TC (tupName (len ts)) ts
+tupName n = cat3 "(" (P.commas n) ")"
+
+funs [] r = r
+funs (t : ts) r = tFun t (funs ts r)
+
+isTupName c = strlen c > 2 /\ eqnum (strat 0 c) '(' /\ eqnum (strat 1 c) ','
+
+// Two types, with the same names for the same variables.
+showTy2 a b st = let za = zonk a st, zb = zonk b st, nm = ftvT zb (ftvT za Nil) in
+  strappend (T.bytes (pTy 0 za (rev nm) Nil)) (strappend " vs " (T.bytes (pTy 0 zb (rev nm) Nil)))
+
+showTy t st = let z = zonk t st in T.bytes (pTy 0 z (rev (ftvT z Nil)) Nil)
+showTyArg t st = let z = zonk t st in T.bytes (pTy 2 z (rev (ftvT z Nil)) Nil)
+showSch env (Forall vs ps t) st = let z = zonk t st, nm = rev (ftvT z Nil) in
+  T.bytes (pCtx (simpCtx env ps) nm (pTy 0 z nm Nil))
+
+// A context: "C a => " or "(C a, D b) => ".
+pCtx [] nm k = k
+pCtx ((c, t) : []) nm k = T.appendL (T.chars c) (Cons ' ' (pTy 2 t nm (T.appendL (T.chars " => ") k)))
+pCtx ps nm k = Cons '(' (pCtxL ps nm (T.appendL (T.chars ") => ") k))
+pCtxL [] nm k = k
+pCtxL ((c, t) : []) nm k = T.appendL (T.chars c) (Cons ' ' (pTy 2 t nm k))
+pCtxL ((c, t) : ps) nm k = T.appendL (T.chars c) (Cons ' ' (pTy 2 t nm (T.appendL (T.chars ", ") (pCtxL ps nm k))))
+
+// The free variables of a (zonked) type, the last found first.
+ftvT (TV n) acc = if (memI n acc) acc (Cons n acc)
+ftvT (TC c as) acc = ftvTL as acc
+ftvT (TA h as) acc = ftvTL as (ftvT h acc)
+ftvTL [] acc = acc
+ftvTL (a : as) acc = ftvTL as (ftvT a acc)
+
+// d: 0 at the top, 1 left of ->, 2 argument.
+pTy d (TV n) nm k = T.appendL (T.chars (varName (idxOf n nm 0))) k
+pTy d (TC c as) nm k
+  | c == "->" = pFun d as nm k
+  | c == "[]" /\ eqnum (len as) 1 = Cons '[' (pTyL as nm (Cons ']' k))
+  | isTupName c = Cons '(' (pCommas as nm (Cons ')' k))
+  | isNil as = T.appendL (T.chars (conName c)) k
+  | d >= 2 = Cons '(' (T.appendL (T.chars (conName c)) (pArgs as nm (Cons ')' k)))
+  | otherwise = T.appendL (T.chars (conName c)) (pArgs as nm k)
+pTy d (TA h as) nm k = if (d >= 2) (Cons '(' (pTy 2 h nm (pArgs as nm (Cons ')' k)))) (pTy 2 h nm (pArgs as nm k))
+
+pFun d (a : b : []) nm k = if (d >= 1) (Cons '(' (pTy 1 a nm (T.appendL (T.chars " -> ") (pTy 0 b nm (Cons ')' k))))) (pTy 1 a nm (T.appendL (T.chars " -> ") (pTy 0 b nm k)))
+pTyL (a : as) nm k = pTy 0 a nm k
+pCommas [] nm k = k
+pCommas (a : []) nm k = pTy 0 a nm k
+pCommas (a : as) nm k = pTy 0 a nm (T.appendL (T.chars ", ") (pCommas as nm k))
+pArgs [] nm k = k
+pArgs (a : as) nm k = Cons ' ' (pTy 2 a nm (pArgs as nm k))
+
+isNil [] = True
+isNil xs = False
+
+conName c = if (strlen c > 0 /\ eqnum (strat 0 c) '?') (strslice c 1 (strlen c)) (if (c == "Map_") "Map" (if (c == "Set_") "Set" c))
+
+idxOf n [] i = i
+idxOf n (m : ms) i = if (eqnum n m) i (idxOf n ms (i + 1))
+varName i = if (i < 26) (T.bytes (Cons ('a' + i) Nil)) (strappend "t" (itoa i))
+
+// == Schemes ======================================================================
+
+// Instantiate: (type, constraints, st).
+inst (Forall [] ps t) st = (t, ps, st)
+inst (Forall vs ps t) st = let !(m, st1) = freshMap vs st in (substV m t, substPs m ps, st1)
+
+// Instantiate and make the constraints wanted.
+instW wh s st = let !(t, ps, st1) = inst s st in (t, addWanted wh ps st1)
+
+addWanted wh [] st = st
+addWanted wh ((c, t) : ps) (St s n a w) = addWanted wh ps (St s n a (Cons (c, t, wh) w))
+
+substPs m [] = Nil
+substPs m ((c, t) : ps) = Cons (c, substV m t) (substPs m ps)
+
+freshMap [] st = (Nil, st)
+freshMap (v : vs) st = let !(t, st1) = fresh st in let !(m, st2) = freshMap vs st1 in (Cons (v, t) m, st2)
+
+substV m (TV n) = case (lookI n m) (None -> TV n) (Some t -> t)
+substV m (TC c as) = TC c (substVL m as)
+substV m (TA h as) = mkAp (substV m h) (substVL m as)
+substVL m [] = Nil
+substVL m (a : as) = Cons (substV m a) (substVL m as)
+
+// Rigid variables for checking a signature.
+skolem (Forall vs ps t) = substV (skMap (rev vs) 0) t
+skolemPs (Forall vs ps t) = substPs (skMap (rev vs) 0) ps
+// The rigid name of variable v of a scheme with variables vs (like skolem).
+skolemName vs v = strappend "?" (varName (idxOf v (rev vs) 0))
+skMap [] !i = Nil
+skMap (v : vs) !i = Cons (v, TC (strappend "?" (varName i)) Nil) (skMap vs (i + 1))
+
+// Generalize over what is not free in the local environment.
+gen env t st = genX env t st Nil
+// excl: variables that must not be generalized.
+genX env t st excl = let tz = zonk t st, ev = ftvLocs (envLocs env) st Nil in Forall (minusI (minusI (ftvT tz Nil) ev) excl) Nil tz
+
+ftvLocs [] st acc = acc
+ftvLocs ((n, (Forall vs ps t)) : rest) st acc = ftvLocs rest st (appendL (minusI (ftvT (zonk t st) Nil) vs) acc)
+
+minusI [] ys = Nil
+minusI (x : xs) ys = if (memI x ys) (minusI xs ys) (Cons x (minusI xs ys))
+
+// == What H1b wants to know =======================================================
+
+// Instantiate a global name, and record the type at ==, show, ....
+instAnn wh n l c s st = let !(t, st1) = instW wh s st in (t, recAnn n l c t st1)
+
+recAnn n l c t (St s k a w) = St s k (imSet (annKey l c) (n, t) a) w
+
+watched n = n == "==" \/ n == "/=" \/ n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "show" \/ n == "print"
+
+annKey l c = l * 4096 + c
+
+// The recorded (name, type) at line l, column c, with the type zonked.
+annGet st l c = annZ (imGet (annKey l c) (stAnn st)) st
+annZ None st = None
+annZ (Some (n, t)) st = Some (n, zonk t st)
+
+// All recorded (name, type), zonked.
+annAll st = annZL (imList (stAnn st) Nil) st
+annZL [] st = Nil
+annZL ((n, t) : rest) st = Cons (n, zonk t st) (annZL rest st)
+
+imList IE acc = acc
+imList (IN o l r) acc = optCons o (imList l (imList r acc))
+optCons None acc = acc
+optCons (Some v) acc = Cons v acc
+
+// The constructors of type tn at the arguments as: [(name, [field types])],
+// in the order of the declaration.
+consFor env tn as = consScan (envGlobs env) tn as Nil
+
+consScan [] tn as acc = acc
+consScan ((n, (Forall vs ps t)) : rest) tn as acc = if (P.isConName n /\ resName t == tn)
+  (consScan rest tn as (Cons (n, conFieldsAt t as) acc)) (consScan rest tn as acc)
+
+resName (TC c (a : b : [])) = if (c == "->") (resName b) c
+resName (TC c as) = c
+resName t = ""
+
+// The fields of a constructor type f1 -> ... -> T v1 .. vn, with vi := ai.
+conFieldsAt t as = let m = zipI (resArgs t) as in substVL m (arrowArgs t)
+resArgs (TC c (a : b : [])) = if (c == "->") (resArgs b) (Cons a (Cons b Nil))
+resArgs (TC c xs) = xs
+arrowArgs (TC c (a : b : [])) = if (c == "->") (Cons a (arrowArgs b)) Nil
+arrowArgs t = Nil
+zipI [] as = Nil
+zipI ((TV v) : vs) (a : as) = Cons (v, a) (zipI vs as)
+
+// == Classes and instances (H2) ====================================================
+
+// The classes are classes in the Prelude (Eq, Ord, Show, Num, Integral, Enum)
+// or in the program. KI ders classes insts: ders the derived instances
+// [(type name, [classes])] (the class on every type parameter as context),
+// classes [(name, [superclasses])], insts the user's instances
+// [(class, type name, [(class, position of the type variable)])]. The
+// instances for Int, Char, (), lists and tuples are built in (only for the
+// standard classes).
+::KI = KI ders cls insts dflt
+
+stdClasses = Cons "Bounded" (Cons "Eq" (Cons "Ord" (Cons "Show" (Cons "Num" (Cons "Integral" (Cons "Enum" (Cons "Real" (Cons "Read" fracClasses))))))))
+fracClasses = Cons "Fractional" (Cons "Floating" (Cons "RealFrac" (Cons "RealFloat" Nil)))
+// The built-in instances of Int and Double (like GHC).
+intClasses = Cons "Bounded" (Cons "Eq" (Cons "Ord" (Cons "Show" (Cons "Num" (Cons "Real" (Cons "Integral" (Cons "Enum" (Cons "Read" Nil))))))))
+// Integer (Haskell 98 section C, 1 December 2026): as Int, without Bounded.
+integerClasses = Cons "Eq" (Cons "Ord" (Cons "Show" (Cons "Num" (Cons "Real" (Cons "Integral" (Cons "Enum" (Cons "Read" Nil)))))))
+dblClasses = Cons "Eq" (Cons "Ord" (Cons "Show" (Cons "Num" (Cons "Real" (Cons "Enum" (Cons "Read" fracClasses))))))
+basicClasses = Cons "Eq" (Cons "Ord" (Cons "Show" Nil))
+derivable = Cons "Read" (Cons "Bounded" (Cons "Enum" basicClasses))
+
+envKI (Env g l s w k) = k
+kiCls (KI d c i f) = c
+kiInsts (KI d c i f) = i
+// The types of a default declaration: None without one (Integer, Double).
+kiDefault (KI d c i f) = f
+knownClass env c = case (lookS c (kiCls (envKI env))) (Some x -> True) (None -> False)
+supers env c = case (lookS c (kiCls (envKI env))) (Some ss -> ss) (None -> Nil)
+
+// The instance of class c for type constructor tn with arguments as: the
+// constraints on the arguments, or None.
+instOf env c tn as = case (userInst c tn (kiInsts (envKI env)))
+  (Some ixs -> Some (ctxAt ixs as))
+  (None -> if (memS c stdClasses) (stdInst env c tn as) None)
+
+userInst c tn [] = None
+userInst c tn ((c2, tn2, ixs) : rest) = if (c == c2 /\ tn == tn2) (Some ixs) (userInst c tn rest)
+
+ctxAt [] as = Nil
+ctxAt ((c, i) : ixs) as = Cons (c, nthL i as) (ctxAt ixs as)
+nthL i (x : xs) = if (i <= 0) x (nthL (i - 1) xs)
+
+stdInst env c tn as
+  | tn == "Int" = if (memS c intClasses) (Some Nil) None
+  | tn == "Double" = if (memS c dblClasses) (Some Nil) None
+  | tn == "Integer" = if (memS c integerClasses) (Some Nil) None
+  | tn == "Char" \/ tn == "()" = if (memS c derivable) (Some Nil) None
+  | isTupName tn /\ c == "Bounded" = Some (onArgs c as)
+  | tn == "[]" \/ isTupName tn = if (memS c (Cons "Read" basicClasses)) (Some (onArgs c as)) None
+  | otherwise = case (lookS tn (envDer env)) (Some cs -> if (memS c cs) (Some (onArgs c as)) None) (None -> None)
+
+onArgs c [] = Nil
+onArgs c (a : as) = Cons (c, a) (onArgs c as)
+
+isSkolemName c = strlen c > 0 /\ eqnum (strat 0 c) '?'
+
+// Simplify: every constraint on a concrete type via the instances, until only
+// constraints on variables (or rigid variables) are left:
+// [(class, type, where)] without duplicates.
+simp env [] st acc = acc
+simp env ((c, t, wh) : ws) st acc = simpOne env c (walk t st) wh ws st acc
+
+simpOne env c (TV n) wh ws st acc = simp env ws st (addPred c (TV n) wh acc)
+simpOne env c (TA h as) wh ws st acc = simp env ws st (addPred c (TA h as) wh acc)
+simpOne env c (TC tn as) wh ws st acc = if (isSkolemName tn) (simp env ws st (addPred c (TC tn as) wh acc))
+  (case (instOf env c tn as)
+    (None -> error (strappend "type error " (strappend wh (strappend ": no instance " (strappend c (strappend " " (showTyArg (TC tn as) st)))))))
+    (Some ps -> simp env (withWh ps wh ws) st acc))
+
+withWh [] wh ws = ws
+withWh ((c, t) : ps) wh ws = Cons (c, t, wh) (withWh ps wh ws)
+
+addPred c t wh acc = if (hasPred c t acc) acc (Cons (c, t, wh) acc)
+hasPred c t [] = False
+hasPred c t ((c2, t2, w) : rest) = (c == c2 /\ sameV t t2) \/ hasPred c t rest
+
+sameV (TV a) (TV b) = eqnum a b
+sameV (TC a xs) (TC b ys) = a == b
+sameV (TA a xs) (TA b ys) = sameV a b /\ eqnum (len xs) (len ys)
+sameV a b = False
+
+// The variables in constraints.
+predVars [] st = Nil
+predVars ((c, t, wh) : ps) st = ftvT (zonk t st) (predVars ps st)
+
+// Is (c, t) given by gs (also via a superclass: Ord a gives Eq a)?
+entails env c t [] = False
+entails env c t ((g, u) : gs) = (sameV t u /\ (c == g \/ memS c (supersAll env g))) \/ entails env c t gs
+supersAll env g = supersL env (supers env g)
+supersL env [] = Nil
+supersL env (x : xs) = Cons x (appendL (supersAll env x) (supersL env xs))
+
+// A context without what another constraint already gives (Eq a next to Ord a).
+simpCtx env ps = simpCtxL env ps ps
+simpCtxL env [] all = Nil
+simpCtxL env ((c, t) : ps) all = if (impliedBy env c t all) (simpCtxL env ps all) (Cons (c, t) (simpCtxL env ps all))
+impliedBy env c t [] = False
+impliedBy env c t ((g, u) : gs) = (sameV t u /\ not (c == g) /\ memS c (supersAll env g)) \/ impliedBy env c t gs
+
+// Ambiguous constraints: a variable with a number class becomes Integer
+// (Haskell 98's default (Integer, Double); until 1 December 2026 Int), with a
+// fractional class Double, otherwise it is an error (as in GHC). The classes
+// on the variable are in the wanted constraints of the state (also those
+// still waiting, from a value under the monomorphism restriction).
+defaultPs env [] st = st
+defaultPs env ((c, t, wh) : ps) st = defaultPs env ps (default1 env c (walk t st) wh st)
+
+// Like GHC: only when there is a number class and all classes on that
+// variable are standard classes.
+default1 env c (TV n) wh st = if ((numVar n (stW st) st \/ isNumClass c) /\ memS c defaultClasses /\ allStd n (stW st) st)
+  (case (kiDefault (envKI env))
+    (None -> bindV n (if (memS c fracClasses \/ fracVar n (stW st) st) tDouble tInteger) st)
+    (Some ts -> case (firstFit env (Cons c (classesOn n (stW st) st)) ts)
+      (Some t -> bindV n t st)
+      (None -> ambiguousDefault c wh)))
+  (ambiguousDefault c wh)
+default1 env c t wh st = st
+
+ambiguousDefault c wh = error (strappend "type error " (strappend wh (strappend ": ambiguous type (class " (strappend c ")"))))
+
+// A default declaration (report 4.3.4): the first of its types that is an
+// instance of every class on the variable.
+firstFit env cs [] = None
+firstFit env cs (t : ts) = if (allInst env cs t) (Some t) (firstFit env cs ts)
+allInst env [] t = True
+allInst env (c : cs) (TC tn as) = isSomeO (instOf env c tn as) /\ allInst env cs (TC tn as)
+allInst env cs t = False
+classesOn n [] st = Nil
+classesOn n ((c, t, wh) : ws) st = if (sameV (walk t st) (TV n)) (Cons c (classesOn n ws st)) (classesOn n ws st)
+
+// The program's default declaration as types (at most one).
+noDefaultType = error "type error: a default declaration names only types without variables"
+defaultsOf env [] acc = acc
+defaultsOf env ((P.DDefault ts) : ds) None = defaultsOf env ds (Some (convDefaults env ts))
+defaultsOf env ((P.DDefault ts) : ds) acc = error "type error: more than one default declaration"
+defaultsOf env (d : ds) acc = defaultsOf env ds acc
+convDefaults env [] = Nil
+convDefaults env (t : ts) = let !(ty, tvm, st1) = convT env Nil t st0 in
+  Cons (case ty (TC tn as -> ty) (TV v -> noDefaultType) (TA h as -> noDefaultType)) (convDefaults env ts)
+
+// A fractional class (Fractional, Floating, RealFrac) on the variable: Double.
+fracVar n [] st = False
+fracVar n ((c, t, wh) : ws) st = (memS c fracClasses /\ sameV (walk t st) (TV n)) \/ fracVar n ws st
+
+allStd n [] st = True
+allStd n ((c, t, wh) : ws) st = (not (sameV (walk t st) (TV n)) \/ memS c defaultClasses) /\ allStd n ws st
+
+// The classes defaulting allows (report 4.3.4: those of the Prelude and the
+// standard libraries; Ix comes from the library module Data.Ix).
+defaultClasses = Cons "Ix" stdClasses
+
+isNumClass c = c == "Num" \/ c == "Integral" \/ c == "Real" \/ memS c fracClasses
+numVar n [] st = False
+numVar n ((c, t, wh) : ws) st = (isNumClass c /\ sameV (walk t st) (TV n)) \/ numVar n ws st
+
+// After defaulting: simplify once more (Show Int exists, etc.).
+defaultAll env ps st = let !st1 = defaultPs env (sortNum ps) st in let r = simp env (stripPs ps) st1 Nil in st1
+sortNum ps = appendL (filterNum ps 1) (filterNum ps 0)
+filterNum [] k = Nil
+filterNum ((c, t, wh) : ps) k = if (eqnum (if (isNumClass c) 1 0) k) (Cons (c, t, wh) (filterNum ps k)) (filterNum ps k)
+stripPs ps = ps
+
+// == The environment ==============================================================
+
+envGlobs (Env g l s w d) = g
+envLocs (Env g l s w d) = l
+envSyns (Env g l s w d) = s
+envWh (Env g l s w d) = whText w 0
+envDer (Env g l s w d) = kiDers d
+kiDers (KI d c i f) = d
+
+setWh (Env g l s w d) w2 = Env g l s w2 d
+whName (Env g l s w d) = w
+setDer (Env g l s w d) d2 = Env g l s w d2
+addGlob (Env g l s w d) n sch = Env (Cons (n, sch) g) l s w d
+addMono (Env g l s w d) bs = Env g (monos bs l) s w d
+monos [] l = l
+monos ((n, t) : bs) l = Cons (n, Forall Nil Nil t) (monos bs l)
+addSchs (Env g l s w d) ss = Env g (appendL ss l) s w d
+
+envLookup env n = case (lookS n (envLocs env)) (Some s -> Some s) (None -> lookS n (envGlobs env))
+
+// A message with the line of the expression (when it is known).
+whE (Env g l s w d) e = whText w (lineOf e)
+
+// w: (function, line); r > 0: the line of the expression.
+whText (n, r0) r = let rr = (if (r > 0) r r0) in
+  if (n == "") (if (rr > 0) (cat3 "(line " (itoa rr) ")") "") (cat3 "in " n (if (rr > 0) (cat3 " (line " (itoa rr) ")") ""))
+
+lineOf (P.EVar q n l c) = l
+lineOf (P.ECon q n l c) = l
+lineOf (P.EApp f a) = lineOf f
+lineOf (P.EBin (P.Op q n l c) a b) = l
+lineOf (P.EParen e) = lineOf e
+lineOf (P.ENeg e) = lineOf e
+lineOf (P.ESectL e (P.Op q n l c)) = l
+lineOf (P.ESectR (P.Op q n l c) e) = l
+lineOf e = 0
+
+// == Types from the AST ===========================================================
+
+// tvm: [(name, Ty)] for the type variables; an unknown one becomes a new one.
+convT env tvm (P.TVar n) st = case (lookS n tvm) (Some t -> (t, tvm, st)) (None -> let !(t, st1) = fresh st in (t, Cons (n, t) tvm, st1))
+convT env tvm (P.TParen t) st = convT env tvm t st
+convT env tvm (P.TQual c t) st = convT env tvm t st
+convT env tvm (P.TBangT t) st = convT env tvm t st
+convT env tvm (P.TList t) st = let !(a, tvm1, st1) = convT env tvm t st in (tList a, tvm1, st1)
+convT env tvm (P.TTuple ts) st = let !(as, tvm1, st1) = convTs env tvm ts st in (tTuple as, tvm1, st1)
+convT env tvm (P.TFun a b) st = let !(ta, tvm1, st1) = convT env tvm a st in let !(tb, tvm2, st2) = convT env tvm1 b st1 in (tFun ta tb, tvm2, st2)
+convT env tvm t st = convApp env tvm t Nil st
+
+convTs env tvm [] st = (Nil, tvm, st)
+convTs env tvm (t : ts) st = let !(a, tvm1, st1) = convT env tvm t st in let !(as, tvm2, st2) = convTs env tvm1 ts st1 in (Cons a as, tvm2, st2)
+
+convApp env tvm (P.TApp f a) args st = convApp env tvm f (Cons a args) st
+convApp env tvm (P.TParen t) args st = convApp env tvm t args st
+convApp env tvm (P.TCon q n) args st = let !(as, tvm1, st1) = convTs env tvm args st in (mkTCon env n as, tvm1, st1)
+convApp env tvm (P.TVar v) args st = let !(h, tvm1, st1) = convT env tvm (P.TVar v) st in
+  let !(as, tvm2, st2) = convTs env tvm1 args st1 in (mkAp h as, tvm2, st2)
+convApp env tvm t args st = error "not in Haskell lite (H4): this type application"
+
+mkTCon env n as
+  | n == "String" = tList tChar
+  | n == "Float" = tDouble
+  | n == "(->)" = TC "->" as
+  | otherwise = case (lookS n (envSyns env)) (None -> TC n as) (Some sy -> expandSyn env n sy as)
+
+// A type synonym: the parameters replaced by the arguments.
+expandSyn env n (ps, body) as = if (eqnum (len ps) (len as))
+  (let !(t, tvm, st) = convT env (zipS ps as) body st0 in t)
+  (error (strappend "type synonym with the wrong number of arguments: " n))
+
+zipS [] [] = Nil
+zipS (p : ps) (a : as) = Cons (p, a) (zipS ps as)
+
+// A signature as a scheme (the variables new and free).
+sigSch env (P.TQual c t) st = let !(ty, tvm, st1) = convT env Nil t st in
+  let !(ps, tvm2, st2) = convCtx env tvm c st1 in (Forall (tvIds tvm2) ps ty, st2)
+sigSch env t st = let !(ty, tvm, st1) = convT env Nil t st in (Forall (tvIds tvm) Nil ty, st1)
+
+// A context: C a, or (C a, D b).
+convCtx env tvm (P.TParen c) st = convCtx env tvm c st
+convCtx env tvm (P.TTuple cs) st = convCtxs env tvm cs st
+convCtx env tvm (P.TApp (P.TCon q c) t) st = if (knownClass env c)
+  (let !(ty, tvm1, st1) = convT env tvm t st in (Cons (c, ty) Nil, tvm1, st1))
+  (error (strappend "not in Haskell lite (H2): an unknown class " c))
+convCtx env tvm c st = error "not in Haskell lite (H2): this context"
+convCtxs env tvm [] st = (Nil, tvm, st)
+convCtxs env tvm (c : cs) st = let !(p, tvm1, st1) = convCtx env tvm c st in
+  let !(ps, tvm2, st2) = convCtxs env tvm1 cs st1 in (appendL p ps, tvm2, st2)
+tvIds [] = Nil
+tvIds ((n, (TV v)) : rest) = Cons v (tvIds rest)
+tvIds (x : rest) = tvIds rest
+
+// == Patterns =====================================================================
+
+litTy (P.LInt v l c) = tInt
+litTy (P.LChr x) = tChar
+litTy (P.LStr cs) = tList tChar
+litTy (P.LRat a b l c) = error "not in Haskell lite (H1): Double"
+
+// A pattern: (type, [(name, type)], st).
+tiPat env (P.PVar n l c) st = let !(t, st1) = fresh st in (t, Cons (n, t) Nil, st1)
+tiPat env P.PWild st = let !(t, st1) = fresh st in (t, Nil, st1)
+tiPat env (P.PCon q n ps) st = conPat env n ps st
+tiPat env (P.PLit (P.LInt v l c)) st = let !(t, bs, st1) = numPat env st in (t, bs, recAnn "#lit" l c t st1)
+tiPat env (P.PLit x) st = (litTy x, Nil, st)
+tiPat env (P.PNegLit x) st = numPat env st
+tiPat env (P.PAs n l c p) st = let !(t, bs, st1) = tiPat env p st in (t, Cons (n, t) bs, st1)
+tiPat env (P.PLazy p) st = tiPat env p st
+tiPat env (P.PBang p) st = tiPat env p st
+tiPat env (P.PParen p) st = tiPat env p st
+tiPat env (P.PTuple ps) st = let !(ts, bs, st1) = tiPats env ps st in (tTuple ts, bs, st1)
+tiPat env (P.PList ps) st = let !(a, st1) = fresh st in
+  let !(ts, bs, st2) = tiPats env ps st1 in (tList a, bs, unifyAll (envWh env) a ts st2)
+tiPat env (P.PBin (P.Op q n l c) a b) st = conPat env n (Cons a (Cons b Nil)) st
+tiPat env p st = error "not in Haskell lite (H1): this pattern"
+
+tiPats env [] st = (Nil, Nil, st)
+tiPats env (p : ps) st = let !(t, b, st1) = tiPat env p st in
+  let !(ts, bs, st2) = tiPats env ps st1 in (Cons t ts, appendL b bs, st2)
+
+// A number as a pattern: (Eq a, Num a) => a.
+numPat env st = let !(a, st1) = fresh st in (a, Nil, addWanted (envWh env) (Cons ("Num", a) (Cons ("Eq", a) Nil)) st1)
+
+conPat env n ps st = let !(ct, st1) = conType env n st in
+  let !(ts, bs, st2) = tiPats env ps st1 in
+  let !(r, st3) = fresh st2 in
+  let !st4 = unify (cat3 (envWh env) ", constructor " n) ct (funs ts r) st3 in
+  case (walk r st4)
+    (TC c as -> if (c == "->") (error (cat3 "type error " (envWh env) (strappend ": too few arguments for constructor " n))) (r, bs, st4))
+    (TV v -> (r, bs, st4))
+
+// The type of a constructor (also the built-in ones).
+conType env n st
+  | n == "[]" = let !(a, st1) = fresh st in (tList a, st1)
+  | n == "()" = (tUnit, st)
+  | isTupName n = tupCon (strlen n - 1) st
+  | otherwise = case (envLookup env n) (Some s -> instW (envWh env) s st) (None -> error (cat3 "unknown constructor " n (strappend " " (envWh env))))
+
+tupCon k st = let !(ts, st1) = freshN k st in (funs ts (tTuple ts), st1)
+freshN k st = if (k <= 0) (Nil, st) (let !(t, st1) = fresh st in let !(ts, st2) = freshN (k - 1) st1 in (Cons t ts, st2))
+
+// == Expressions ==================================================================
+
+tiE env (P.EVar q n l c) st = case (lookS n (envLocs env)) (Some s -> instW (envWh env) s st)
+  (None -> case (lookS n (envGlobs env)) (Some s -> instAnn (whE env (P.EVar q n l c)) n l c s st)
+     (None -> error (cat3 "unknown name " n (cat3 " (line " (itoa l) (strappend ") " (envWh env))))))
+tiE env (P.ECon q n l c) st = conType env n st
+tiE env (P.ELit (P.LInt v l c)) st = let !(a, st1) = fresh st in (a, recAnn "#lit" l c a (addWanted (envWh env) (Cons ("Num", a) Nil) st1))
+// A number with a decimal point: Fractional a => a.
+tiE env (P.ELit (P.LRat x y l c)) st = let !(a, st1) = fresh st in (a, recAnn "#lit" l c a (addWanted (envWh env) (Cons ("Fractional", a) Nil) st1))
+tiE env (P.ELit x) st = (litTy x, st)
+tiE env (P.EApp f a) st = let !(tf, st1) = tiE env f st in
+  let !(ta, st2) = tiE env a st1 in
+  let !(r, st3) = fresh st2 in (r, unify (whE env f) tf (tFun ta r) st3)
+tiE env (P.EBin o l r) st = let !(ot, st1) = opType env o st in
+  let !(tl, st2) = tiE env l st1 in
+  let !(tr, st3) = tiE env r st2 in
+  let !(res, st4) = fresh st3 in (res, unify (whE env (P.EBin o l r)) ot (tFun tl (tFun tr res)) st4)
+tiE env (P.ENeg e) st = let !(t, st1) = tiE env e st in (t, recNeg e t (addWanted (whE env e) (Cons ("Num", t) Nil) st1))
+
+tiE env (P.EParen e) st = tiE env e st
+tiE env (P.ETuple es) st = let !(ts, st1) = tiEs env es st in (tTuple ts, st1)
+tiE env (P.EList es) st = let !(a, st1) = fresh st in
+  let !(ts, st2) = tiEs env es st1 in (tList a, unifyAll (envWh env) a ts st2)
+// [a ..] etc. as an application of enumFrom, enumFromTo, ... (recorded at the
+// position of [, for the specialization).
+tiE env (P.EEnum a b c l k) st = let fn = enumName b c in
+  tiE env (enumApp (P.EVar "" fn l k) a b c) st
+tiE env (P.EComp e qs) st = let !(env1, st1) = tiQuals env qs st 0 in
+  let !(t, st2) = tiE env1 e st1 in (tList t, st2)
+tiE env (P.ELam ps e) st = let !(ts, bs, st1) = tiPats env ps st in
+  let !(tb, st2) = tiE (addMono env bs) e st1 in (funs ts tb, st2)
+tiE env (P.ELet ds e) st = let !(env1, st1) = tiLocal env ds st in tiE env1 e st1
+tiE env (P.EIf c t e) st = let !(tc, st1) = tiE env c st in
+  let !(tt, st2) = tiE env t (unify (whE env c) tc tBool st1) in
+  let !(te, st3) = tiE env e st2 in (tt, unify (whE env e) tt te st3)
+tiE env (P.ECase e alts) st = let !(ts, st1) = tiE env e st in
+  let !(r, st2) = fresh st1 in (r, tiAlts env ts r alts st2)
+tiE env (P.EDo ss l c) st = let !(m, st1) = fresh st in
+  tiDo env ss m (addWanted (envWh env) (Cons ("Monad", m) Nil) (recAnn "#do" l c m st1))
+tiE env (P.ESectL e o) st = let !(ot, st1) = opType env o st in
+  let !(te, st2) = tiE env e st1 in
+  let !(r, st3) = fresh st2 in (r, unify (whE env (P.ESectL e o)) ot (tFun te r) st3)
+tiE env (P.ESectR o e) st = let !(ot, st1) = opType env o st in
+  let !(te, st2) = tiE env e st1 in
+  let !(ts, st3) = freshN 3 st2 in tiSectR env (P.ESectR o e) ot te ts st3
+tiE env (P.ETyped e t) st = let !(te, st1) = tiE env e st in
+  let !(ta, tvm, st2) = convT env Nil t st1 in (ta, unify (whE env e) te ta st2)
+tiE env P.ENone st = fresh st
+tiE env e st = error (strappend "not in Haskell lite (H1): this expression " (envWh env))
+
+enumName P.ENone P.ENone = "enumFrom"
+enumName P.ENone c = "enumFromTo"
+enumName b P.ENone = "enumFromThen"
+enumName b c = "enumFromThenTo"
+
+enumApp f a P.ENone P.ENone = P.EApp f a
+enumApp f a P.ENone c = P.EApp (P.EApp f a) c
+enumApp f a b P.ENone = P.EApp (P.EApp f a) b
+enumApp f a b c = P.EApp (P.EApp (P.EApp f a) b) c
+
+tiSectR env e ot te (a : b : c : []) st = (tFun a c, unify (whE env e) b te (unify (whE env e) ot (tFun a (tFun b c)) st))
+
+tiOptSame env t P.ENone st = st
+tiOptSame env t e st = let !(u, st1) = tiE env e st in unify (whE env e) t u st1
+
+tiEs env [] st = (Nil, st)
+tiEs env (e : es) st = let !(t, st1) = tiE env e st in
+  let !(ts, st2) = tiEs env es st1 in (Cons t ts, st2)
+
+// The type of an operator (a function or a constructor like :).
+opType env (P.Op q n l c) st = if (P.isConName n) (conType env n st)
+  (case (lookS n (envLocs env)) (Some s -> instW (envWh env) s st) (None -> case (lookS n (envGlobs env)) (Some s -> instAnn (whText (whName env) l) n l c s st)
+     (None -> error (cat3 "unknown operator " n (cat3 " (line " (itoa l) (strappend ") " (envWh env)))))))
+
+// Qualifiers: m 0 in a list comprehension (p <- list), m 1 in a guard
+// (p <- value).
+tiQuals env [] st m = (env, st)
+tiQuals env ((P.SExpr b) : qs) st m = let !(t, st1) = tiE env b st in tiQuals env qs (unify (whE env b) t tBool st1) m
+tiQuals env ((P.SBind p e) : qs) st m = let !(te, st1) = tiE env e st in
+  let !(tp, bs, st2) = tiPat env p st1 in
+  tiQuals (addMono env bs) qs (unify (whE env e) te (if (eqnum m 0) (tList tp) tp) st2) m
+tiQuals env ((P.SLet ds) : qs) st m = let !(env1, st1) = tiLocal env ds st in tiQuals env1 qs st1 m
+
+// do (H4): every statement has type m a for the same monad m (Monad m; the
+// annotation "#do" at the position of `do` keeps m for specialize.spp).
+tiDo env [] m st = error "an empty do block"
+tiDo env ((P.SExpr e) : []) m st = let !(t, st1) = tiE env e st in
+  let !(a, st2) = fresh st1 in (t, unify (whE env e) t (mkAp m (Cons a Nil)) st2)
+tiDo env ((P.SExpr e) : ss) m st = let !(t, st1) = tiE env e st in
+  let !(a, st2) = fresh st1 in tiDo env ss m (unify (whE env e) t (mkAp m (Cons a Nil)) st2)
+tiDo env ((P.SBind p e) : ss) m st = let !(t, st1) = tiE env e st in
+  let !(tp, bs, st2) = tiPat env p st1 in tiDo (addMono env bs) ss m (unify (whE env e) t (mkAp m (Cons tp Nil)) st2)
+tiDo env ((P.SLet ds) : ss) m st = let !(env1, st1) = tiLocal env ds st in tiDo env1 ss m st1
+
+tiAlts env ts r [] st = st
+tiAlts env ts r ((P.Alt p rhs) : alts) st = let !(tp, bs, st1) = tiPat env p st in
+  let !st2 = unify (envWh env) tp ts st1 in
+  let !(tr, st3) = tiRhs (addMono env bs) rhs st2 in
+  tiAlts env ts r alts (unify (envWh env) tr r st3)
+
+// == Right-hand sides and clauses =================================================
+
+tiRhs env (P.Rhs b wh hw) st = let !(env1, st1) = (if (eqnum hw 1) (tiLocal env wh st) (env, st)) in tiBody env1 b st1
+
+tiBody env (P.BExpr e) st = tiE env e st
+tiBody env (P.BGuards gs) st = let !(r, st1) = fresh st in (r, tiGuards env r gs st1)
+
+tiGuards env r [] st = st
+tiGuards env r ((qs, e) : gs) st = let !(env1, st1) = tiQuals env qs st 1 in
+  let !(t, st2) = tiE env1 e st1 in tiGuards env r gs (unify (whE env e) t r st2)
+
+// All clauses of a function have the same type t.
+tiCls env t [] st = st
+tiCls env t ((args, rhs) : cls) st = let !(ts, bs, st1) = tiPats env args st in
+  let !(tr, st2) = tiRhs (addMono env bs) rhs st1 in
+  tiCls env t cls (unify (envWh env) (funs ts tr) t st2)
+
+// == Bindings =====================================================================
+
+// BFun name line clauses (a clause: (args, rhs)), BPat pattern rhs.
+::Bind = BFun n l cls | BPat p rhs
+
+groupB [] = Nil
+groupB ((P.DClause n l c inf args rhs) : ds) = groupF n l (Cons (args, rhs) Nil) ds
+groupB ((P.DPatBind p rhs) : ds) = Cons (BPat p rhs) (groupB ds)
+groupB (d : ds) = groupB ds
+
+groupF n l acc ((P.DClause n2 l2 c inf args rhs) : ds) = if (n == n2) (groupF n l (Cons (args, rhs) acc) ds) (Cons (BFun n l (rev acc)) (groupB (Cons (P.DClause n2 l2 c inf args rhs) ds)))
+groupF n l acc ds = Cons (BFun n l (rev acc)) (groupB ds)
+
+// The signatures: [(name, P.Type)].
+sigsOf [] = Nil
+sigsOf ((P.DSig ns t) : ds) = appendL (sigPairs ns t) (sigsOf ds)
+sigsOf (d : ds) = sigsOf ds
+sigPairs [] t = Nil
+sigPairs (n : ns) t = Cons (n, t) (sigPairs ns t)
+
+// The names a pattern binds.
+patVars (P.PVar n l c) acc = Cons n acc
+patVars (P.PCon q n ps) acc = patVarsL ps acc
+patVars (P.PAs n l c p) acc = patVars p (Cons n acc)
+patVars (P.PLazy p) acc = patVars p acc
+patVars (P.PBang p) acc = patVars p acc
+patVars (P.PParen p) acc = patVars p acc
+patVars (P.PTuple ps) acc = patVarsL ps acc
+patVars (P.PList ps) acc = patVarsL ps acc
+patVars (P.PBin o a b) acc = patVars a (patVars b acc)
+patVars p acc = acc
+patVarsL [] acc = acc
+patVarsL (p : ps) acc = patVars p (patVarsL ps acc)
+
+// let/where: one recursive group. Names with a signature get it; the rest a
+// monotype, which is generalized afterwards.
+tiLocal env ds st = let bs = groupB ds, sigs = sigsOf ds in
+  let !(sigSs, st1) = sigSchs env sigs st in
+  let !(ms, st2) = monoNames (bindNames bs) sigs st1 in
+  let envR = addSchs (addSchs env sigSs) (monoSchs ms) in
+  let !st3 = tiBinds envR bs sigSs ms st2 in
+  let excl = predVars (simp env (stW st3) st3 Nil) st3 in
+  (addSchs env (appendL sigSs (genAllX env ms st3 excl)), st3)
+
+bindNames [] = Nil
+bindNames ((BFun n l cls) : bs) = Cons n (bindNames bs)
+bindNames ((BPat p rhs) : bs) = patVars p (bindNames bs)
+
+sigSchs env [] st = (Nil, st)
+sigSchs env ((n, t) : rest) st = let !(s, st1) = sigSch env t st in
+  let !(ss, st2) = sigSchs env rest st1 in (Cons (n, noCtx n s) ss, st2)
+
+noCtx n (Forall vs [] t) = Forall vs Nil t
+noCtx n s = error (strappend "not in Haskell lite (H2): a local signature with a context, at " n)
+
+// A new monotype for every name without a signature: [(name, Ty)].
+monoNames [] sigs st = (Nil, st)
+monoNames (n : ns) sigs st = let !(ms, st1) = monoNames ns sigs st in
+  case (lookS n sigs) (Some t -> (ms, st1)) (None -> let !(t, st2) = fresh st1 in (Cons (n, t) ms, st2))
+
+monoSchs [] = Nil
+monoSchs ((n, t) : ms) = Cons (n, Forall Nil Nil t) (monoSchs ms)
+
+genAll env [] st = Nil
+genAll env ((n, t) : ms) st = Cons (n, gen env t st) (genAll env ms st)
+
+genAllX env [] st excl = Nil
+genAllX env ((n, t) : ms) st excl = Cons (n, genX env t st excl) (genAllX env ms st excl)
+
+tiBinds env [] sigSs ms st = st
+tiBinds env (b : bs) sigSs ms st = tiBinds env bs sigSs ms (tiBind env b sigSs ms st)
+
+tiBind env (BFun n l cls) sigSs ms st = let envF = setWh env (n, l) in
+  let !(t, st1) = fresh st in
+  let !st2 = tiCls envF t cls st1 in
+  case (lookS n sigSs)
+    (Some s -> unify (envWh envF) t (skolem s) st2)
+    (None -> case (lookS n ms) (Some m -> unify (envWh envF) t m st2) (None -> st2))
+tiBind env (BPat p rhs) sigSs ms st = let !(tp, bs, st1) = tiPat env p st in
+  let !(tr, st2) = tiRhs env rhs st1 in
+  bindPatVars env bs sigSs ms (unify (envWh env) tp tr st2)
+
+bindPatVars env [] sigSs ms st = st
+bindPatVars env ((n, t) : bs) sigSs ms st = bindPatVars env bs sigSs ms
+  (case (lookS n ms) (Some m -> unify (envWh env) t m st) (None -> st))
+
+// == A program ====================================================================
+
+// The environment from declarations: synonyms, constructors and signatures.
+synsOf [] = Nil
+synsOf ((P.DType n vs t) : ds) = Cons (n, (vs, t)) (synsOf ds)
+synsOf (d : ds) = synsOf ds
+
+addCons env [] st = (env, st)
+addCons env ((P.DData n vs cs dr) : ds) st = let !(env1, st1) = addData env n vs cs st in addCons env1 ds st1
+
+addCons env (d : ds) st = addCons env ds st
+
+// The derived instances: (type name, [classes]) from deriving.
+derivsOf [] = Nil
+derivsOf ((P.DData n vs cs dr) : ds) = Cons (n, derivNames dr) (derivsOf ds)
+derivsOf (d : ds) = derivsOf ds
+
+// The classes: [(name, [superclasses])].
+classesOf [] = Nil
+classesOf ((P.DClass ctx c v body) : ds) = Cons (c, ctxClasses ctx) (classesOf ds)
+classesOf (d : ds) = classesOf ds
+ctxClasses [] = Nil
+ctxClasses ((P.TApp (P.TCon q c) t) : cs) = Cons c (ctxClasses cs)
+ctxClasses (x : cs) = error "not in Haskell lite (H3): this context on a class"
+
+// The instances: [(class, type name, [(class, position)])].
+instsOf [] = Nil
+instsOf ((P.DInst ctx c t body) : ds) = Cons (c, headName t, ctxIdx ctx (headVars t Nil)) (instsOf ds)
+instsOf (d : ds) = instsOf ds
+
+headName (P.TParen t) = headName t
+headName (P.TList t) = "[]"
+headName (P.TTuple ts) = tupName (len ts)
+headName (P.TApp f a) = headName f
+headName (P.TCon q n) = if (n == "String") (error "not in Haskell lite (H3): instance for String (a list)") n
+headName t = error "not in Haskell lite (H3): this instance head"
+
+headVars (P.TParen t) acc = headVars t acc
+headVars (P.TList t) acc = headVars t acc
+headVars (P.TTuple ts) acc = headVarsL ts acc
+headVars (P.TApp f a) acc = headVars a (headVars f acc)
+headVars (P.TVar v) acc = appendL acc (Cons v Nil)
+headVars t acc = acc
+headVarsL [] acc = acc
+headVarsL (t : ts) acc = headVarsL ts (headVars t acc)
+
+ctxIdx [] vs = Nil
+ctxIdx ((P.TApp (P.TCon q c) (P.TVar v)) : cs) vs = Cons (c, idxS v vs 0) (ctxIdx cs vs)
+ctxIdx (x : cs) vs = error "not in Haskell lite (H3): this context on an instance"
+idxS v [] i = error (strappend "type error: the context of an instance names an unknown variable " v)
+idxS v (w : ws) i = if (v == w) i (idxS v ws (i + 1))
+
+// No duplicate instance, no instance next to deriving or a built-in one, and
+// the superclasses must have an instance.
+checkInsts env [] = True
+checkInsts env ((c, tn, ixs) : rest) = if (not (knownClass env c)) (error (strappend "type error: instance of an unknown class " c))
+  (if (hasInst c tn rest) (error (cat3 "type error: duplicate instance " c (strappend " " tn)))
+  (if (memS c stdClasses /\ isSomeO (stdInst env c tn Nil)) (error (cat3 "type error: instance " c (cat3 " " tn " already exists (built in or derived)")))
+  (if (not (superOk env c tn)) (error (cat3 "type error: instance " c (cat3 " " tn (cat3 " also needs an instance " (missingSuper env (supers env c) tn) (strappend " " tn)))))
+  (checkInsts env rest))))
+hasInst c tn [] = False
+hasInst c tn ((c2, tn2, ixs) : rest) = (c == c2 /\ tn == tn2) \/ hasInst c tn rest
+isSomeO (Some x) = True
+isSomeO o = False
+superOk env c tn = allSome env (supers env c) tn
+missingSuper env (s : ss) tn = if (isSomeO (instOfName env s tn)) (missingSuper env ss tn) s
+missingSuper env [] tn = "of the superclass"
+allSome env [] tn = True
+allSome env (s : ss) tn = isSomeO (instOfName env s tn) /\ allSome env ss tn
+instOfName env c tn = case (userInst c tn (kiInsts (envKI env))) (Some ixs -> Some Nil) (None -> if (memS c stdClasses) (stdInst env c tn Nil) None)
+
+derivNames [] = Nil
+// Ix: derive_ix.spp wrote the instance as code.
+derivNames ((Lx.TId q n l c) : ts) = if (P.isConName n /\ n != "Ix") (Cons (derivClass n) (derivNames ts)) (derivNames ts)
+derivNames (t : ts) = derivNames ts
+derivClass n = if (memS n derivable) n (error (strappend "not in Haskell lite (H2): deriving " n))
+
+// Checking deriving: every field must have an instance (with the class on the
+// parameters), and Ord needs Eq too.
+checkDerivs env [] st = st
+checkDerivs env ((P.DData n vs cs dr) : ds) st = checkDerivs env ds (checkData env n vs cs (derivNames dr) st)
+checkDerivs env (d : ds) st = checkDerivs env ds st
+
+checkData env n vs cs ks st = if (memS "Ord" ks /\ not (memS "Eq" ks)) (error (strappend "type error: deriving Ord without Eq at " n))
+  (if (memS "Enum" ks /\ not (allNullary cs)) (error (strappend "type error: deriving Enum with a constructor with fields, in " n))
+  (if (memS "Bounded" ks /\ not (allNullary cs) /\ not (oneCon cs)) (error (strappend "type error: deriving Bounded needs only constructors without fields, or a single constructor, in " n))
+  (let !(tvs, st1) = freshN (len vs) st in
+   let !(fss, st2) = conFieldTys env (zipS vs tvs) cs st1 in checkKs env n ks fss st2)))
+
+oneCon (c : []) = True
+oneCon cs = False
+
+allNullary [] = True
+allNullary ((P.Con c ts) : cs) = isNil ts /\ allNullary cs
+
+conFieldTys env tvm [] st = (Nil, st)
+conFieldTys env tvm ((P.Con c ts) : cs) st = let !(fs, tvm1, st1) = convTs env tvm ts st in
+  let !(rest, st2) = conFieldTys env tvm cs st1 in (appendL fs rest, st2)
+
+checkKs env n [] fs st = st
+checkKs env n (k : ks) fs st = let r = simp env (withWh (onArgs k fs) (strappend "in deriving of " n) Nil) st Nil in
+  if (allVars r) (checkKs env n ks fs st) (error "internal error in deriving")
+allVars [] = True
+allVars ((c, (TV v), wh) : rs) = allVars rs
+allVars (r : rs) = False
+
+addData env n vs cs st = let !(tvs, st1) = freshN (len vs) st in
+  addConsOf env (zipS vs tvs) (TC n tvs) (tvIdsL tvs) cs st1
+tvIdsL [] = Nil
+tvIdsL ((TV v) : ts) = Cons v (tvIdsL ts)
+
+addConsOf env tvm res ids [] st = (env, st)
+addConsOf env tvm res ids ((P.Con c ts) : cs) st = let !(fs, tvm1, st1) = convTs env tvm ts st in
+  addConsOf (addGlob env c (Forall ids Nil (funs fs res))) tvm res ids cs st1
+
+addSigs env [] st = (env, st)
+addSigs env ((n, t) : rest) st = let !(s, st1) = sigSch env t st in addSigs (addGlob env n s) rest st1
+
+// The functions without a signature: per group (strongly connected), in the
+// order of their dependencies; then the functions with a signature.
+// Result: (environment, st).
+tiProgram pdecls decls = let !(envP, stP) = tiPrelude pdecls in tiProgramFrom envP stP pdecls decls
+
+// The Prelude part (30 November 2026): its constructors, classes, instances
+// and signatures, and its bodies checked against their signatures (the
+// annotations of the Prelude bodies are needed for the copies per type). It
+// does not depend on the program (hs2spp could cache it, but unpacking it
+// was slower than this, see hs2spp.spp). Before, the Prelude bodies were
+// checked after the program, in the program's environment.
+tiPrelude pdecls =
+  let env0 = Env Nil Nil (synsOf pdecls) ("", 0) (KI (derivsOf pdecls) (classesOf pdecls) (instsOf pdecls) None) in
+  let !chk = checkInsts env0 (kiInsts (envKI env0)) in
+  let !(env1, st1) = addCons env0 pdecls st0 in
+  let !stD = checkDerivs env1 pdecls st1 in
+  let !(env2, st2) = addSigs env1 (sigsOf pdecls) stD in
+  let !stP = checkSigned env2 (groupB pdecls) (sigsOf pdecls) st2 in (env2, stP)
+
+// The program on top of the Prelude part: the synonyms and the classes and
+// instances of both, the program's constructors and signatures, its
+// unsigned functions in dependency order, its signed ones, main, defaults.
+tiProgramFrom envP stP pdecls decls = let ds = appendL pdecls decls in
+  let env00 = withDecls envP (synsOf ds) (KI (derivsOf ds) (classesOf ds) (instsOf ds) None) in
+  let env0 = withDecls env00 (synsOf ds) (KI (derivsOf ds) (classesOf ds) (instsOf ds) (defaultsOf env00 decls None)) in
+  let !chk = checkInsts env0 (instsOf decls) in
+  let !(env1, st1) = addCons env0 decls stP in
+  let !stD = checkDerivs env1 decls st1 in
+  let !(env2, st2) = addSigs env1 (sigsOf decls) stD in
+  let bs = groupB decls, sigs = sigsOf decls in
+  let uns = unsigned bs sigs in
+  let deps = depsAll uns (namesOf uns) in
+  let !(env3, st3) = orderGroups env2 uns deps (reachAll uns deps) Nil st2 in
+  let !st4 = checkSigned env3 bs sigs st3 in
+  let !st5 = checkMain env3 st4 in
+  let !st6 = defaultAll env3 (simp env3 (stW st5) st5 Nil) st5 in (env3, setW st6 Nil)
+
+withDecls (Env g l s w k) s2 k2 = Env g l s2 w k2
+
+unsigned [] sigs = Nil
+unsigned ((BFun n l cls) : bs) sigs = case (lookS n sigs) (Some t -> unsigned bs sigs) (None -> Cons (BFun n l cls) (unsigned bs sigs))
+unsigned ((BPat p rhs) : bs) sigs = error "not in Haskell lite (H1): a pattern binding at top level"
+
+namesOf [] = Nil
+namesOf ((BFun n l cls) : bs) = Cons n (namesOf bs)
+
+checkSigned env [] sigs st = st
+// The body against its own signature (not looked up: a program function with
+// the same name as one from the Prelude takes precedence there).
+checkSigned env ((BFun n l cls) : bs) sigs st = checkSigned env bs sigs
+  (case (lookS n sigs) (Some t -> let !(s, st1) = sigSch env t st in checkSig env (BFun n l cls) s st1) (None -> st))
+
+checkSigned env (b : bs) sigs st = checkSigned env bs sigs st
+
+// A function with a signature: the wanted constraints must follow from the
+// context; what is ambiguous is defaulted.
+checkSig env (BFun n l cls) s st = let w0 = stW st in
+  let !st1 = tiBind env (BFun n l cls) (Cons (n, s) Nil) Nil (setW st Nil) in
+  let r = simp env (stW st1) st1 Nil in
+  let !st2 = checkGiven env (skolemPs s) r (setW st1 (appendL (stW st1) w0)) in
+  setW st2 w0
+
+checkGiven env gs [] st = st
+checkGiven env gs ((c, t, wh) : rs) st = checkGiven env gs rs (checkGiven1 env gs c (walk t st) wh st)
+checkGiven1 env gs c (TV v) wh st = default1 env c (TV v) wh st
+checkGiven1 env gs c (TA h as) wh st = if (entails env c (TA h as) gs) st
+  (error (strappend "type error " (strappend wh (strappend ": the signature lacks the context " (strappend c (strappend " " (showTyArg (TA h as) st)))))))
+checkGiven1 env gs c (TC tn as) wh st = if (isSkolemName tn) (checkSkolem env gs c (TC tn as) wh st)
+  (checkGiven env gs (simp env (Cons (c, TC tn as, wh) Nil) st Nil) st)
+checkSkolem env gs c t wh st = if (entails env c t gs) st
+  (error (strappend "type error " (strappend wh (strappend ": the signature lacks the context " (strappend c (strappend " " (conName (tcName t))))))))
+tcName (TC c as) = c
+
+checkMain env st = case (envLookup env "main")
+  (None -> error "type error: there is no main")
+  (Some s -> let !(t, st1) = instW "in main" s st in let !(a, st2) = fresh st1 in unify "in main (main must be an IO action)" t (tIO a) st2)
+
+// Dependencies: [(name, [names])] within the functions without a signature.
+depsAll [] us = Nil
+depsAll ((BFun n l cls) : bs) us = Cons (n, filterIn (namesCls cls Nil) us) (depsAll bs us)
+
+filterIn [] us = Nil
+filterIn (x : xs) us = if (memS x us) (Cons x (filterIn xs us)) (filterIn xs us)
+
+depsOf n deps = case (lookS n deps) (Some ds -> ds) (None -> Nil)
+
+// What is reachable from n (in at least one step).
+reachAll [] deps = Nil
+reachAll ((BFun n l cls) : bs) deps = Cons (n, dfs (depsOf n deps) Nil deps) (reachAll bs deps)
+
+dfs [] seen deps = seen
+dfs (x : xs) seen deps = if (memS x seen) (dfs xs seen deps) (dfs (appendL (depsOf x deps) xs) (Cons x seen) deps)
+
+reachOf n reach = case (lookS n reach) (Some r -> r) (None -> Nil)
+
+// The group of n: n and everything that n reaches and that reaches n back.
+sccOf n reach = Cons n (sccFilter n (reachOf n reach) reach)
+sccFilter n [] reach = Nil
+sccFilter n (m : ms) reach = if (not (m == n) /\ memS n (reachOf m reach)) (Cons m (sccFilter n ms reach)) (sccFilter n ms reach)
+
+orderGroups env [] deps reach done st = (env, st)
+orderGroups env uns deps reach done st = let b = readyOne uns deps reach done in
+  let grp = sccOf (bName b) reach in
+  let !(env1, st1) = tiGroup env (bindsNamed grp uns) st in
+  orderGroups env1 (dropNamed grp uns) deps reach (appendL grp done) st1
+
+bName (BFun n l cls) = n
+
+// The first function for which everything outside its group is done already.
+readyOne ((BFun n l cls) : bs) deps reach done = let grp = sccOf n reach in
+  if (allIn (reachOf n reach) (appendL grp done)) (BFun n l cls) (readyOne bs deps reach done)
+readyOne [] deps reach done = error "typechecker: no order found (internal error)"
+
+allIn [] ys = True
+allIn (x : xs) ys = memS x ys /\ allIn xs ys
+
+bindsNamed ns [] = Nil
+bindsNamed ns ((BFun n l cls) : bs) = if (memS n ns) (Cons (BFun n l cls) (bindsNamed ns bs)) (bindsNamed ns bs)
+dropNamed ns [] = Nil
+dropNamed ns ((BFun n l cls) : bs) = if (memS n ns) (dropNamed ns bs) (Cons (BFun n l cls) (dropNamed ns bs))
+
+// A group of functions without a signature: infer together, then generalize.
+// The monotypes are in globs (so that a recursive call is recorded too).
+// With a function without arguments (monomorphism restriction) nothing with
+// constraints is generalized: those constraints stay wanted until the end.
+// Otherwise: what is on a variable of the type becomes the context, the rest
+// is defaulted.
+tiGroup env bs st = let w0 = stW st in
+  let !(ms, st1) = monoNames (namesOf bs) Nil (setW st Nil) in
+  let !st2 = tiBinds (addGlobs env (monoSchs ms)) bs Nil ms st1 in
+  let r = simp env (stW st2) st2 Nil in
+  if (anyNoArgs bs) (addGlobs env (genAllX env ms st2 (predVars r st2)), setW st2 (appendL (stripWh r) w0))
+  (let tvs = msVars ms st2 in
+   let !st3 = setW (defaultAll env (ambiguous r tvs st2) (setW st2 (appendL (stW st2) w0))) (stW st2) in
+   (addGlobs env (genCtx env ms (simp env (stW st2) st3 Nil) st3), setW st3 w0))
+
+stripWh rs = rs
+
+anyNoArgs [] = False
+anyNoArgs ((BFun n l ((args, rhs) : cls)) : bs) = isNil args \/ anyNoArgs bs
+
+msVars [] st = Nil
+msVars ((n, t) : ms) st = ftvT (zonk t st) (msVars ms st)
+
+// The constraints on variables that occur in none of the types.
+ambiguous [] tvs st = Nil
+ambiguous ((c, t, wh) : rs) tvs st = case (walk t st)
+  (TV v -> if (memI v tvs) (ambiguous rs tvs st) (Cons (c, TV v, wh) (ambiguous rs tvs st)))
+  (TC n as -> ambiguous rs tvs st)
+
+// Generalize with the constraints on its own variables as context.
+genCtx env [] rs st = Nil
+genCtx env ((n, t) : ms) rs st = let tz = zonk t st, vs = ftvT tz Nil in
+  Cons (n, Forall vs (simpCtx env (ctxOn vs rs st)) tz) (genCtx env ms rs st)
+
+ctxOn vs [] st = Nil
+ctxOn vs ((c, t, wh) : rs) st = case (walk t st)
+  (TV v -> if (memI v vs) (Cons (c, TV v) (ctxOn vs rs st)) (ctxOn vs rs st))
+  (TC n as -> ctxOn vs rs st)
+
+addGlobs env [] = env
+addGlobs env ((n, s) : rest) = addGlobs (addGlob env n s) rest
+
+// == Names in a function (for the dependencies) ====================================
+
+namesCls [] acc = acc
+namesCls ((args, rhs) : cls) acc = namesCls cls (namesRhs rhs acc)
+
+namesRhs (P.Rhs b wh hw) acc = namesBody b (namesDs wh acc)
+namesBody (P.BExpr e) acc = namesE e acc
+namesBody (P.BGuards gs) acc = namesGs gs acc
+namesGs [] acc = acc
+namesGs ((qs, e) : gs) acc = namesGs gs (namesSs qs (namesE e acc))
+
+namesDs [] acc = acc
+namesDs ((P.DClause n l c inf args rhs) : ds) acc = namesDs ds (namesRhs rhs acc)
+namesDs ((P.DPatBind p rhs) : ds) acc = namesDs ds (namesRhs rhs acc)
+namesDs (d : ds) acc = namesDs ds acc
+
+namesSs [] acc = acc
+namesSs ((P.SBind p e) : ss) acc = namesSs ss (namesE e acc)
+namesSs ((P.SLet ds) : ss) acc = namesSs ss (namesDs ds acc)
+namesSs ((P.SExpr e) : ss) acc = namesSs ss (namesE e acc)
+
+namesE (P.EVar q n l c) acc = Cons n acc
+namesE (P.EApp f a) acc = namesE f (namesE a acc)
+namesE (P.EBin (P.Op q n l c) a b) acc = Cons n (namesE a (namesE b acc))
+namesE (P.ENeg e) acc = namesE e acc
+namesE (P.EParen e) acc = namesE e acc
+namesE (P.ETuple es) acc = namesEs es acc
+namesE (P.EList es) acc = namesEs es acc
+namesE (P.EEnum a b c l k) acc = namesE a (namesE b (namesE c acc))
+namesE (P.EComp e qs) acc = namesE e (namesSs qs acc)
+namesE (P.ELam ps e) acc = namesE e acc
+namesE (P.ELet ds e) acc = namesDs ds (namesE e acc)
+namesE (P.EIf c t e) acc = namesE c (namesE t (namesE e acc))
+namesE (P.ECase e alts) acc = namesE e (namesAlts alts acc)
+namesE (P.EDo ss l c) acc = namesSs ss acc
+namesE (P.ESectL e (P.Op q n l c)) acc = Cons n (namesE e acc)
+namesE (P.ESectR (P.Op q n l c) e) acc = Cons n (namesE e acc)
+namesE (P.ETyped e t) acc = namesE e acc
+namesE e acc = acc
+namesEs [] acc = acc
+namesEs (e : es) acc = namesE e (namesEs es acc)
+namesAlts [] acc = acc
+namesAlts ((P.Alt p rhs) : alts) acc = namesAlts alts (namesRhs rhs acc)
+
+// == Output =======================================================================
+
+// The types of the program's functions, in the order of the source:
+// "name :: type" per line.
+typeLines env st decls = T.bytes (tyLines env st (groupB decls) Nil)
+
+tyLines env st [] k = k
+tyLines env st ((BFun n l cls) : bs) k = case (envLookup env n)
+  (Some s -> T.appendL (T.chars (dispName n)) (T.appendL (T.chars " :: ") (T.appendL (T.chars (showSch env s st)) (Cons '\n' (tyLines env st bs k)))))
+  (None -> tyLines env st bs k)
+tyLines env st (b : bs) k = tyLines env st bs k
+
+dispName n = if (P.isSymName n) (cat3 "(" n ")") n
+
+// == The module with the inferred types as signatures (for the test with GHC) =====
+
+// Every signature of the program replaced by the inferred type, with the
+// inferred context.
+sigModule env st (P.Module nm exps ds) = P.Module nm exps (sigDecls env st (sigsOf ds) ds "")
+
+sigDecls env st sigs [] prev = Nil
+sigDecls env st sigs ((P.DSig ns t) : ds) prev = sigDecls env st sigs ds prev
+sigDecls env st sigs ((P.DClause n l c inf args rhs) : ds) prev = if (n == prev)
+  (Cons (P.DClause n l c inf args rhs) (sigDecls env st sigs ds n))
+  (case (envLookup env n)
+    (Some s -> Cons (P.DSig (Cons n Nil) (sigTy (lookS n sigs) (schAst env s st))) (Cons (P.DClause n l c inf args rhs) (sigDecls env st sigs ds n)))
+    (None -> Cons (P.DClause n l c inf args rhs) (sigDecls env st sigs ds n)))
+sigDecls env st sigs (d : ds) prev = Cons d (sigDecls env st sigs ds "")
+
+sigTy o a = a
+
+// The scheme as a type with context.
+schAst env (Forall vs ps t) st = let z = zonk t st, nm = rev (ftvT z Nil), cs = simpCtx env ps in
+  if (isNil cs) (tyAst z nm) (P.TQual (ctxAst cs nm) (tyAst z nm))
+
+ctxAst (p : []) nm = predAst p nm
+ctxAst ps nm = P.TTuple (ctxAstL ps nm)
+ctxAstL [] nm = Nil
+ctxAstL (p : ps) nm = Cons (predAst p nm) (ctxAstL ps nm)
+predAst (c, t) nm = P.TApp (P.TCon "" c) (tyAst t nm)
+
+tyAst (TV n) nm = P.TVar (varName (idxOf n nm 0))
+tyAst (TA h as) nm = tyAstApp (tyAst h nm) as nm
+tyAst (TC c as) nm
+  | c == "->" = tyAstFun as nm
+  | c == "[]" /\ eqnum (len as) 1 = P.TList (tyAst (headL as) nm)
+  | isTupName c = P.TTuple (tyAstL as nm)
+  | otherwise = tyAstApp (P.TCon "" (conName c)) as nm
+
+tyAstFun (a : b : []) nm = P.TFun (tyAst a nm) (tyAst b nm)
+tyAstL [] nm = Nil
+tyAstL (a : as) nm = Cons (tyAst a nm) (tyAstL as nm)
+tyAstApp f [] nm = f
+tyAstApp f (a : as) nm = tyAstApp (P.TApp f (tyAst a nm)) as nm
+headL (x : xs) = x
+
+// The type of a negation -e, for specialize.spp (negate on Integer or an own
+// Num type): recorded at line -l, column c, where (l, c) is the position of
+// e (posE); nothing when e has no position.
+recNeg e t st = let (l, c) = posE e in if (l > 0) (recAnn "#neg" (0 - l) c t st) st
+negPos e = let (l, c) = posE e in (0 - l, c)
+posE (P.EVar q n l c) = (l, c)
+posE (P.ECon q n l c) = (l, c)
+posE (P.EApp f a) = posE f
+posE (P.EBin (P.Op q n l c) a b) = (l, c)
+posE (P.EParen e) = posE e
+posE (P.ETyped e t) = posE e
+posE (P.ENeg e) = let (l, c) = posE e in (l, c + 1)
+posE (P.ELit (P.LInt v l c)) = (l, c)
+posE (P.ELit (P.LRat ds e l c)) = (l, c)
+posE (P.ESectR (P.Op q n l c) e) = (l, c)
+posE (P.ESectL e (P.Op q n l c)) = (l, c)
+posE e = (0, 0)

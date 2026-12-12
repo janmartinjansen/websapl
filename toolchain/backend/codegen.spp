@@ -1,0 +1,132 @@
+// Standalone Retag -> C / direct WebAssembly code generator for Toolchain v2.
+//
+// CLI usage (via sysArg):
+//   <input> -o <output> [--mode=<m>] [--meta=<path>] [--ext=<path>]
+//   Modes: c | c-legacy | mk | mt | mk-tr | mt-tr | mk-mod | mt-mod | mk-mod-tr | mt-mod-tr
+// Fallback (when invoked with 0 arguments): reads 5 lines from stdin.
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/common/cli.spp" as Cli
+import "toolchain/ir/retag_ast.spp" as A
+import "toolchain/ir/rtb_read.spp" as RtbR
+import "toolchain/ir/retag_text.spp" as Txt
+import "toolchain/backend/low_ir.spp" as L
+import "toolchain/backend/emit_c.spp" as EmitC
+import "toolchain/backend/emit_wasm.spp" as EmitW
+
+::list = Nil | Cons !x xs
+
+// Runtime bridge for Sapl+ ['...'] char-list literals.
+str2list s = T.strToChars s
+
+parseExtArities path =
+  if (eqnum (strlen path) 0)
+    C.cmEmpty
+    (let !txt = readFile path in
+     if (eqnum (strlen txt) 0)
+       C.cmEmpty
+       (parseExtLines (T.charsSplit 10 (T.strToChars txt)) C.cmEmpty))
+
+parseExtLines Nil m = m
+parseExtLines (Cons line rest) m =
+  let ws = C.filter (\w -> C.length w > 0) (T.charsSplit 32 line) in
+  case ws
+    (Cons nm (Cons ar _) -> parseExtLines rest (C.cmPut nm (T.parseIntChars ar) m))
+    (_ -> parseExtLines rest m)
+
+formatTails Nil = ""
+formatTails ts = T.charsToStr (formatTailsAcc ts Nil)
+
+formatTailsAcc Nil acc = C.concat (C.reverse acc)
+formatTailsAcc (Cons (a, b) rest) acc =
+  let line = C.append a (C.append [' '] (C.append b (Cons 10 Nil))) in
+  formatTailsAcc rest (Cons line acc)
+
+writeOpt path content = if (eqnum (strlen path) 0) 0 (writeFile path content)
+
+loadRetag inPath =
+  let !raw = readFile inPath in
+  if (eqnum (strlen raw) 0)
+    (error (strappend "codegen: cannot read " inPath))
+    (if (RtbR.isRtb raw) (RtbR.parseRtb raw) (Txt.parseRetagText raw))
+
+runWasm !cps !mod !tr inPath outPath metaPath extPath =
+  let rprog = loadRetag inPath,
+      extMap = parseExtArities extPath,
+      lp = L.compileProgram mod extMap rprog,
+      wout = EmitW.emitWasm cps mod tr lp,
+      !bytes = EmitW.woBytes wout,
+      !meta = EmitW.woMeta wout in
+  writeFile outPath bytes <#> writeOpt metaPath meta
+
+runC !legacyRes inPath outPath metaPath extPath =
+  let rprog = loadRetag inPath,
+      extMap = parseExtArities extPath,
+      lp = L.compileProgram False extMap rprog,
+      cout = EmitC.emitC legacyRes lp,
+      !cText = EmitC.cOutText cout,
+      tails = EmitC.cOutTails cout in
+  writeFile outPath cText <#> writeOpt metaPath (formatTails tails)
+
+dispatch mode inPath outPath metaPath extPath =
+  if (strcmp mode "c" == 0) (runC False inPath outPath metaPath extPath)
+  (if (strcmp mode "c-legacy" == 0) (runC True inPath outPath metaPath extPath)
+  (if (strcmp mode "mk" == 0) (runWasm False False False inPath outPath metaPath extPath)
+  (if (strcmp mode "mt" == 0) (runWasm True False False inPath outPath metaPath extPath)
+  (if (strcmp mode "mk-tr" == 0) (runWasm False False True inPath outPath metaPath extPath)
+  (if (strcmp mode "mt-tr" == 0) (runWasm True False True inPath outPath metaPath extPath)
+  (if (strcmp mode "mk-mod" == 0) (runWasm False True False inPath outPath metaPath extPath)
+  (if (strcmp mode "mt-mod" == 0) (runWasm True True False inPath outPath metaPath extPath)
+  (if (strcmp mode "mk-mod-tr" == 0) (runWasm False True True inPath outPath metaPath extPath)
+  (if (strcmp mode "mt-mod-tr" == 0) (runWasm True True True inPath outPath metaPath extPath)
+  (error (strappend "codegen: unknown mode " mode)))))))))))
+
+::CgArgs = CgArgs !cgIn !cgOut !cgMeta !cgMode !cgExt
+
+parseCgArgs Nil st = st
+parseCgArgs (Cons a rest) (CgArgs inP outP metaP mode extP)
+  | T.strEq a "-o" \/ T.strEq a "--out" =
+      case rest
+        (Cons v rest2 -> parseCgArgs rest2 (CgArgs inP v metaP mode extP))
+        (Nil -> error "codegen: missing argument after -o/--out\n")
+  | T.strEq a "-m" \/ T.strEq a "--mode" =
+      case rest
+        (Cons v rest2 -> parseCgArgs rest2 (CgArgs inP outP metaP v extP))
+        (Nil -> error "codegen: missing argument after -m/--mode\n")
+  | otherwise = parseCgFlag a rest inP outP metaP mode extP
+
+parseCgFlag a rest inP outP metaP mode extP =
+  case (Cli.optValue "--in=" a)
+    (C.Some v -> parseCgArgs rest (CgArgs v outP metaP mode extP))
+    (C.None -> case (Cli.optValue "--out=" a)
+      (C.Some v -> parseCgArgs rest (CgArgs inP v metaP mode extP))
+      (C.None -> case (Cli.optValue "--mode=" a)
+        (C.Some v -> parseCgArgs rest (CgArgs inP outP metaP v extP))
+        (C.None -> case (Cli.optValue "--meta=" a)
+          (C.Some v -> parseCgArgs rest (CgArgs inP outP v mode extP))
+          (C.None -> case (Cli.optValue "--ext=" a)
+            (C.Some v -> parseCgArgs rest (CgArgs inP outP metaP mode v))
+            (C.None -> parseCgPos a rest inP outP metaP mode extP)))))
+
+parseCgPos a rest inP outP metaP mode extP
+  | Cli.hasPrefix "-" a  = error (strappend "codegen: unknown option " a)
+  | eqnum (strlen inP) 0 = parseCgArgs rest (CgArgs a outP metaP mode extP)
+  | otherwise            = error (strappend "codegen: unexpected positional argument " a)
+
+runCli argv =
+  case (parseCgArgs argv (CgArgs "" "" "" "c" ""))
+    (CgArgs inP outP metaP mode extP ->
+      if (eqnum (strlen inP) 0 \/ eqnum (strlen outP) 0)
+        (error "codegen: expected <input> -o <output>\n")
+        (dispatch mode inP outP metaP extP <#> 0))
+
+main =
+  let argv = Cli.readArgv 0 in
+  if (C.isNil argv)
+    (let !inPath = readLine,
+         !outPath = readLine,
+         !metaPath = readLine,
+         !mode = readLine,
+         !extPath = readLine in
+     dispatch mode inPath outPath metaPath extPath <#> 0)
+    (runCli argv)

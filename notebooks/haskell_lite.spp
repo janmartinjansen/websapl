@@ -1,0 +1,168 @@
+//%% [markdown]
+// # Haskell lite
+//
+// These Haskell cells go through our own front end (*Haskell lite*, written
+// in Sapl+): types with classes, `deriving`, your own classes and instances,
+// records. Overloaded functions are specialized per type (no dictionaries),
+// so `==` on an `Int` is just a comparison. Translating and compiling takes
+// about 0.1 s. A number without a type is an `Integer` (unbounded, as in
+// Haskell 98; an `Int` signature is faster), a number with a decimal point
+// a `Double` (a float of the VM, 32 bits: as precise as Haskell's `Float`).
+// This also runs in the browser (WebSapl, without a server); in the
+// Workbench, MicroHs translates what Haskell lite does not know yet (see
+// `haskell.spp`).
+//%% [hs]
+// data Colour = Red | Green | Blue deriving (Show, Eq, Ord, Enum)
+//
+// data Point = Point { px :: Int, py :: Int } deriving (Show, Eq, Ord)
+//
+// distance :: Point -> Point -> Int
+// distance (Point a b) (Point c d) = abs (a - c) + abs (b - d)
+//%% [hs]
+// [Red ..]
+//%% [hs]
+// maximum [Point 1 2, Point 3 0, Point 3 (-1)]
+//%% [markdown]
+// Records: making them, changing them, and as a pattern:
+//%% [hs]
+// origin = Point { px = 0, py = 0 }
+//
+// mirror :: Point -> Point
+// mirror p@Point { px = x } = p { px = negate x }
+//%% [hs]
+// (origin { py = 5 }, mirror (Point { py = 2, px = 3 }))
+//%% [markdown]
+// Your own class, with a default method, and your own `Show`:
+//%% [hs]
+// class Shape a where
+//   area :: a -> Int
+//   name :: a -> String
+//   name _ = "shape"
+//
+// data Square = Square Int
+// data Rectangle = Rectangle Int Int
+//
+// instance Shape Square where
+//   area (Square z) = z * z
+//   name _ = "square"
+//
+// instance Shape Rectangle where
+//   area (Rectangle b h) = b * h
+//
+// instance Show Square where
+//   show (Square z) = "square with side " ++ show z
+//
+// describe :: Shape a => a -> String
+// describe v = name v ++ ": " ++ show (area v)
+//%% [hs]
+// (describe (Square 3), describe (Rectangle 2 5))
+//%% [hs]
+// [Square 1, Square 2]
+//%% [markdown]
+// A type without a signature is inferred, with classes:
+//%% [hs]
+// count x xs = length (filter (== x) xs)
+//%% [hs]
+// (count 'a' "banana", count Green [Red, Green, Green], count (Point 0 0) [])
+//%% [markdown]
+// Arithmetic with `Double`:
+//%% [hs]
+// average :: [Double] -> Double
+// average xs = sum xs / fromIntegral (length xs)
+//%% [hs]
+// (average [1, 2, 3, 4], sqrt 2, pi, round 2.5 :: Int, [0, 0.5 .. 2])
+//%% [markdown]
+// From `Data.List` and related modules (`sort`, `sortOn`, `group`,
+// `intercalate`, `isPrefixOf`, `permutations`, `read`, ...):
+//%% [hs]
+// wordCount :: String -> [(String, Int)]
+// wordCount text = sortOn (negate . snd) [(head g, length g) | g <- group (sort (words text))]
+//%% [hs]
+// wordCount "the cat and the dog and the mouse"
+//%% [hs]
+// (intercalate ", " (map show (sort [3, 1, 2])), length (permutations "abcd"), sum (map read (words "1 2 3")) :: Int)
+//%% [markdown]
+// ## Tables and pictures
+//
+// A cell with a value of type `Display` becomes a table, Markdown or a
+// picture, like `D.table` and `D.lineChart` in Sapl cells: `table headers
+// rows` (rows of strings), `markdown`, `text`, `bar` and `lineChart` (a list
+// of numbers), `plot` (points `(x, y)`), `picture` with shapes (`disc`,
+// `circle`, `rect`, `filledRect`, `line`, `polygon`, `textAt`, with a colour
+// such as `red` or `blue`; x and y from -1 to 1) and `column` (one below the
+// other).
+//%% [hs]
+// table ["word", "count"] [[w, show n] | (w, n) <- wordCount "the cat and the dog and the mouse"]
+//%% [hs]
+// bar (map snd (wordCount "the cat and the dog and the mouse"))
+//%% [hs]
+// plot [(x, sin x * exp (-x / 5)) | x <- [0, 0.1 .. 12]]
+//%% [hs]
+// picture ([disc yellow (0, 0) 0.6, disc black (-0.2, 0.2) 0.08, disc black (0.2, 0.2) 0.08]
+//          ++ [line red [(x, 1.5 * x * x - 0.35) | x <- [-0.35, -0.3 .. 0.35]]])
+//%% [markdown]
+// ## Data.Map and Data.Set
+//
+// `import qualified Data.Map as M` (or `Data.Map.Strict`, `Data.Set`) with the
+// usual functions: `M.fromList`, `M.fromListWith`, `M.insertWith`,
+// `M.lookup`, `M.!`, `M.toList`, `M.foldrWithKey`, `M.unionWith`, ... A
+// balanced tree, written in Haskell lite itself.
+//%% [hs]
+// import qualified Data.Map as M
+// import qualified Data.Set as S
+//
+// vowels :: String -> M.Map Char Int
+// vowels t = M.fromListWith (+) [(c, 1) | c <- t, c `elem` "aeiou"]
+//%% [hs]
+// vowels "the cat and the dog and the mouse"
+//%% [hs]
+// bar (M.elems (vowels "the cat and the dog and the mouse"))
+//%% [hs]
+// S.toList (S.map (`mod` 7) (S.fromList [1 .. 20 :: Int]))
+//%% [markdown]
+// ## Functor, Applicative, Monad
+//
+// `do` works in every monad: `Maybe`, lists, `Either e`, `IO` and your own
+// monads (with instances of `Functor`, `Applicative` and `Monad`). `mapM`,
+// `forM_`, `when`, `foldM`, `<$>`, `<*>`, ... work in every monad (over
+// lists). A cell that starts with `do` and is not `IO` is printed.
+//%% [hs]
+// safeDiv :: Int -> Int -> Maybe Int
+// safeDiv _ 0 = Nothing
+// safeDiv a b = Just (a `div` b)
+//
+// data Stack s a = Stack (s -> (a, s))
+//
+// runStack :: Stack s a -> s -> (a, s)
+// runStack (Stack f) s = f s
+//
+// instance Functor (Stack s) where
+//   fmap f (Stack g) = Stack (\s -> let (a, s2) = g s in (f a, s2))
+//
+// instance Applicative (Stack s) where
+//   pure a = Stack (\s -> (a, s))
+//   Stack f <*> Stack g = Stack (\s -> let (h, s2) = f s
+//                                          (a, s3) = g s2 in (h a, s3))
+//
+// instance Monad (Stack s) where
+//   Stack g >>= k = Stack (\s -> let (a, s2) = g s in runStack (k a) s2)
+//
+// push :: a -> Stack [a] ()
+// push x = Stack (\s -> ((), x : s))
+//
+// pop :: Stack [a] a
+// pop = Stack (\(x : s) -> (x, s))
+//%% [hs]
+// do
+//   a <- safeDiv 100 5
+//   b <- safeDiv a 2
+//   return (a + b)
+//%% [hs]
+// do
+//   x <- [1, 2, 3]
+//   y <- "ab"
+//   return (x, y)
+//%% [hs]
+// runStack (do { mapM_ push [1, 2, 3]; a <- pop; b <- pop; push (a * b); pop }) []
+//%% [hs]
+// mapM (\x -> safeDiv 60 x) [1, 2, 3]

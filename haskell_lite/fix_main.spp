@@ -1,0 +1,12 @@
+// haskell_lite/fix_main.spp -- reads a path from stdin, parses the file
+// (lexer, layout, parser), resolves the fixities (fixity.spp) and prints the
+// result with parentheses around every operator.
+//   ./compile-spp haskell_lite/fix_main.spp
+//   echo X.hs | ./runfast haskell_lite/fix_main.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/pretty.spp" as D
+import "haskell_lite/fixity.spp" as F
+
+start = printString (D.printModule (F.fixModule (P.parseModule (Ly.layout (Lx.lexText (readFile readLine))))))

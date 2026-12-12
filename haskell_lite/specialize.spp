@@ -1,0 +1,1000 @@
+// haskell_lite/specialize.spp -- using the types in the translation:
+// specialization (H2b; docs/2026-11-04_haskell_lite_frontend_plan.md).
+//
+// There are no dictionaries at run time. An overloaded function (a scheme
+// with constraints and a body, from the program or from hprelude_types.hs) is
+// copied per type: f on Int becomes f__I. The pass starts at the program's
+// non-overloaded functions; every use of an overloaded function requests a
+// copy (a work list), and the body of a copy is traversed again with the
+// substitution (type variables and rigid variables of the function -> the
+// types).
+//
+// types.spp records the type at every use of a global name. A method gets
+// the code for its type, in the qualification field of the name (to_spp.spp
+// reads it):
+//   == and /=  "#eqnum" (Int, Char, Bool), "#hq_U" (()), "#hq_K" (a
+//              generated comparison per list, tuple or ADT);
+//   show/print "#F", F a show function d x r for the type;
+//   <, compare, max, ... on anything but Int, Char, Bool: "#=text" with a
+//              generated comparison hc_K (-1, 0, 1);
+//   Enum on Bool or an ADT: "#=text" with the index (hi_K) and back (hto_K).
+// A method that still has a type variable after specialization is an
+// internal error (no silent fallback on the structural comparison).
+//
+// K is a name for a type: I Int, C Char, B Bool, U (), L<k> list,
+// T<n>_<k..> tuple, D<len>_<name><k..> ADT.
+module Specialize
+
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/types.spp" as Ty
+import "haskell_lite/desugar.spp" as O
+
+::list = Nil | Cons !x xs
+
+not b = if b False True
+s str k = T.appendL (T.chars str) k
+cat3 a b c = strappend a (strappend b c)
+
+// env, st: from the type checker; tops: the names at the program's top level
+// (an own show is not a method); bodies: [(name, [DClause])] of the
+// functions with a body; m: the substitution of the copy, ([(var, type)],
+// [(rigid name, type)]).
+// meths: [(method, class)], recs: [(constructor, [fields])] (H3).
+::Cx = Cx env st tops bodies m meths recs ccs fx
+
+// What the pass requests along the way: a copy (f, types, name) or a definition.
+::Req = RCopy f tys nm | RNeed n
+
+cxEnv (Cx env st tops bodies m meths recs ccs fx) = env
+cxSt (Cx env st tops bodies m meths recs ccs fx) = st
+cxTops (Cx env st tops bodies m meths recs ccs fx) = tops
+cxBodies (Cx env st tops bodies m meths recs ccs fx) = bodies
+cxM (Cx env st tops bodies m meths recs ccs fx) = m
+withM (Cx env st tops bodies m meths recs ccs fx) m2 = Cx env st tops bodies m2 meths recs ccs fx
+cxMeths (Cx env st tops bodies m meths recs ccs fx) = meths
+cxRecs (Cx env st tops bodies m meths recs ccs fx) = recs
+// The classes over type constructors (Functor, Monad, ...; H4).
+cxCcs (Cx env st tops bodies m meths recs ccs fx) = ccs
+cxFix (Cx env st tops bodies m meths recs ccs fx) = fx
+
+// The fixities of the module's operators [(name, precedence)], for the
+// derived Show of a constructor operator (report §11; 30 November 2026).
+fixTable [] = Nil
+fixTable ((P.DFix a p ns) : ds) = fixNames ns p (fixTable ds)
+fixTable (d : ds) = fixTable ds
+fixNames [] p rest = rest
+fixNames (n : ns) p rest = Cons (n, p) (fixNames ns p rest)
+fixOf n [] = 9
+fixOf n ((m, p) : rest) = if (n == m) p (fixOf n rest)
+
+// == The specialization ===============================================================
+
+// The module with the non-overloaded functions and the copies, and the text
+// of the generated definitions.
+specialiseer env st pdecls recs (P.Module nm exps ds) =
+  let tops = Ty.namesOf (Ty.groupB ds), bodies = Ty.appendL (bodiesOf ds) (bodiesOf pdecls) in
+  let cls = O.classesOf (Ty.appendL pdecls ds) in
+  let cx = Cx env st tops bodies (Nil, Nil) (methTable cls) recs (ctorClasses cls) (fixTable ds) in
+  let !(ds1, acc) = uDs cx (rootDecls cx ds) Nil in
+  let !(copies, needs) = work cx acc Nil Nil Nil 0 in
+  (P.Module nm exps (Ty.appendL ds1 copies), T.bytes (defsN cx (rev needs) Nil))
+
+ctorClasses [] = Nil
+ctorClasses ((c, (v, ms)) : rest) = if (O.ctorClass v ms) (Cons c (ctorClasses rest)) (ctorClasses rest)
+
+// [(method, class)] from the classes of desugar.spp.
+methTable [] = Nil
+methTable ((c, (v, ms)) : rest) = Ty.appendL (methNames c ms) (methTable rest)
+methNames c [] = Nil
+methNames c ((m, x, t) : ms) = Cons (m, c) (methNames c ms)
+
+rev xs = Ty.rev xs
+
+bodiesOf [] = Nil
+bodiesOf ((P.DClause n l c inf args rhs) : ds) = addBody n (P.DClause n l c inf args rhs) (bodiesOf ds)
+bodiesOf (d : ds) = bodiesOf ds
+addBody n d [] = Cons (n, Cons d Nil) Nil
+addBody n d ((m, cs) : rest) = if (n == m) (Cons (m, Cons d cs) rest) (Cons (n, Cons d Nil) (Cons (m, cs) rest))
+
+// The program without the overloaded functions (those come only as copies).
+rootDecls cx [] = Nil
+rootDecls cx ((P.DClause n l c inf args rhs) : ds) = if (overloaded cx n) (rootDecls cx ds) (Cons (P.DClause n l c inf args rhs) (rootDecls cx ds))
+rootDecls cx (d : ds) = Cons d (rootDecls cx ds)
+
+// A function with a body and a scheme with constraints.
+// A Prelude function with a body but without constraints (intercalate,
+// sortBy, ...) also comes into the program only as a copy (without types:
+// f__), and only when the program uses it and has no function of that name
+// itself.
+// A class method is never copied as a function (30 November 2026): its
+// instances and default are; a Prelude function with the same name as a
+// method of a program class (`insert`) is shadowed by that method.
+overloaded cx n = if (Ty.isSomeO (Ty.lookS n (cxMeths cx))) False
+  (case (Ty.lookS n (cxBodies cx)) (Ty.None -> False) (Ty.Some cs -> hasCtx (Ty.envLookup (cxEnv cx) n) \/ not (Ty.memS n (cxTops cx))))
+hasCtx (Ty.Some (Ty.Forall vs ps t)) = not (Ty.isNil ps)
+hasCtx o = False
+
+// The work list: every copy once; RNeed goes to the definitions.
+work cx [] done out needs !n = (out, needs)
+work cx ((RNeed x) : rs) done out needs !n = let needs2 = needsOf cx (Cons x Nil) needs in
+  work cx (Ty.appendL (reqsIn needs2 (Ty.len needs2 - Ty.len needs)) rs) done out needs2 n
+
+work cx ((RCopy f tys nm) : rs) done out needs !n =
+  if (Ty.memS nm done) (work cx rs done out needs n)
+  (if (n > 3000) (error (strappend "not in Haskell lite (H2): too many copies (polymorphic recursion with a class?) at " f))
+  (let !(ds2, acc2) = uDs (withM cx (copySubst cx f tys)) (renameAll nm (bodyOf cx f)) Nil in
+   work cx (Ty.appendL acc2 rs) (Cons nm done) (Ty.appendL out ds2) needs (n + 1)))
+
+// The copies that working out a need requested (the new ones, in front).
+reqsIn ns !k = if (k <= 0) Nil (reqsIn1 ns k)
+reqsIn1 ((NReq r) : ns) !k = Cons r (reqsIn ns (k - 1))
+reqsIn1 (x : ns) !k = reqsIn ns (k - 1)
+
+bodyOf cx f = case (Ty.lookS f (cxBodies cx)) (Ty.Some cs -> cs) (Ty.None -> Nil)
+
+renameAll nm [] = Nil
+renameAll nm ((P.DClause n l c inf args rhs) : ds) = Cons (P.DClause nm l c 0 args rhs) (renameAll nm ds)
+
+// The substitution for the copy of f at tys: the variables with a
+// constraint, and the rigid variables a signature was checked with.
+copySubst cx f tys = case (Ty.envLookup (cxEnv cx) f)
+  (Ty.Some (Ty.Forall vs ps t) -> let cvs = ctxVars ps in (zipV cvs tys, zipSk vs cvs tys))
+  (Ty.None -> (Nil, Nil))
+
+ctxVars ps = rev (ctxVarsA ps Nil)
+ctxVarsA [] acc = acc
+ctxVarsA ((c, (Ty.TV v)) : ps) acc = ctxVarsA ps (if (Ty.memI v acc) acc (Cons v acc))
+ctxVarsA (p : ps) acc = ctxVarsA ps acc
+
+zipV [] tys = Nil
+zipV (v : vs) (t : ts) = Cons (v, t) (zipV vs ts)
+zipSk vs [] tys = Nil
+zipSk vs (v : cvs) (t : ts) = Cons (Ty.skolemName vs v, t) (zipSk vs cvs ts)
+
+// A type from the type checker with the substitution of the copy.
+sc (tvm, skm) (Ty.TV n) = case (Ty.lookI n tvm) (Ty.Some t -> t) (Ty.None -> Ty.TV n)
+sc (tvm, skm) (Ty.TC c as) = if (isSkolem c)
+  (case (Ty.lookS c skm) (Ty.Some t -> Ty.mkAp t (scL (tvm, skm) as)) (Ty.None -> Ty.TC c (scL (tvm, skm) as)))
+  (Ty.TC c (scL (tvm, skm) as))
+sc m (Ty.TA h as) = Ty.mkAp (sc m h) (scL m as)
+scL m [] = Nil
+scL m (a : as) = Cons (sc m a) (scL m as)
+
+// One-way unification: the scheme's variables -> parts of t.
+match (Ty.TV n) t acc = case (Ty.lookI n acc) (Ty.Some u -> acc) (Ty.None -> Cons (n, t) acc)
+match (Ty.TC c as) (Ty.TC d bs) acc = matchL as bs acc
+// m a1..ak against T b1..bn (H4): m -> T b1..b(n-k).
+match (Ty.TA (Ty.TV n) as) (Ty.TC d bs) acc = let k = Ty.len bs - Ty.len as in
+  matchL as (Ty.dropL k bs) (match (Ty.TV n) (Ty.TC d (Ty.takeL k bs)) acc)
+match (Ty.TA (Ty.TV n) as) (Ty.TA h bs) acc = let k = Ty.len bs - Ty.len as in
+  matchL as (Ty.dropL k bs) (match (Ty.TV n) (Ty.mkAp h (Ty.takeL k bs)) acc)
+match p t acc = acc
+matchL [] bs acc = acc
+matchL (a : as) (b : bs) acc = matchL as bs (match a b acc)
+matchL as [] acc = acc
+
+// The types for the variables with a constraint in the scheme of n.
+instTys cx n t = case (Ty.envLookup (cxEnv cx) n)
+  (Ty.Some (Ty.Forall vs ps t0) -> let mm = match t0 t Nil in lookTys (ctxVars ps) mm)
+  (Ty.None -> Nil)
+lookTys [] mm = Nil
+lookTys (v : vs) mm = Cons (case (Ty.lookI v mm) (Ty.Some t -> t) (Ty.None -> Ty.tUnit)) (lookTys vs mm)
+
+// An operator gets a copy with an ordinary name: op + a letter per character
+// (like desugar.spp's methodName), then __ and the types.
+copyName n tys = strappend (if (P.isSymName n) (O.methodName n) n) (strappend "__" (keysJoin tys))
+keysJoin [] = ""
+keysJoin (t : []) = key t
+keysJoin (t : ts) = strappend (key t) (strappend "_" (keysJoin ts))
+
+// A use of name n at position (l, c): (qualification, name, acc).
+occ cx n l c acc = case (Ty.annGet (cxSt cx) l c)
+  (Ty.None -> ("", n, acc))
+  (Ty.Some p -> occT cx n (sc (cxM cx) (sndP p)) acc)
+
+occT cx n t acc
+  | isIOSpecial n /\ ioTys (instTys cx n t) = (strappend "#=h_" n, n, acc)
+  | n == "read" /\ fastRead (instTys cx n t) = readChoice n (headT (instTys cx n t)) acc
+  | overloaded cx n = let tys = instTys cx n t in let nm = copyName n tys in ("", nm, Cons (RCopy n tys nm) acc)
+  | Ty.memS n (cxTops cx) = ("", n, acc)
+  | n == "print" = methodChoice cx n (methodTy cx n t) acc
+  | isNumSpecial n = let tys = instTys cx n t in
+      if (ownNum cx (nthT 0 tys) /\ isGenericNum n) (occT cx (genericNum n) t acc)
+      (if (isConversion n /\ not (primNum (nthT 0 tys) /\ primNum (nthT 1 tys))) (occT cx (strappend n "G") t acc)
+      (numSpecial cx n tys acc))
+  | otherwise = case (Ty.lookS n (cxMeths cx))
+      (Ty.Some c -> methodOcc cx n c t acc)
+      (Ty.None -> ("", n, acc))
+
+// A method of class c: Show always via the show function per type (also with
+// an own instance), Num and Integral only on Int (the built-in code),
+// otherwise an own instance first, then the built-in code.
+methodOcc cx n c t acc = let ty = methodTy cx n t in
+  if (Ty.memS c (cxCcs cx)) (ctorMethod cx n c ty t acc)
+  (if (Ty.memS c numClasses) (if (isIntegerT ty) (integerNum n acc) (if (hasUserInst cx c ty) (userMethod cx n c ty t acc) (numChoice cx n ty (Cons ty (Cons (roundTarget t) Nil)) acc)))
+  (if (hasVar ty) (error (cat3 "internal error: method " n " still has a type variable after specialization"))
+  (if (c == "Show") (methodChoice cx n ty acc)
+  (if (c == "Read") (methodChoice cx n ty acc)
+  (if (hasUserInst cx c ty) (userMethod cx n c ty t acc)
+  (if (Ty.memS c Ty.stdClasses) (methodChoice cx n ty acc)
+  (error (cat3 "type error: no instance " c (strappend " for " n)))))))))
+
+// A method of a class over type constructors (Functor, Monad, ...): for IO
+// the primitives of hprelude.spp (ioMethod), otherwise the instance.
+ctorMethod cx n c ty t acc = if (headVar ty) (error (cat3 "internal error: method " n " still has a type variable after specialization"))
+  (case (ioMethod n ty) (Ty.Some q -> (q, n, acc))
+    (Ty.None -> if (hasUserInst cx c ty) (userMethod cx n c ty t acc)
+      (error (cat3 "type error: no instance " c (cat3 " " (tyconName ty) (strappend " for " n))))))
+
+isIOT (Ty.TC c as) = c == "IO"
+isIOT t = False
+ioMethod n ty
+  | not (isIOT ty) = Ty.None
+  | n == ">>=" = Ty.Some "#=hp_bind"
+  | n == ">>" \/ n == "*>" = Ty.Some "#=hp_then"
+  | n == "return" \/ n == "pure" = Ty.Some "#=h_return"
+  | otherwise = Ty.None
+
+// read on Int and Double: the primitives of hprelude.spp (fast); on other
+// types the Prelude's read (reads, readsPrec per type, 30 November 2026).
+fastRead (t : []) = isDoubleT t \/ isIntT t \/ isIntegerT t
+fastRead ts = False
+headT (t : ts) = t
+readChoice n t acc
+  | isDoubleT t = ("#=hp_readD", n, acc)
+  | isIntT t = ("#=hp_readInt", n, acc)
+  | isIntegerT t = ("#=hp_readInteger", n, acc)
+  | otherwise = error "not in Haskell lite: read on something other than Int or Double"
+isIntT (Ty.TC c []) = c == "Int"
+isIntT t = False
+
+// An own instance: the function i_m_K, or the default method dm_m; then as
+// an ordinary use of that function (a copy if it is overloaded).
+userMethod cx m c ty t acc = let fn = O.instFnName m (tyconKeyTy ty), dm = O.defaultName m in
+  if (hasBody cx fn) (occT cx fn t acc)
+  (if (hasBody cx dm) (occT cx dm t acc)
+  (error (cat3 "type error: the method " m (cat3 " is missing in the instance " c (strappend " " (tyconName ty))))))
+
+hasBody cx n = case (Ty.lookS n (cxBodies cx)) (Ty.Some cs -> True) (Ty.None -> False)
+
+hasUserInst cx c (Ty.TC tn as) = Ty.isSomeO (Ty.userInst c tn (Ty.kiInsts (Ty.envKI (cxEnv cx))))
+hasUserInst cx c t = False
+
+tyconName (Ty.TC c as) = c
+tyconKeyTy (Ty.TC c as)
+  | c == "[]" = "L"
+  | Ty.isTupName c = strappend "T" (T.itoa (Ty.len as))
+  | otherwise = O.tyconKeyName c
+
+// The type of method m (class at type t) as a use: the class variable of the
+// scheme replaced by t.
+methodOccT cx m t = case (Ty.envLookup (cxEnv cx) m)
+  (Ty.Some (Ty.Forall vs ps t0) -> case (ctxVars ps) (v : rest -> Ty.substV (Cons (v, t) Nil) t0) ([] -> t0))
+  (Ty.None -> Ty.tUnit)
+
+sndP (a, b) = b
+
+// The type of the class variable of method n at this use.
+methodTy cx n t = case (instTys cx n t) (x : xs -> x) ([] -> Ty.tUnit)
+
+isMethod n = n == "==" \/ n == "/=" \/ isOrdM n \/ n == "show" \/ n == "showsPrec" \/ n == "print" \/ isEnumM n
+isOrdM n = n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "compare" \/ n == "max" \/ n == "min"
+isEnumM n = n == "fromEnum" \/ n == "toEnum" \/ n == "succ" \/ n == "pred" \/ n == "enumFrom" \/ n == "enumFromTo" \/ n == "enumFromThen" \/ n == "enumFromThenTo"
+
+isPrimOrd (Ty.TC c []) = c == "Int" \/ c == "Char" \/ c == "Bool" \/ c == "Double"
+isPrimOrd t = False
+isIntChar (Ty.TC c []) = c == "Int" \/ c == "Char"
+isIntChar t = False
+isBoolT (Ty.TC c []) = c == "Bool"
+isBoolT t = False
+
+// A type that still has a (rigid) variable.
+hasVar (Ty.TV n) = True
+hasVar (Ty.TC c as) = isSkolem c \/ hasVarL as
+hasVar (Ty.TA h as) = True
+// For a class over type constructors only the head counts (Either e: the
+// instance does not depend on e).
+headVar (Ty.TC c as) = isSkolem c
+headVar t = True
+hasVarL [] = False
+hasVarL (a : as) = hasVar a \/ hasVarL as
+
+// The choice for method n at type t: (qualification, name, acc).
+methodChoice cx n t acc = if (hasVar t) (error (cat3 "internal error: method " n " still has a type variable after specialization"))
+  (methodChoice2 cx n t acc)
+
+methodChoice2 cx n t acc
+  | n == "minBound" \/ n == "maxBound" = (strappend "#=" (T.bytes (boundCode cx (n == "maxBound") t Nil)), n, acc)
+  | n == "showsPrec" = (strappend "#=" (T.bytes (showCode cx t Nil)), n, Cons (RNeed (NShowR t)) acc)
+  | n == "readsPrec" = (strappend "#=" (T.bytes (readCode cx t Nil)), n, Cons (RNeed (NReadR t)) acc)
+  | n == "==" \/ n == "/=" = eqChoice cx n t acc
+  | n == "show" \/ n == "print" = (strappend "#" (T.bytes (showCode cx t Nil)), n, Cons (RNeed (NShowR t)) acc)
+  | isOrdM n = ordChoice cx n t acc
+  | otherwise = enumChoice cx n t acc
+
+// minBound/maxBound (Bounded, 30 November 2026) as an expression: Int and
+// Char from hprelude.spp, Bool, (), a tuple of the bounds of its parts; a
+// derived type: its first or last constructor, or its only constructor with
+// the bounds of its fields.
+boundCode cx mx (Ty.TC c as) k
+  | c == "Int" = s (if mx "hp_maxInt" "hp_minInt") k
+  | c == "Char" = s (if mx "hp_maxChar" "hp_minChar") k
+  | c == "Bool" = s (if mx "True" "False") k
+  | c == "()" = s "HUnit" k
+  | Ty.isTupName c = Cons '(' (boundList cx mx as (Cons ')' k))
+  | otherwise = boundCons cx mx (Ty.consFor (cxEnv cx) c as) k
+boundCode cx mx t k = error "internal error: minBound/maxBound without a type"
+
+boundList cx mx (a : []) k = boundCode cx mx a k
+boundList cx mx (a : rest) k = boundCode cx mx a (s ", " (boundList cx mx rest k))
+
+boundCons cx mx ((n, fs) : []) k = if (Ty.len fs == 0) (s (P.conSapl n) k) (Cons '(' (s (P.conSapl n) (boundFields cx mx fs (Cons ')' k))))
+boundCons cx mx ((n, fs) : rest) k = if mx (boundCons cx mx rest k) (s (P.conSapl n) k)
+boundCons cx mx [] k = error "internal error: minBound/maxBound on a type without constructors"
+
+boundFields cx mx [] k = k
+boundFields cx mx (f : fs) k = Cons ' ' (boundCode cx mx f (boundFields cx mx fs k))
+
+eqChoice cx n t acc = case (eqCode t)
+  (EPrim -> ("#eqnum", n, acc))
+  (EUnit -> ("#hq_U", n, acc))
+  (EDbl -> (if (n == "==") "#=hp_eqD" "#=hp_neD", n, acc))
+  (EIntg -> (if (n == "==") "#=hp_iEq" "#=hp_iNe", n, acc))
+  (EGen k -> (cat3 "#hq_" k "", n, Cons (RNeed (NEqR t)) acc))
+  (EDeep -> error "internal error: == without a type")
+
+ordChoice cx n t acc = if (isPrimOrd t) ("", n, acc) (if (isIntegerT t) (integerOrd n, n, acc)
+  (let cmp = cmpCode t in (strappend "#=" (strappend (ordFn n) (strappend " " cmp)), n, Cons (RNeed (NCmpR t)) acc)))
+ordFn n
+  | n == "<" = "hp_ltBy"
+  | n == "<=" = "hp_leBy"
+  | n == ">" = "hp_gtBy"
+  | n == ">=" = "hp_geBy"
+  | n == "compare" = "hp_compareBy"
+  | n == "max" = "hp_maxBy"
+  | otherwise = "hp_minBy"
+
+enumChoice cx n t acc
+  | isDoubleT t = enumDouble n acc
+  | isIntegerT t = enumInteger n acc
+  | isIntChar t = ("", n, acc)
+  | n == "enumFromThen" \/ n == "enumFromThenTo" = error (strappend "not in Haskell lite (H2): " (strappend n " on an ADT or Bool"))
+  | isBoolT t = (strappend "#=" (enumText n "h_id" "h_id" "1"), n, acc)
+  | otherwise = let k = key t in
+      (strappend "#=" (enumText n (strappend "hi_" k) (strappend "hto_" k) (T.itoa (conCount cx t - 1))), n, Cons (RNeed (NEnumR t)) acc)
+
+enumText n fi ti mx
+  | n == "fromEnum" = fi
+  | n == "toEnum" = ti
+  | n == "succ" = cat3 "hp_succBy " fi (strappend " " ti)
+  | n == "pred" = cat3 "hp_predBy " fi (strappend " " ti)
+  | n == "enumFrom" = cat3 "hp_enumFromIdx " fi (cat3 " " ti (strappend " " mx))
+  | otherwise = cat3 "hp_enumFromToIdx " fi (strappend " " ti)
+
+// == Numbers: Int and Double ===========================================================
+
+numClasses = Cons "Num" (Cons "Integral" (Cons "Real" (Cons "Fractional" (Cons "Floating" (Cons "RealFrac" (Cons "RealFloat" Nil))))))
+
+isDoubleT (Ty.TC c []) = c == "Double"
+isDoubleT t = False
+
+// A method of a number class: the Prelude computes with the VM's operators
+// (which work on Int and float); only what would make an Int gets its own
+// version on Double.
+// fromInteger and toInteger convert from and to Integer; truncate and its
+// friends to an Integer use the versions that can make an HP_Big.
+numChoice cx n t tys acc = if (isDoubleT t)
+  (if (n == "signum") ("#=hp_signumD", n, acc) (if (n == "fromInteger") ("#=hp_iToD", n, acc) (if (n == "negate") ("#=hp_negD", n, acc)
+  (if (n == "toRational") ("#=hp_toRatD", n, acc) (if (n == "fromRational") ("#=hp_ratToD", n, acc)
+  (if (isIntegerT (nthT 1 tys)) (roundInteger n acc) ("", n, acc)))))))
+  (if (n == "fromInteger") ("#=hp_iToInt", n, acc) (if (n == "toInteger") ("#=hp_iFromInt", n, acc)
+  (if (n == "toRational") ("#=hp_toRatInt", n, acc) ("", n, acc))))
+
+// The type that truncate, round, floor, ceiling and properFraction make, from
+// the type of the use (Double -> b, Double -> (b, Double)).
+roundTarget (Ty.TC c (a : r : [])) = if (c == "->") (tupFirst r) Ty.tUnit
+roundTarget t = Ty.tUnit
+tupFirst (Ty.TC c (b : x : [])) = if (Ty.isTupName c) b (Ty.TC c (Cons b (Cons x Nil)))
+tupFirst r = r
+
+roundInteger n acc
+  | n == "truncate" = ("#=hp_truncI", n, acc)
+  | n == "round" = ("#=hp_roundI", n, acc)
+  | n == "floor" = ("#=hp_floorI", n, acc)
+  | n == "ceiling" = ("#=hp_ceilI", n, acc)
+  | n == "properFraction" = ("#=hp_properFractionI", n, acc)
+  | otherwise = ("", n, acc)
+
+// == Integer (Haskell 98 section C, 1 December 2026) ======================================
+// The functions of hprelude.spp: an Integer is an Int while it is small, else
+// an HP_Big.
+
+isIntegerT (Ty.TC c []) = c == "Integer"
+isIntegerT t = False
+
+integerNum n acc = (strappend "#=" (integerFn n), n, acc)
+integerFn n
+  | n == "+" = "hp_iAdd"
+  | n == "-" = "hp_iSub"
+  | n == "*" = "hp_iMul"
+  | n == "negate" = "hp_iNeg"
+  | n == "abs" = "hp_iAbs"
+  | n == "signum" = "hp_iSignum"
+  | n == "fromInteger" \/ n == "toInteger" = "h_id"
+  | n == "toRational" = "hp_toRatInteger"
+  | n == "quot" = "hp_iQuot"
+  | n == "rem" = "hp_iRem"
+  | n == "div" = "hp_iDiv"
+  | n == "mod" = "hp_iMod"
+  | n == "quotRem" = "hp_iQuotRem"
+  | n == "divMod" = "hp_iDivMod"
+  | otherwise = error (strappend "not in Haskell lite: " (strappend n " on Integer"))
+
+integerOrd n
+  | n == "<" = "#=hp_iLt"
+  | n == "<=" = "#=hp_iLe"
+  | n == ">" = "#=hp_iGt"
+  | n == ">=" = "#=hp_iGe"
+  | otherwise = strappend "#=" (strappend (ordFn n) " hp_iCmp")
+
+enumInteger n acc
+  | n == "fromEnum" = ("#=hp_iToInt", n, acc)
+  | n == "toEnum" = ("#=hp_iFromInt", n, acc)
+  | n == "succ" = ("#=hp_iSucc", n, acc)
+  | n == "pred" = ("#=hp_iPred", n, acc)
+  | n == "enumFrom" = ("#=hp_iEnumFrom", n, acc)
+  | n == "enumFromTo" = ("#=hp_iEnumFromTo", n, acc)
+  | n == "enumFromThen" = ("#=hp_iEnumFromThen", n, acc)
+  | otherwise = ("#=hp_iEnumFromThenTo", n, acc)
+
+// fromIntegral from type a to type b.
+fromIntegralFn a b
+  | isDoubleT b = if (isIntegerT a) "#=hp_iToD" "#=hp_itof"
+  | isIntegerT b = if (isIntegerT a) "#=h_id" "#=hp_iFromInt"
+  | isIntT b = if (isIntegerT a) "#=hp_iToInt" ""
+  | otherwise = error "not in Haskell lite: fromIntegral to a user-defined Num type"
+
+// The type recorded for a literal or a negation at (l, c).
+annTy cx l c = case (Ty.annGet (cxSt cx) l c) (Ty.None -> Ty.tUnit) (Ty.Some p -> sc (cxM cx) (sndP p))
+
+// An integer literal: a float on Double; on Integer the Int itself, or beyond
+// 9 digits (a .jvb holds 32-bit numbers) hp_iLit with the digits; on a type
+// with an own Num instance its fromInteger.
+litE cx v l c acc = let ty = annTy cx l c in
+  if (isDoubleT ty) (P.ELit (P.LDbl (strappend v ".0")), acc)
+  (if (isIntegerT ty) (integerLit v, acc)
+  (if (ownNum cx ty) (let !(q, n2, acc1) = methodOcc cx "fromInteger" "Num" (methodOccT cx "fromInteger" ty) acc in (P.EApp (P.EVar q n2 (0 - 1) 0) (integerLit v), acc1))
+  (P.ELit (P.LInt v l c), acc)))
+
+// A fraction ds × 10^e: a float on Double (to_spp.spp), on a type with an
+// own Fractional instance (Rational) its fromRational of the exact value.
+ratE cx ds e l c acc = let ty = annTy cx l c in
+  if (not (isDoubleT ty) /\ ownFrac cx ty)
+    (let !(q, n2, acc1) = methodOcc cx "fromRational" "Fractional" (methodOccT cx "fromRational" ty) acc in
+     (P.EApp (P.EVar q n2 (0 - 1) 0) (P.EApp (P.EApp (P.EVar "#=hp_ratLit" "fromRational" (0 - 1) 0) (P.ELit (P.LStr (T.chars ds)))) (intE e)), acc1))
+  (P.ELit (P.LRat ds e l c), acc)
+intE !e = if (e < 0) (P.ENeg (P.ELit (P.LInt (T.itoa (0 - e)) 0 0))) (P.ELit (P.LInt (T.itoa e) 0 0))
+ownFrac cx (Ty.TC c as) = hasUserInst cx "Fractional" (Ty.TC c as)
+ownFrac cx t = False
+
+integerLit v = if (strlen v > 9) (P.EApp (P.EVar "#=hp_iLit" "fromInteger" (0 - 1) 0) (P.ELit (P.LStr (T.chars v)))) (P.ELit (P.LInt v 0 0))
+
+ownNum cx (Ty.TC c as) = not (c == "Int" \/ c == "Double" \/ c == "Integer") /\ hasUserInst cx "Num" (Ty.TC c as)
+ownNum cx t = False
+
+// -e on Integer or an own Num type: negate (a small literal stays 0 - k).
+negE cx e e2 acc = let (l, c) = Ty.negPos e in let ty = annTy cx l c in
+  if (isIntegerT ty) (if (isSmallLit e2) (P.ENeg e2, acc) (P.EApp (P.EVar "#=hp_iNeg" "negate" (0 - 1) 0) e2, acc))
+  (if (ownNum cx ty) (let !(q, n2, acc1) = methodOcc cx "negate" "Num" (methodOccT cx "negate" ty) acc in (P.EApp (P.EVar q n2 (0 - 1) 0) e2, acc1))
+  (P.ENeg e2, acc))
+isSmallLit (P.ELit (P.LInt v l c)) = True
+isSmallLit e = False
+
+// In IO the primitives of hprelude.spp (h_mapM_, ...), not the general
+// version from the Prelude (H4).
+isIOSpecial n = n == "mapM_" \/ n == "forM_" \/ n == "mapM" \/ n == "sequence_" \/ n == "when" \/ n == "unless"
+ioTys (t : []) = isIOT t
+ioTys ts = False
+
+// Prelude functions with a number class that must do something else on Double.
+isNumSpecial n = n == "sum" \/ n == "product" \/ n == "^" \/ n == "fromIntegral" \/ n == "realToFrac" \/ isIntegerSpecial n
+// On a type with an own Num instance: the Prelude's versions in Haskell
+// (sumNum, ...), not the primitives (which use the VM's + and *).
+// fromIntegral and realToFrac between other types than Int, Integer and
+// Double: fromIntegralG, realToFracG (via Integer and Rational).
+isConversion n = n == "fromIntegral" \/ n == "realToFrac"
+primNum t = isIntT t \/ isIntegerT t \/ isDoubleT t
+
+isGenericNum n = n == "sum" \/ n == "product" \/ n == "^" \/ n == "subtract"
+genericNum n = if (n == "^") "powNum" (strappend n "Num")
+isIntegerSpecial n = n == "even" \/ n == "odd" \/ n == "gcd" \/ n == "lcm" \/ n == "subtract"
+
+numSpecial cx n tys acc
+  | n == "sum" = (if (isDoubleT (nthT 0 tys)) "#=hp_sumD" (if (isIntegerT (nthT 0 tys)) "#=hp_iSum" ""), n, acc)
+  | n == "product" = (if (isDoubleT (nthT 0 tys)) "#=hp_productD" (if (isIntegerT (nthT 0 tys)) "#=hp_iProduct" ""), n, acc)
+  | n == "^" = (if (isDoubleT (nthT 0 tys)) "#=hp_powD" (if (isIntegerT (nthT 0 tys)) "#=hp_iPow" ""), n, acc)
+  | n == "fromIntegral" = (fromIntegralFn (nthT 0 tys) (nthT 1 tys), n, acc)
+  | isIntegerSpecial n = (if (isIntegerT (nthT 0 tys)) (integerSpecial n) "", n, acc)
+  | otherwise = (if (isDoubleT (nthT 0 tys)) "#=h_id" (if (isIntegerT (nthT 0 tys)) "#=hp_iToD" "#=hp_itof"), n, acc)
+
+integerSpecial n
+  | n == "even" = "#=hp_iEven"
+  | n == "odd" = "#=hp_iOdd"
+  | n == "gcd" = "#=hp_iGcd"
+  | n == "lcm" = "#=hp_iLcm"
+  | otherwise = "#=hp_iSubtract"
+
+nthT i [] = Ty.tUnit
+nthT i (t : ts) = if (i <= 0) t (nthT (i - 1) ts)
+
+enumDouble n acc
+  | n == "fromEnum" = ("#=hp_truncD", n, acc)
+  | n == "toEnum" = ("#=hp_itof", n, acc)
+  | n == "enumFrom" = ("#=hp_enumFromD", n, acc)
+  | n == "enumFromTo" = ("#=hp_enumFromToD", n, acc)
+  | n == "enumFromThenTo" = ("#=hp_enumFromThenToD", n, acc)
+  | n == "enumFromThen" = error "not in Haskell lite: enumFromThen on Double"
+  | otherwise = ("", n, acc)
+
+// A number: on Double as a float (2.0).
+litDouble cx v l c = case (Ty.annGet (cxSt cx) l c)
+  (Ty.None -> False)
+  (Ty.Some p -> isDoubleT (sc (cxM cx) (sndP p)))
+
+// A number as a pattern on Double is not possible (yet).
+chkPats cx [] = True
+chkPats cx (p : ps) = chkPat cx p /\ chkPats cx ps
+chkPat cx (P.PLit (P.LInt v l c)) = if (litDouble cx v l c) (error (cat3 "not in Haskell lite: a number as a pattern on Double (line " (T.itoa l) ")"))
+  (if (strlen v > 9 /\ isIntegerT (annTy cx l c)) (error (cat3 "not in Haskell lite: a number of more than 9 digits as a pattern on Integer (line " (T.itoa l) ")")) True)
+chkPat cx (P.PCon q n ps) = chkPats cx ps
+chkPat cx (P.PTuple ps) = chkPats cx ps
+chkPat cx (P.PList ps) = chkPats cx ps
+chkPat cx (P.PParen p) = chkPat cx p
+chkPat cx (P.PBin o a b) = chkPat cx a /\ chkPat cx b
+chkPat cx (P.PAs n l c p) = chkPat cx p
+chkPat cx (P.PLazy p) = chkPat cx p
+chkPat cx (P.PBang p) = chkPat cx p
+chkPat cx (P.PLit (P.LRat a b l c)) = error "not in Haskell lite: a number with a decimal point as a pattern"
+chkPat cx p = True
+
+conCount cx (Ty.TC c as) = Ty.len (Ty.consFor (cxEnv cx) c as)
+
+// == Traversing the AST (with acc: the requests) ==========================================
+
+uOp cx (P.Op q n l c) acc = let !(q2, n2, acc2) = occ cx n l c acc in (P.Op q2 n2 l c, acc2)
+
+// Line -1: a name that was already chosen here (the methods of a do block).
+uE cx (P.EVar q n l c) acc = if (l < 0) (P.EVar q n l c, acc) (let !(q2, n2, acc2) = occ cx n l c acc in (P.EVar q2 n2 l c, acc2))
+uE cx (P.EApp f a) acc = let !(f2, acc1) = uE cx f acc in let !(a2, acc2) = uE cx a acc1 in (P.EApp f2 a2, acc2)
+uE cx (P.EBin o l r) acc = let !(o2, acc1) = uOp cx o acc in
+  let !(l2, acc2) = uE cx l acc1 in let !(r2, acc3) = uE cx r acc2 in (P.EBin o2 l2 r2, acc3)
+uE cx (P.ENeg e) acc = let !(e2, acc1) = uE cx e acc in negE cx e e2 acc1
+uE cx (P.EParen e) acc = let !(e2, acc1) = uE cx e acc in (P.EParen e2, acc1)
+uE cx (P.ETuple es) acc = let !(es2, acc1) = uEs cx es acc in (P.ETuple es2, acc1)
+uE cx (P.EList es) acc = let !(es2, acc1) = uEs cx es acc in (P.EList es2, acc1)
+uE cx (P.EEnum a b c l k) acc = uE cx (Ty.enumApp (P.EVar "" (Ty.enumName b c) l k) a b c) acc
+uE cx (P.EComp e qs) acc = let !(e2, acc1) = uE cx e acc in let !(qs2, acc2) = uSs cx qs acc1 in (P.EComp e2 qs2, acc2)
+uE cx (P.ELam ps e) acc = let !ok = chkPats cx ps in let !(e2, acc1) = uE cx e acc in (P.ELam ps e2, acc1)
+uE cx (P.ELet ds e) acc = let !(ds2, acc1) = uDs cx ds acc in let !(e2, acc2) = uE cx e acc1 in (P.ELet ds2 e2, acc2)
+uE cx (P.EIf c t e) acc = let !(c2, acc1) = uE cx c acc in
+  let !(t2, acc2) = uE cx t acc1 in let !(e2, acc3) = uE cx e acc2 in (P.EIf c2 t2 e2, acc3)
+uE cx (P.ECase e alts) acc = let !(e2, acc1) = uE cx e acc in let !(alts2, acc2) = uAlts cx alts acc1 in (P.ECase e2 alts2, acc2)
+uE cx (P.EDo ss l c) acc = let mt = doMonad cx l c in
+  if (isIOT mt) (let !(ss2, acc1) = uSs cx ss acc in (P.EDo ss2 l c, acc1))
+  (let !(e, acc1) = desugarDo cx mt ss acc in uE cx e acc1)
+uE cx (P.ESectL e o) acc = let !(e2, acc1) = uE cx e acc in let !(o2, acc2) = uOp cx o acc1 in (P.ESectL e2 o2, acc2)
+uE cx (P.ESectR o e) acc = let !(o2, acc1) = uOp cx o acc in let !(e2, acc2) = uE cx e acc1 in (P.ESectR o2 e2, acc2)
+uE cx (P.ETyped e t) acc = let !(e2, acc1) = uE cx e acc in (P.ETyped e2 t, acc1)
+uE cx (P.ELit (P.LInt v l c)) acc = litE cx v l c acc
+uE cx (P.ELit (P.LRat ds e l c)) acc = ratE cx ds e l c acc
+uE cx e acc = (e, acc)
+
+// == do in a monad other than IO (H4) ====================================================
+
+// The monad of a do block (annotation "#do" of types.spp).
+doMonad cx l c = case (Ty.annGet (cxSt cx) l c)
+  (Ty.None -> error "internal error: a do block without a type")
+  (Ty.Some p -> sc (cxM cx) (sndP p))
+
+// do { e; ss } -> e >> do ss, do { p <- e; ss } -> e >>= \p -> do ss,
+// do { let ds; ss } -> let ds in do ss, with >>= and >> of the instance of
+// monad mt. A pattern that can fail: fail (MonadFail: Nothing, []) or else
+// error.
+desugarDo cx mt [] acc = error "an empty do block"
+desugarDo cx mt ((P.SExpr e) : []) acc = (e, acc)
+desugarDo cx mt ((P.SExpr e) : ss) acc = let !(th, acc1) = monadVar cx ">>" "Monad" mt acc in
+  let !(rest, acc2) = desugarDo cx mt ss acc1 in (P.EApp (P.EApp th e) rest, acc2)
+desugarDo cx mt ((P.SBind p e) : ss) acc = let !(bd, acc1) = monadVar cx ">>=" "Monad" mt acc in
+  let !(rest, acc2) = desugarDo cx mt ss acc1 in
+  if (simplePat p) (P.EApp (P.EApp bd e) (P.ELam (Cons p Nil) rest), acc2)
+  (let !(fl, acc3) = failExpr cx mt acc2 in
+   (P.EApp (P.EApp bd e) (P.ELam (Cons (P.PVar "g__d" 0 0) Nil)
+     (P.ECase (P.EVar "" "g__d" (0 - 1) 0) (Cons (P.Alt p (P.Rhs (P.BExpr rest) Nil 0)) (Cons (P.Alt P.PWild (P.Rhs (P.BExpr fl) Nil 0)) Nil)))), acc3))
+desugarDo cx mt ((P.SLet ds) : ss) acc = let !(rest, acc1) = desugarDo cx mt ss acc in (P.ELet ds rest, acc1)
+
+monadVar cx m c mt acc = let !(q, n, acc1) = methodOcc cx m c (methodOccT cx m mt) acc in (P.EVar q n (0 - 1) 0, acc1)
+
+failExpr cx mt acc = let msg = P.ELit (P.LStr (T.chars "do: pattern does not match")) in
+  if (hasUserInst cx "MonadFail" mt) (let !(f, acc1) = monadVar cx "fail" "MonadFail" mt acc in (P.EApp f msg, acc1))
+  (P.EApp (P.EVar "" "error" (0 - 1) 0) msg, acc)
+
+simplePat (P.PVar n l c) = True
+simplePat P.PWild = True
+simplePat (P.PTuple ps) = simplePats ps
+simplePat (P.PParen p) = simplePat p
+simplePat (P.PBang p) = simplePat p
+simplePat p = False
+simplePats [] = True
+simplePats (p : ps) = simplePat p /\ simplePats ps
+
+uEs cx [] acc = (Nil, acc)
+uEs cx (e : es) acc = let !(e2, acc1) = uE cx e acc in let !(es2, acc2) = uEs cx es acc1 in (Cons e2 es2, acc2)
+
+uSs cx [] acc = (Nil, acc)
+uSs cx (x : xs) acc = let !(x2, acc1) = uS cx x acc in let !(xs2, acc2) = uSs cx xs acc1 in (Cons x2 xs2, acc2)
+uS cx (P.SBind p e) acc = let !ok = chkPat cx p in let !(e2, acc1) = uE cx e acc in (P.SBind p e2, acc1)
+uS cx (P.SLet ds) acc = let !(ds2, acc1) = uDs cx ds acc in (P.SLet ds2, acc1)
+uS cx (P.SExpr e) acc = let !(e2, acc1) = uE cx e acc in (P.SExpr e2, acc1)
+
+uAlts cx [] acc = (Nil, acc)
+uAlts cx ((P.Alt p rhs) : rest) acc = let !ok = chkPat cx p in let !(rhs2, acc1) = uRhs cx rhs acc in
+  let !(rest2, acc2) = uAlts cx rest acc1 in (Cons (P.Alt p rhs2) rest2, acc2)
+
+uRhs cx (P.Rhs b wh hw) acc = let !(b2, acc1) = uBody cx b acc in let !(wh2, acc2) = uDs cx wh acc1 in (P.Rhs b2 wh2 hw, acc2)
+uBody cx (P.BExpr e) acc = let !(e2, acc1) = uE cx e acc in (P.BExpr e2, acc1)
+uBody cx (P.BGuards gs) acc = let !(gs2, acc1) = uGs cx gs acc in (P.BGuards gs2, acc1)
+uGs cx [] acc = (Nil, acc)
+uGs cx ((qs, e) : rest) acc = let !(qs2, acc1) = uSs cx qs acc in
+  let !(e2, acc2) = uE cx e acc1 in let !(rest2, acc3) = uGs cx rest acc2 in (Cons (qs2, e2) rest2, acc3)
+
+uDs cx [] acc = (Nil, acc)
+uDs cx (d : ds) acc = let !(d2, acc1) = uD cx d acc in let !(ds2, acc2) = uDs cx ds acc1 in (Cons d2 ds2, acc2)
+uD cx (P.DClause n l c inf args rhs) acc = let !ok = chkPats cx args in let !(rhs2, acc1) = uRhs cx rhs acc in (P.DClause n l c inf args rhs2, acc1)
+uD cx (P.DPatBind p rhs) acc = let !(rhs2, acc1) = uRhs cx rhs acc in (P.DPatBind p rhs2, acc1)
+uD cx d acc = (d, acc)
+
+// == Classifying types ==============================================================
+
+// EDbl: == on Double (via <= and <, for NaN and -0.0).
+::EqC = EPrim | EUnit | EGen k | EDeep | EDbl | EIntg
+
+isBase (Ty.TC c []) = c == "Int" \/ c == "Char" \/ c == "Bool" \/ c == "()"
+isBase t = False
+
+hasTV (Ty.TV n) = True
+hasTV (Ty.TC c as) = c == "->" \/ isSkolem c \/ hasTVL as
+hasTV (Ty.TA h as) = True
+
+// A rigid variable from a signature (TC "?a") is a type variable too.
+isSkolem c = strlen c > 0 /\ eqnum (strat 0 c) '?'
+hasTVL [] = False
+hasTVL (a : as) = hasTV a \/ hasTVL as
+
+eqCode (Ty.TC c [])
+  | c == "Int" \/ c == "Char" \/ c == "Bool" = EPrim
+  | c == "()" = EUnit
+  | c == "Double" = EDbl
+  | c == "Integer" = EIntg
+eqCode t = if (hasTV t) EDeep (EGen (key t))
+
+// A name for a type (letters, digits and _).
+key t = T.bytes (keyT t Nil)
+keyT (Ty.TC c as) k
+  | c == "Int" = Cons 'I' k
+  | c == "Char" = Cons 'C' k
+  | c == "Bool" = Cons 'B' k
+  | c == "()" = Cons 'U' k
+  | c == "[]" = Cons 'L' (keyL as k)
+  | Ty.isTupName c = Cons 'T' (s (T.itoa (Ty.len as)) (Cons '_' (keyL as k)))
+  | otherwise = Cons 'D' (s (T.itoa (strlen c)) (Cons '_' (mangle (T.chars c) (keyL as k))))
+keyT (Ty.TA h as) k = error "internal error: an applied type variable in a key"
+keyT t k = Cons 'V' k
+keyL [] k = k
+keyL (a : as) k = keyT a (keyL as k)
+mangle [] k = k
+mangle (c : cs) k = if (eqnum c 39) (s "_q" (mangle cs k)) (Cons c (mangle cs k))
+
+// The show function (d x r) for a type, as text.
+showCode env (Ty.TC c as) k
+  | hasTVL as \/ isSkolem c = s "hp_showsP" k
+  | c == "Int" = s "hp_showInt" k
+  | c == "Integer" = s "hp_showInteger" k
+  | c == "Double" = s "hs_D" k
+  | c == "Char" = s "hs_C" k
+  | c == "Bool" = s "hs_B" k
+  | c == "()" = s "hs_U" k
+  | c == "[]" /\ isCharT as = s "hs_S" k
+  | c == "[]" = s "(hp_showListD " (showCodeL env as (Cons ')' k))
+  | Ty.isTupName c = s "(hp_showT" (s (T.itoa (Ty.len as)) (showCodeL env as (Cons ')' k)))
+  | c == "->" = s "hp_showsP" k
+  | otherwise = s "hs_" (keyT (Ty.TC c as) k)
+showCode env t k = s "hp_showsP" k
+showCodeL env [] k = k
+showCodeL env (a : as) k = Cons ' ' (showCode env a (showCodeL env as k))
+
+isCharT ((Ty.TC c []) : []) = c == "Char"
+isCharT as = False
+
+// == The definitions =================================================================
+
+// What a choice needs (the type), and what has to be made (with a key,
+// without duplicates).
+// NWrap k text: a definition that calls an own instance; NReq r: a copy that
+// it needs (goes back into the work list).
+::NeedR = NEqR t | NShowR t | NCmpR t | NEnumR t | NReadR t
+::Need = NEq k t | NShow k t | NCmp k t | NIdx k t | NTo k t | NWrap k txt | NReq r | NRead k t
+
+needsOf env [] acc = acc
+needsOf env ((NEqR t) : rs) acc = needsOf env rs (needEq env t acc)
+needsOf env ((NShowR t) : rs) acc = needsOf env rs (needShow env t acc)
+needsOf env ((NCmpR t) : rs) acc = needsOf env rs (needCmp env t acc)
+needsOf env ((NEnumR t) : rs) acc = needsOf env rs (needEnum env t acc)
+needsOf env ((NReadR t) : rs) acc = needsOf env rs (needRead env t acc)
+
+needKey (NEq k t) = k
+needKey (NShow k t) = k
+needKey (NCmp k t) = k
+needKey (NIdx k t) = k
+needKey (NTo k t) = k
+needKey (NWrap k txt) = k
+needKey (NRead k t) = k
+needKey (NReq (RCopy f tys nm)) = strappend "r" nm
+
+hasNeed k [] = False
+hasNeed k (x : rest) = (k == needKey x) \/ hasNeed k rest
+
+// A comparison for t and everything inside it.
+needEq env t acc = case (eqCode t)
+  (EGen k -> let kk = strappend "q" k in if (hasNeed kk acc) acc
+     (if (hasUserInst env "Eq" t) (wrapNeed env t kk "==" "Eq" (cat3 "hq_" k " a b = ") " a b)" acc)
+     (needEqIn env t (Cons (NEq kk t) acc))))
+  (EPrim -> acc)
+  (EUnit -> acc)
+  (EDbl -> acc)
+  (EIntg -> acc)
+  (EDeep -> acc)
+
+needEqIn env (Ty.TC c as) acc
+  | c == "[]" \/ Ty.isTupName c = needEqL env as acc
+  | otherwise = needEqCons env (Ty.consFor (cxEnv env) c as) acc
+needEqL env [] acc = acc
+needEqL env (a : as) acc = needEqL env as (needEq env a acc)
+needEqCons env [] acc = acc
+needEqCons env ((n, fs) : rest) acc = needEqCons env rest (needEqL env fs acc)
+
+// A show for t: only ADTs get a function of their own.
+needShow env (Ty.TC c as) acc
+  | hasTVL as \/ isSkolem c = acc
+  | c == "[]" \/ Ty.isTupName c = needShowL env as acc
+  | c == "Int" \/ c == "Integer" \/ c == "Char" \/ c == "Bool" \/ c == "()" \/ c == "->" = acc
+  | otherwise = let kk = strappend "s" (key (Ty.TC c as)) in
+      if (hasNeed kk acc) acc
+      (if (hasUserInst env "Show" (Ty.TC c as) /\ userDefines env "showsPrec" (Ty.TC c as)) (wrapNeed env (Ty.TC c as) kk "showsPrec" "Show" (cat3 "hs_" (key (Ty.TC c as)) " d x r = ") " d x r)" acc)
+      (if (hasUserInst env "Show" (Ty.TC c as)) (wrapNeed env (Ty.TC c as) kk "show" "Show" (cat3 "hs_" (key (Ty.TC c as)) (showWrapOp c)) " x) r" acc)
+      (needShowCons env (Ty.consFor (cxEnv env) c as) (Cons (NShow kk (Ty.TC c as)) acc))))
+needShow env t acc = acc
+
+// Does the own instance for t define method m itself (not by default)?
+userDefines cx m t = hasBody cx (O.instFnName m (tyconKeyTy t))
+// An own show ignores the precedence (like GHC without showsPrec); Map and
+// Set (fromList ...) get parentheses as an argument, as in containers.
+showWrapOp c = if (c == "Map_" \/ c == "Set_") " d x r = hp_showPar d " " d x r = op_pp "
+needShowL env [] acc = acc
+needShowL env (a : as) acc = needShowL env as (needShow env a acc)
+needShowCons env [] acc = acc
+needShowCons env ((n, fs) : rest) acc = needShowCons env rest (needShowL env fs acc)
+
+defsN env [] k = k
+defsN env ((NEq kk t) : rest) k = eqDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NShow kk t) : rest) k = showDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NCmp kk t) : rest) k = cmpDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NIdx kk t) : rest) k = idxDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NTo kk t) : rest) k = toDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NWrap kk txt) : rest) k = s txt (Cons '\n' (defsN env rest k))
+defsN env ((NRead kk t) : rest) k = readDef env t (Cons '\n' (defsN env rest k))
+defsN env ((NReq r) : rest) k = defsN env rest k
+
+// An own instance of Eq, Show or Ord for t: the definition (f, the method,
+// the text after the function's name) calls the user's method; the copies it
+// needs come along as NReq.
+wrapNeed env t kk mth cls before after acc = let !(q, nm, reqs) = userMethod env mth cls t (methodOccT env mth t) Nil in
+  Cons (NWrap kk (strappend before (strappend "(h_" (strappend nm after)))) (reqNeeds reqs acc)
+reqNeeds [] acc = acc
+reqNeeds ((RCopy f tys nm) : rs) acc = reqNeeds rs (if (hasNeed (strappend "r" nm) acc) acc (Cons (NReq (RCopy f tys nm)) acc))
+reqNeeds (r : rs) acc = reqNeeds rs acc
+
+// == Read (30 November 2026) ============================================================
+// readsPrec at type t: the readers of hprelude_types.hs for built-in types
+// (copies f__, registered with NReq), hr_K for a derived or own instance.
+readCode env (Ty.TC c as) k
+  | c == "Int" = s "h_readsInt__" k
+  | c == "Integer" = s "h_readsInteger__" k
+  | c == "Double" = s "h_readsDouble__" k
+  | c == "Char" = s "h_readsChar__" k
+  | c == "()" = s "h_readsUnit__" k
+  | c == "[]" /\ isCharT as = s "h_readsString__" k
+  | c == "[]" = s "(h_readsList__ " (readCodeL env as (Cons ')' k))
+  | Ty.isTupName c /\ Ty.len as == 2 = s "(h_readsT2__ " (readCodeL env as (Cons ')' k))
+  | Ty.isTupName c /\ Ty.len as == 3 = s "(h_readsT3__ " (readCodeL env as (Cons ')' k))
+  | Ty.isTupName c = error "not in Haskell lite: read of a tuple with more than 3 components"
+  | otherwise = s "hr_" (s (key (Ty.TC c as)) k)
+readCode env t k = error "internal error: readsPrec without a type"
+
+readCodeL env [] k = k
+readCodeL env (a : []) k = readCode env a k
+readCodeL env (a : rest) k = readCode env a (Cons ' ' (readCodeL env rest k))
+
+needRead env (Ty.TC c as) acc
+  | hasTVL as \/ isSkolem c = acc
+  | c == "Int" = readHelp "readsInt" acc
+  | c == "Integer" = readHelp "readsInteger" acc
+  | c == "Double" = readHelp "readsDouble" acc
+  | c == "Char" = readHelp "readsChar" acc
+  | c == "()" = readHelp "readsUnit" acc
+  | c == "[]" /\ isCharT as = readHelp "readsString" acc
+  | c == "[]" = readHelp "readsList" (needReadL env as acc)
+  | Ty.isTupName c = readHelp (if (Ty.len as == 2) "readsT2" "readsT3") (needReadL env as acc)
+  | otherwise = let kk = strappend "r" (key (Ty.TC c as)) in
+      if (hasNeed kk acc) acc
+      (if (hasUserInst env "Read" (Ty.TC c as)) (wrapNeed env (Ty.TC c as) kk "readsPrec" "Read" (cat3 "hr_" (key (Ty.TC c as)) " d r = ") " d r)" acc)
+      (readHelp "readsConK" (readHelp "readField" (readHelp "readDone" (readHelp "readTok" (readHelp "readFieldP" (readHelp "readParen" (needReadCons env (Ty.consFor (cxEnv env) c as) (Cons (NRead kk (Ty.TC c as)) acc)))))))))
+needRead env t acc = acc
+needReadL env [] acc = acc
+needReadL env (a : as) acc = needReadL env as (needRead env a acc)
+needReadCons env [] acc = acc
+needReadCons env ((n, fs) : rest) acc = needReadCons env rest (needReadL env fs acc)
+
+// A copy (f__) of a reader of hprelude_types.hs.
+readHelp f acc = reqNeeds (Cons (RCopy f Nil (copyName f Nil)) Nil) acc
+
+// hr_K d r: per constructor readsConK (in parentheses when it has fields and
+// d > 10), its fields with readField, then the value; the results appended.
+readDef env (Ty.TC c as) k = s "hr_" (s (key (Ty.TC c as)) (s " d r = " (readAlts env (Ty.consFor (cxEnv env) c as) (Cons '\n' k))))
+readAlts env [] k = s "HP_Nil" k
+readAlts env ((n, fs) : rest) k = s "(op_pp " (readAlt env n fs (Cons ' ' (readAlts env rest (Cons ')' k))))
+// A record (C {f = v, ...}, fields at precedence 0) and a constructor
+// operator (a :+: b, both sides at its precedence + 1) as Haskell derives
+// them (1 December 2026); otherwise C a b with the fields at 11.
+readAlt env n fs k = if (P.isSymName n /\ Ty.len fs == 2) (readInfix env n fs (fixOf n (cxFix env)) k) (if (Ty.len fs > 0) (readAltR env n fs k) (readAltP env n fs k))
+
+readAltR env n fs k = case (Ty.lookS n (cxRecs env))
+  (Ty.Some fns -> s "(h_readsConK__ (d > 11) (hp_unpack " (q (s n (q (s ") " (readTokS "{" (readRecFields env n fns fs fs 1 (s ") r)" k))))))))
+  (Ty.None -> readAltP env n fs k)
+
+commaTok !i k = if (i > 1) (readTokS "," k) k
+
+readTokS w k = s "(h_readTok__ (hp_unpack " (q (s w (q (s ") " k))))
+
+readRecFields env n [] all [] !i k = readTokS "}" (s "(h_readDone__ " (conPat n "a" all (s "))" k)))
+readRecFields env n (f : fns) all (t : ts) !i k = commaTok i (readTokS f (readTokS "=" (s "(h_readFieldP__ 0 " (readCode env t (s " (\\ a" (s (T.itoa i) (s " -> " (readRecFields env n fns all ts (i + 1) (s "))))" (if (i > 1) (s ")" k) k))))))))))
+
+readInfix env n (t1 : t2 : []) !p k = let p1 = T.itoa (p + 1) in
+  s "(h_readParen__ (d > " (s (T.itoa p) (s ") (h_readFieldP__ " (s p1 (Cons ' ' (readCode env t1 (s " (\\ a1 -> " (readTokS n (s "(h_readFieldP__ " (s p1 (Cons ' ' (readCode env t2 (s " (\\ a2 -> h_readDone__ " (conPat n "a" (Cons t1 (Cons t2 Nil)) (s "))))) r)" k))))))))))))))
+
+readAltP env n fs k = s "(h_readsConK__ " (s (if (Ty.len fs == 0) "False" "(d > 10)") (s " (hp_unpack " (q (s n (q (s ") " (readFields env n fs fs 1 (s " r)" k))))))))
+readFields env n all [] !i k = s "(h_readDone__ " (conPat n "a" all (Cons ')' k))
+readFields env n all (t : ts) !i k = s "(h_readField__ " (readCode env t (s " (\\ a" (s (T.itoa i) (s " -> " (readFields env n all ts (i + 1) (s "))" k))))))
+
+// hq_K a b for a list, tuple or ADT.
+eqDef env (Ty.TC c as) k
+  | c == "[]" = eqDefList (key (Ty.TC c as)) (headL as) k
+  | Ty.isTupName c = eqDefTup (key (Ty.TC c as)) as k
+  | otherwise = eqDefAdt (key (Ty.TC c as)) (Ty.consFor (cxEnv env) c as) k
+
+headL (x : xs) = x
+
+eqDefList kk e k = let f = strappend "hq_" kk in
+  s f (s " HP_Nil HP_Nil = True\n" (eqDefCons f e (s f (s " x y = False\n" k))))
+eqDefCons f e k = s f (s " (HP_Cons a as) (HP_Cons b bs) = if " (eqApp e "a" "b" (s " (" (s f (s " as bs) False\n" k)))))
+
+eqDefTup kk ts k = s "hq_" (s kk (Cons ' ' (Cons '(' (vars "a" ", " 1 (Ty.len ts) (s ") (" (vars "b" ", " 1 (Ty.len ts) (s ") = " (conj ts 1 (Cons '\n' k)))))))))
+
+eqDefAdt kk cs k = eqCons (strappend "hq_" kk) cs (s "hq_" (s kk (s " x y = False\n" k)))
+eqCons f [] k = k
+eqCons f ((n, fs) : rest) k = s f (Cons ' ' (conPat n "a" fs (Cons ' ' (conPat n "b" fs (s " = " (conj fs 1 (Cons '\n' (eqCons f rest k))))))))
+
+conPat n v [] k = s (P.conSapl n) k
+conPat n v fs k = Cons '(' (s (P.conSapl n) (Cons ' ' (vars v " " 1 (Ty.len fs) (Cons ')' k))))
+
+// a1 a2 ... an, separated by sep.
+vars v sep !i !n k = if (i > n) k (s v (s (T.itoa i) (if (i < n) (s sep (vars v sep (i + 1) n k)) k)))
+
+// Compare the fields pairwise: (if eq1 (if eq2 True False) False).
+conj [] !i k = s "True" k
+conj (t : []) !i k = eqApp t (strappend "a" (T.itoa i)) (strappend "b" (T.itoa i)) k
+conj (t : ts) !i k = s "(if " (eqApp t (strappend "a" (T.itoa i)) (strappend "b" (T.itoa i)) (Cons ' ' (conj ts (i + 1) (s " False)" k))))
+
+eqApp t a b k = case (eqCode t)
+  (EPrim -> s "(eqnum " (s a (Cons ' ' (s b (Cons ')' k)))))
+  (EUnit -> s "True" k)
+  (EDbl -> s "(hp_eqD " (s a (Cons ' ' (s b (Cons ')' k)))))
+  (EIntg -> s "(hp_iEq " (s a (Cons ' ' (s b (Cons ')' k)))))
+  (EGen kk -> s "(hq_" (s kk (Cons ' ' (s a (Cons ' ' (s b (Cons ')' k)))))))
+  (EDeep -> Cons '(' (s a (s " == " (s b (Cons ')' k)))))
+
+// hs_K d x r for an ADT: per constructor the name and the fields (showsPrec
+// 11), between parentheses when d > 10.
+showDef env (Ty.TC c as) k = let f = strappend "hs_" (key (Ty.TC c as)) in showCons env f (Ty.consFor (cxEnv env) c as) k
+
+q k = Cons 34 k
+
+showCons env f [] k = k
+showCons env f ((n, []) : rest) k = s f (s " d " (conPat n "a" Nil (s " r = op_pp (hp_unpack " (q (s n (q (s ") r\n" (showCons env f rest k))))))))
+showCons env f ((n, fs) : rest) k = if (P.isSymName n /\ Ty.len fs == 2) (showInfix env f n fs (fixOf n (cxFix env)) (showCons env f rest k)) (showConsP env f n fs rest k)
+
+// A constructor operator: `showParen (d > p) (showsPrec (p+1) a . showString " op " . showsPrec (p+1) b)`.
+showInfix env f n fs !p k = let pd = T.itoa p in
+  s f (s " d " (conPat n "a" fs (s " r = if (d > " (s pd (s ") (HP_Cons '(' " (infixBody env n fs (p + 1) "(HP_Cons ')' r)" (s ") " (infixBody env n fs (p + 1) "r" (s "\n" k)))))))))
+infixBody env n (t1 : t2 : []) !p1 tl k = Cons '(' (showCode env t1 (s " " (s (T.itoa p1) (s " a1 (op_pp (hp_unpack " (q (Cons ' ' (s n (Cons ' ' (q (s ") (" (showCode env t2 (s " " (s (T.itoa p1) (s " a2 " (s tl (s ")))" k))))))))))))))))
+
+showConsP env f n fs rest k = case (Ty.lookS n (cxRecs env))
+  (Ty.Some fns -> s f (s " d " (conPat n "a" fs (s " r = if (d > 10) (HP_Cons '(' " (recBody env n fns fs "(HP_Cons ')' r)" (s ") " (recBody env n fns fs "r" (s "\n" (showCons env f rest k)))))))))
+  (Ty.None -> s f (s " d " (conPat n "a" fs (s " r = if (d > 10) (HP_Cons '(' " (showBody env n fs "(HP_Cons ')' r)" (s ") " (showBody env n fs "r" (s "\n" (showCons env f rest k)))))))))
+
+// A record: C {f = v, g = w}, the fields at precedence 0.
+recBody env n fns fs tl k = s "(op_pp (hp_unpack " (q (s n (s " {" (q (s ") " (recFields env fns fs 1 tl (Cons ')' k)))))))
+recFields env [] [] !i tl k = s "(HP_Cons '}' " (s tl (Cons ')' k))
+recFields env (f : fns) (t : ts) !i tl k = s "(op_pp (hp_unpack " (q (s (if (i > 1) ", " "") (s f (s " = " (q (s ") (" (showCode env t (s " 0 a" (s (T.itoa i) (Cons ' ' (recFields env fns ts (i + 1) tl (s "))" k))))))))))))
+
+// (op_pp (hp_unpack "C") (Cons ' ' (sh1 11 a1 (Cons ' ' (sh2 11 a2 tl)))))
+showBody env n fs tl k = s "(op_pp (hp_unpack " (q (s n (q (s ") " (showFields env fs 1 tl (Cons ')' k))))))
+showFields env [] !i tl k = s tl k
+showFields env (t : ts) !i tl k = s "(HP_Cons ' ' (" (showCode env t (s " 11 a" (s (T.itoa i) (Cons ' ' (showFields env ts (i + 1) tl (s "))" k))))))
+
+// == compare per type (hc_K a b: -1, 0, 1) and Enum (hi_K, hto_K) =====================
+
+cmpCode (Ty.TC c [])
+  | c == "Int" \/ c == "Char" \/ c == "Bool" \/ c == "Double" = "hp_cmpI"
+  | c == "()" = "hp_cmpU"
+  | c == "Integer" = "hp_iCmp"
+cmpCode t = strappend "hc_" (key t)
+
+needCmp env (Ty.TC c as) acc
+  | isPrimOrd (Ty.TC c as) \/ c == "()" \/ c == "Integer" = acc
+  | c == "[]" \/ Ty.isTupName c = let kk = strappend "c" (key (Ty.TC c as)) in
+      if (hasNeed kk acc) acc (needCmpL env as (Cons (NCmp kk (Ty.TC c as)) acc))
+  | otherwise = let kk = strappend "c" (key (Ty.TC c as)) in
+      if (hasNeed kk acc) acc
+      (if (hasUserInst env "Ord" (Ty.TC c as)) (wrapNeed env (Ty.TC c as) kk "compare" "Ord" (cat3 "hc_" (key (Ty.TC c as)) " a b = hp_ordToInt ") " a b)" acc)
+      (needCmpCons env (Ty.consFor (cxEnv env) c as) (needIdx env (Ty.TC c as) (Cons (NCmp kk (Ty.TC c as)) acc))))
+needCmp env t acc = acc
+needCmpL env [] acc = acc
+needCmpL env (a : as) acc = needCmpL env as (needCmp env a acc)
+needCmpCons env [] acc = acc
+needCmpCons env ((n, fs) : rest) acc = needCmpCons env rest (needCmpL env fs acc)
+
+needIdx env t acc = let kk = strappend "i" (key t) in if (hasNeed kk acc) acc (Cons (NIdx kk t) acc)
+needEnum env t acc = let kk = strappend "t" (key t) in if (hasNeed kk acc) acc (needIdx env t (Cons (NTo kk t) acc))
+
+cmpApp t a b k = Cons '(' (s (cmpCode t) (Cons ' ' (s a (Cons ' ' (s b (Cons ')' k))))))
+
+// Lexicographic: (hp_lex c1 (hp_lex c2 0)).
+lexChain [] !i k = Cons '0' k
+lexChain (t : ts) !i k = s "(hp_lex " (cmpApp t (strappend "a" (T.itoa i)) (strappend "b" (T.itoa i)) (Cons ' ' (lexChain ts (i + 1) (Cons ')' k))))
+
+cmpDef env (Ty.TC c as) k
+  | c == "[]" = cmpDefList (key (Ty.TC c as)) (headL as) k
+  | Ty.isTupName c = cmpDefTup (key (Ty.TC c as)) as k
+  | otherwise = cmpDefAdt (key (Ty.TC c as)) (Ty.consFor (cxEnv env) c as) k
+
+cmpDefTup kk as k = s "hc_" (s kk (s " (" (vars "a" ", " 1 (Ty.len as) (s ") (" (vars "b" ", " 1 (Ty.len as) (s ") = " (lexChain as 1 (Cons '\n' k))))))))
+
+cmpDefAdt kk cs k = cmpCons (strappend "hc_" kk) cs (s "hc_" (s kk (s " x y = hp_cmpI (hi_" (s kk (s " x) (hi_" (s kk (s " y)\n" k)))))))
+
+cmpDefList kk e k = let f = strappend "hc_" kk in
+  s f (s " HP_Nil HP_Nil = 0\n" (s f (s " HP_Nil (HP_Cons b bs) = (0 - 1)\n" (s f (s " (HP_Cons a as) HP_Nil = 1\n" (cmpListCons f e k))))))
+cmpListCons f e k = s f (s " (HP_Cons a as) (HP_Cons b bs) = hp_lex " (cmpApp e "a" "b" (s " (" (s f (s " as bs)\n" k)))))
+
+cmpCons f [] k = k
+cmpCons f ((n, fs) : rest) k = s f (Cons ' ' (conPat n "a" fs (Cons ' ' (conPat n "b" fs (s " = " (lexChain fs 1 (Cons '\n' (cmpCons f rest k))))))))
+
+// hi_K x: the position of the constructor; hto_K i: the constructor (Enum).
+idxDef env (Ty.TC c as) k = idxCons (strappend "hi_" (key (Ty.TC c as))) (Ty.consFor (cxEnv env) c as) 0 k
+idxCons f [] !i k = k
+idxCons f ((n, fs) : rest) !i k = s f (Cons ' ' (conPat n "a" fs (s " = " (s (T.itoa i) (Cons '\n' (idxCons f rest (i + 1) k))))))
+
+toDef env (Ty.TC c as) k = let f = strappend "hto_" (key (Ty.TC c as)) in
+  toCons f (Ty.consFor (cxEnv env) c as) 0 (s f (s " n = error " (Cons 34 (s "toEnum: out of range" (Cons 34 (Cons '\n' k))))))
+toCons f [] !i k = k
+toCons f ((n, fs) : rest) !i k = s f (Cons ' ' (s (T.itoa i) (s " = " (s (P.conSapl n) (Cons '\n' (toCons f rest (i + 1) k))))))

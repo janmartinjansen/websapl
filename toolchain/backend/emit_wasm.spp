@@ -1,0 +1,1925 @@
+// Direct binary WebAssembly emitter for Toolchain v2.
+// Targets experiments/sapl2c/wasm/r2w/rt_wasm.c directly from LowProg
+// (no C-expression lexer/parser, supports mk, mt, Safari trampoline, and R2W_INCR modules).
+module TcEmitWasm
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+import "toolchain/backend/low_ir.spp" as L
+
+::list = Nil | Cons !x xs
+
+::WasmOut = WasmOut !woBytes !woTableLen !woDataLen !woMeta
+
+woBytes (WasmOut b _ _ _) = b
+woTableLen (WasmOut _ t _ _) = t
+woDataLen (WasmOut _ _ d _) = d
+woMeta (WasmOut _ _ _ m) = m
+
+boolNot True = False
+boolNot False = True
+
+max2 !a !b = if (a > b) a b
+
+// == LEB128 & Packing Helpers (32-bit literal safe) ===========================
+
+uLeb !v = T.uLeb128 v
+sLeb !v = T.sLeb128 v
+
+wName cs = C.append (uLeb (C.length cs)) cs
+wNameStr s = wName (T.strToChars s)
+
+two12 =: 4096
+two28 =: 65536 * 4096
+two31 =: 65536 * 32768
+two36 =: 65536 * 65536 * 16
+
+admWord !t !tid !aux !size = t + (tid * two12 + (aux * two28 + size * two36))
+
+// Instructions
+wI32 !n = Cons 65 (sLeb n)
+wI64 !n = Cons 66 (sLeb n)
+wLG !i = Cons 32 (uLeb i)
+wLS !i = Cons 33 (uLeb i)
+wGG !i = Cons 35 (uLeb i)
+wLd64 !off = Cons 41 (Cons 3 (uLeb off))
+wLd32 !off = Cons 40 (Cons 2 (uLeb off))
+wSt64 !off = Cons 55 (Cons 3 (uLeb off))
+wSt32 !off = Cons 54 (Cons 2 (uLeb off))
+wCall !i = Cons 16 (uLeb i)
+
+// Tail markers for optional trampoline resolution:
+// [-1, idx] = return_call idx; [-2] = return_call_indirect type 0
+wRCall !i = Cons (0 - 1) (Cons i Nil)
+wRCI =: Cons (0 - 2) Nil
+wRCallT !tr !i = if tr (wRCall i) (Cons 18 (uLeb i))
+wRCIT !tr = if tr wRCI (Cons 19 (Cons 0 (Cons 0 Nil)))
+
+wZeros !n = if (n <= 0) Nil (Cons 0 (wZeros (n - 1)))
+wZ64 !n = if (n <= 0) Nil (Cons 66 (Cons 0 (wZ64 (n - 1))))
+wRep !n x = if (n <= 0) Nil (Cons x (wRep (n - 1) x))
+
+wDptr !off = C.concat (Cons (wGG 1) (Cons (wI32 off) (Cons (Cons 106 Nil) Nil)))
+wPtr x = C.append x (Cons 167 (Cons 65 (Cons 124 (Cons 113 Nil))))
+
+wSec !id content = C.append (Cons id (uLeb (C.length content))) content
+
+lenSum Nil !acc = acc
+lenSum (Cons p r) !acc = lenSum r (acc + C.length p)
+
+packBytes ps = fillByteChunks ps 0 (strcreate (lenSum ps 0))
+fillByteChunks Nil _ arr = arr
+fillByteChunks (Cons p r) !i arr = fillByteChunk p r i arr
+fillByteChunk Nil r !i arr = fillByteChunks r i arr
+fillByteChunk (Cons b bs2) r !i arr = fillByteChunk bs2 r (i + 1) (update (chr b) i arr)
+
+hexVal c = if (c <= 57) (c - 48) (c - 87)
+decodeHex Nil = Nil
+decodeHex (Cons a (Cons b r)) = Cons (16 * hexVal a + hexVal b) (decodeHex r)
+decodeHex _ = Nil
+
+decodeHexMT !tr Nil = Nil
+decodeHexMT !tr (Cons a r) =
+  if (eqnum a 103) // 'g'
+    (C.append (wRCIT tr) (decodeHexMT tr r))
+    (case r
+      (Cons b r2 ->
+        if (eqnum a 104) // 'h'
+          (case r2
+            (Cons c r3 -> C.append (wRCallT tr (16 * hexVal b + hexVal c)) (decodeHexMT tr r3))
+            (Nil -> Nil))
+          (Cons (16 * hexVal a + hexVal b) (decodeHexMT tr r2)))
+      (Nil -> Nil))
+
+// == Fixed Types & Runtime Imports (rt_wasm.c) ================================
+
+wTypesBase =:
+  ['iiIIIIII:Ii;ii:i;iII:I;iII:i;II:i;I:i;iiii:Ii;iiII:Ii;iiIII:Ii;iiI:Ii;ii:Ii;iI:I;II:I;iIII:I;I:I;III:I;I:;i:;iI:;iII:;ii:;iii:i;:;i:i;:i;:I']
+wTypesMod =:
+  C.append wTypesBase [';iii:']
+
+wImportsList =:
+  C.map (T.charsSplit 58) (T.charsSplit 59
+    ['rt_gc:1;rt_arith:2;rt_cmp:3;rt_eq:4;rt_truth:5;rt_ap1:0;rt_apply_n:0;rt_mkstr:6;rt_str_append:7;rt_str_slice:8;rt_str_copy:9;rt_str_create:9;rt_readfile:9;rt_readline:10;rt_ftoa:9;rt_name:9;rt_applydyn:7;rt_lookup:9;rt_newmarr:7;rt_strlen:11;rt_strat:2;rt_strcmp:12;rt_update:13;rt_printstring:11;rt_writefile:2;rt_openfile:2;rt_closefile:14;rt_readchar:14;rt_writechar:12;rt_fop:11;rt_atan2:12;rt_typeid:14;rt_arity:14;rt_remaining:14;rt_getfield:12;rt_fieldisvalue:12;rt_readm:12;rt_writem:15;rt_sizem:14;rt_print_int:16;rt_print_char:16;rt_print_s:16;rt_nomatch:17;rt_error:18;rt_throw:19;rt_set_start:17;rt_set_names:20;rt_set_lookup:20;rt_set_thunks:20;rt_pack:9;rt_packmax:7;rt_unpack:9;rt_set_dyn:20;rt_try_push:21;rt_try_pop:22;rt_try_match:23;rt_exn_hp:24;rt_exn_sp:24;rt_exn_payload:25;rt_exn_tidx:24;rt_stack_grow:23;rt_clock:14'])
+
+wModImportsList =:
+  C.map (T.charsSplit 58) (T.charsSplit 59 ['rt_add_names:26;rt_add_lookup:26;rt_add_thunks:26;rt_add_dyn:26'])
+
+nImportsBase = 62
+nImportsMod = 66
+
+rtImpMap =: buildRtMap wImportsList 0 C.cmEmpty
+buildRtMap Nil _ m = m
+buildRtMap (Cons (Cons nm _) r) !i m = buildRtMap r (i + 1) (C.cmPut nm i m)
+buildRtMap (Cons _ r) !i m = buildRtMap r (i + 1) m
+
+rtIdx nm = C.cmGetOr nm (0 - 1) rtImpMap
+
+encVt c = if (eqnum c 105) 127 126
+
+encOneType s =
+  case (T.charsSplit 58 s)
+    (Cons ps (Cons rs _) ->
+      Cons 96 (C.append (uLeb (C.length ps)) (C.append (C.map encVt ps) (C.append (uLeb (C.length rs)) (C.map encVt rs)))))
+    (_ -> Nil)
+
+encodeTypesList ts =
+  C.append (uLeb (C.length ts)) (C.concatMap encOneType ts)
+
+tTy !tr !t = if tr (if (eqnum t 0) 6 (if (t >= 6) (t + 1) t)) t
+tTyF !tr !t = if (tr /\ t >= 6) (t + 1) t
+
+wTypeSec !md !tr =
+  let base = T.charsSplit 59 (if md wTypesMod wTypesBase),
+      ts = if tr
+             (Cons ['iiIIIIII:iiIIIIIIi'] (C.append (C.take 5 (C.drop 1 base)) (Cons ['iiIIIIII:Ii'] (C.append (C.drop 6 base) (if md Nil (Cons ['iiIIIIIIi:iiIIIIIIi'] Nil))))))
+             base in
+  encodeTypesList ts
+
+wEnvGlobal nm !vt = C.append (wName ['env']) (C.append (wName nm) (Cons 3 (Cons vt (Cons 0 Nil))))
+
+wImportEntry !tr (Cons nm (Cons ts _)) =
+  C.append (wName ['rt']) (C.append (wName nm) (Cons 0 (uLeb (tTy tr (T.parseIntChars ts)))))
+wImportEntry _ _ = Nil
+
+wImportSec !md !cps !tr dynSyms =
+  let imps = if md (C.append wImportsList wModImportsList) wImportsList,
+      fs = C.map (wImportEntry tr) imps,
+      mem = C.append (wName ['env']) (C.append (wName ['memory']) (Cons 2 (Cons 0 (Cons 1 Nil)))),
+      tab = C.append (wName ['env']) (C.append (wName ['table']) (Cons 1 (Cons 112 (Cons 0 (Cons 1 Nil))))),
+      gsBase = Cons (wEnvGlobal ['tbase'] 127) (Cons (wEnvGlobal ['dbase'] 127) (Cons (wEnvGlobal ['hendp'] 127)
+                 (Cons (wEnvGlobal ['contab'] 127) (Cons (wEnvGlobal ['contab64'] 126) (Cons (wEnvGlobal ['caftab'] 127) Nil))))),
+      tagExn = Cons (C.append (wName ['env']) (C.append (wName ['exn']) (Cons 4 (Cons 0 (uLeb (tTy tr 22)))))) Nil,
+      gsK = if cps (Cons (wEnvGlobal ['ksplp'] 127) Nil) Nil,
+      gsMod = if md
+                (Cons (wEnvGlobal ['tbase_shl12'] 126) (Cons (wEnvGlobal ['mod_id'] 127) (Cons (wEnvGlobal ['tidbase'] 127) Nil)))
+                Nil,
+      gsDyn = if md
+                (C.map (\d -> C.append (wName ['dyn']) (C.append (wName d) (Cons 3 (Cons 127 (Cons 0 Nil))))) dynSyms)
+                Nil,
+      !baseCnt = if cps 72 71,
+      !nImps = (if md (baseCnt + 7) baseCnt) + C.length dynSyms in
+  C.append (uLeb nImps) (C.concat (C.append fs (Cons mem (Cons tab (C.append gsBase (C.append tagExn (C.append gsK (C.append gsMod gsDyn))))))))
+
+// Globals offsets in module mode: tbase=0, dbase=1, hendp=2, contab=3, contab64=4, caftab=5, ksplp=6(if cps)
+gTbaseShl12 !cps = if cps 7 6
+gModId !cps = if cps 8 7
+gTidbase !cps = if cps 9 8
+dynGlobalBase !cps = if cps 10 9
+
+dynGlobalIdx _ Nil _ m = m
+dynGlobalIdx !cps (Cons s r) !i m =
+  dynGlobalIdx cps r (i + 1) (C.cmPut s (dynGlobalBase cps + i) m)
+
+// == Primitive Runtime Index Tables ==========================================
+
+pureRtTab =: C.cmFromList (C.map (\p -> case (T.charsSplit 58 p) (Cons a (Cons b _) -> (a, b)))
+  (T.charsSplit 59 ['strcmp:rt_strcmp;closeFile:rt_closefile;readChar:rt_readchar;writeChar:rt_writechar;atan2:rt_atan2;typeId:rt_typeid;funcArity:rt_arity;funcRemaining:rt_remaining;getField:rt_getfield;fieldIsValue:rt_fieldisvalue;readMArray:rt_readm;writeMArray:rt_writem;sizeMArray:rt_sizem;sysClock:rt_clock']))
+
+withHpRtTab =: C.cmFromList (C.map (\p -> case (T.charsSplit 58 p) (Cons a (Cons b _) -> (a, b)))
+  (T.charsSplit 59 ['strlen:rt_strlen;strat:rt_strat;get:rt_strat;update:rt_update;printString:rt_printstring;writeFile:rt_writefile;openFile:rt_openfile']))
+
+gcPrimRtTab =: C.cmFromList (C.map (\p -> case (T.charsSplit 58 p) (Cons a (Cons b _) -> (a, b)))
+  (T.charsSplit 59 ['strappend:rt_str_append;strslice:rt_str_slice;strcpy:rt_str_copy;strcreate:rt_str_create;readFile:rt_readfile;readLine:rt_readline;ftoa:rt_ftoa;constrName:rt_name;funcName:rt_name;applyDynamic:rt_applydyn;lookup:rt_lookup;newMArray:rt_newmarr;pack:rt_pack;packMax:rt_packmax;unpack:rt_unpack']))
+
+fopTab =: buildFopTab
+  (Cons ['sin'] (Cons ['cos'] (Cons ['tan'] (Cons ['asin'] (Cons ['acos'] (Cons ['atan'] (Cons ['log']
+  (Cons ['log10'] (Cons ['exp'] (Cons ['sqrt'] (Cons ['floor'] (Cons ['ceil'] (Cons ['round'] (Cons ['fabs']
+  (Cons ['itof'] (Cons ['ftoi'] (Cons ['atof'] Nil))))))))))))))))) 0 C.cmEmpty
+
+buildFopTab Nil _ m = m
+buildFopTab (Cons n r) !i m = buildFopTab r (i + 1) (C.cmPut n i m)
+
+// == IEEE-754 Single-Float Encoder ((u << 2) | 2, 32-bit literal safe) ====
+
+floatPack !neg !exp !mant =
+  ((if neg two31 0) + exp * 8388608 + mant) * 4 + 2
+
+floatCell s = floatCellSign False s
+floatCellSign !neg Nil = floatPack neg 0 0
+floatCellSign !neg (Cons c r) =
+  if (eqnum c 45) (floatCellSign (boolNot neg) r)
+    (if (eqnum c 43) (floatCellSign neg r) (floatParse neg (Cons c r)))
+
+splitE cs = splitEL cs Nil
+splitEL Nil acc = (C.reverse acc, Nil)
+splitEL (Cons c r) acc =
+  if (eqnum c 101 \/ eqnum c 69) (C.reverse acc, r) (splitEL r (Cons c acc))
+
+splitDot cs = splitDotL cs Nil
+splitDotL Nil acc = (C.reverse acc, Nil)
+splitDotL (Cons c r) acc =
+  if (eqnum c 46) (C.reverse acc, r) (splitDotL r (Cons c acc))
+
+parseExpSign Nil = 0
+parseExpSign (Cons c r) =
+  if (eqnum c 45) (0 - atoiLim r 0)
+    (if (eqnum c 43) (atoiLim r 0) (atoiLim (Cons c r) 0))
+
+atoiLim Nil !n = n
+atoiLim (Cons c r) !n =
+  if (eqnum c 102) n (if (n > 1000) 1000 (atoiLim r (n * 10 + (c - 48))))
+
+dropLeadingZ (Cons 48 r) = dropLeadingZ r
+dropLeadingZ xs = xs
+
+countLeadingZ (Cons 48 r) = 1 + countLeadingZ r
+countLeadingZ _ = 0
+
+floatParse !neg s =
+  let !(mant, expChars) = splitE s,
+      !exp10 = if (C.isNil expChars) 0 (parseExpSign expChars),
+      !(ip, fp) = splitDot mant,
+      allD = C.append ip fp,
+      !e0 = exp10 - C.length fp,
+      d1 = dropLeadingZ allD in
+  if (C.isNil d1)
+    (floatPack neg 0 0)
+    (let !tz = countLeadingZ (C.reverse d1),
+         digits = C.reverse (dropLeadingZ (C.reverse d1)),
+         !e = e0 + tz,
+         !top10 = C.length digits + e in
+     if (top10 > 40) (floatPack neg 255 0)
+       (if (top10 < (0 - 47)) (floatPack neg 0 0)
+         (floatRound neg (biFromDigits digits Nil) e)))
+
+biTrim xs = C.reverse (biTrimR (C.reverse xs))
+biTrimR (Cons 0 r) = biTrimR r
+biTrimR xs = xs
+
+biMulAdd Nil _ 0 = Nil
+biMulAdd Nil !m !c = Cons (c % 32768) (biMulAdd Nil m (c / 32768))
+biMulAdd (Cons x r) !m !c =
+  let !v = x * m + c in
+  Cons (v % 32768) (biMulAdd r m (v / 32768))
+
+biFromDigits Nil acc = acc
+biFromDigits (Cons c r) acc =
+  if (c >= 48 /\ c <= 57) (biFromDigits r (biMulAdd acc 10 (c - 48))) (biFromDigits r acc)
+
+biMulPow5 xs !n =
+  if (n <= 0) xs
+    (if (n >= 4) (biMulPow5 (biMulAdd xs 625 0) (n - 4)) (biMulPow5 (biMulAdd xs 5 0) (n - 1)))
+
+pow2 !s = if (s <= 0) 1 (2 * pow2 (s - 1))
+
+biShl xs !s =
+  if (s <= 0 \/ C.isNil xs) xs
+    (if (s >= 15) (Cons 0 (biShl xs (s - 15))) (biMulAdd xs (pow2 s) 0))
+
+biShr1 xs = biTrim (biShr1Raw xs)
+biShr1Raw Nil = Nil
+biShr1Raw (Cons x Nil) = Cons (x / 2) Nil
+biShr1Raw (Cons x (Cons y yr)) = Cons ((x / 2) + (if (eqnum (y % 2) 1) 16384 0)) (biShr1Raw (Cons y yr))
+
+intBitLen !v = if (v <= 0) 0 (1 + intBitLen (v / 2))
+biBitLen xs = biBitLenAcc xs 0
+biBitLenAcc Nil _ = 0
+biBitLenAcc (Cons x Nil) !n = n + intBitLen x
+biBitLenAcc (Cons _ r) !n = biBitLenAcc r (n + 15)
+
+biCmp a b =
+  let !la = C.length a, !lb = C.length b in
+  if (neqnum la lb) (if (la > lb) 1 (0 - 1)) (biCmpRev (C.reverse a) (C.reverse b))
+
+biCmpRev Nil Nil = 0
+biCmpRev (Cons x xr) (Cons y yr) =
+  if (neqnum x y) (if (x > y) 1 (0 - 1)) (biCmpRev xr yr)
+biCmpRev _ _ = 1
+
+biSub a b = biTrim (biSubRaw a b 0)
+biSubRaw Nil _ _ = Nil
+biSubRaw (Cons x xr) Nil !bor = biSubCell x 0 xr Nil bor
+biSubRaw (Cons x xr) (Cons y yr) !bor = biSubCell x y xr yr bor
+biSubCell !x !y xr yr !bor =
+  let !d = x - y - bor in
+  if (d < 0) (Cons (d + 32768) (biSubRaw xr yr 1)) (Cons d (biSubRaw xr yr 0))
+
+biDiv n cur !i !q =
+  if (i < 0) (q, n)
+    (if (biCmp n cur >= 0)
+      (biDiv (biSub n cur) (biShr1 cur) (i - 1) (q * 2 + 1))
+      (biDiv n (biShr1 cur) (i - 1) (q * 2)))
+
+floatRound !neg m !e =
+  let num = if (e >= 0) (biMulPow5 m e) m,
+      den = if (e >= 0) (Cons 1 Nil) (biMulPow5 (Cons 1 Nil) (0 - e)),
+      !d = biBitLen num - biBitLen den,
+      !cmp = if (d >= 0) (biCmp num (biShl den d)) (biCmp (biShl num (0 - d)) den),
+      !k = (if (cmp >= 0) d (d - 1)) + e in
+  if (k > 127) (floatPack neg 255 0)
+    (if (k < (0 - 150)) (floatPack neg 0 0) (floatDiv neg num den e k))
+
+floatDiv !neg num den !exp2 !k =
+  let !isNorm = k >= (0 - 126),
+      !shift = if isNorm (23 - k) 149,
+      !ts = exp2 + shift,
+      nn = if (ts >= 0) (biShl num ts) num,
+      dd = if (ts >= 0) den (biShl den (0 - ts)),
+      !(q, rem) = biDiv nn (biShl dd 23) 23 0,
+      !cr = biCmp (biShl rem 1) dd,
+      !q1 = if (cr > 0 \/ (eqnum cr 0 /\ eqnum (q % 2) 1)) (q + 1) q in
+  if isNorm
+    (let !k2 = if (eqnum q1 16777216) (k + 1) k,
+         !q2 = if (eqnum q1 16777216) 8388608 q1 in
+     if (k2 > 127) (floatPack neg 255 0) (floatPack neg (k2 + 127) (q2 - 8388608)))
+    (if (eqnum q1 8388608) (floatPack neg 1 0) (floatPack neg 0 q1))
+
+// == Linear Data Section Builder ==============================================
+
+::DataSeg = DataSeg !dsChunks !dsLen !dsStrMap
+
+dsLenOf (DataSeg _ n _) = n
+dsMapOf (DataSeg _ _ m) = m
+dsBytes (DataSeg chunks _ _) = C.concat (C.reverse chunks)
+
+dsAdd (DataSeg chunks !n strMap) bs = DataSeg (Cons bs chunks) (n + C.length bs) strMap
+dsZeros ds !k = if (k <= 0) ds (dsAdd ds (wZeros k))
+dsAlign ds !a = let !r = dsLenOf ds % a in if (eqnum r 0) ds (dsZeros ds (a - r))
+
+dsAddStr ds bs =
+  case (C.cmGet bs (dsMapOf ds))
+    (C.Some _ -> ds)
+    (C.None ->
+      case ds (DataSeg chunks n m ->
+        DataSeg (Cons (C.append bs (Cons 0 Nil)) chunks) (n + C.length bs + 1) (C.cmPut bs n m)))
+
+dsAddStrOpt ds C.None = ds
+dsAddStrOpt ds (C.Some s) = dsAddStr ds s
+
+// == Wasm Lowering Context ====================================================
+
+::WasmCtx = WasmCtx !wxLocs !wxFidx !wxFnd !wxStrs !wxCur !wxKinds !wxTabOf !wxMod !wxCps !wxDyn !wxTr
+
+wxLocs (WasmCtx l _ _ _ _ _ _ _ _ _ _) = l
+wxFidx (WasmCtx _ f _ _ _ _ _ _ _ _ _) = f
+wxFnd (WasmCtx _ _ d _ _ _ _ _ _ _ _) = d
+wxStrs (WasmCtx _ _ _ s _ _ _ _ _ _ _) = s
+wxCur (WasmCtx _ _ _ _ c _ _ _ _ _ _) = c
+wxKinds (WasmCtx _ _ _ _ _ k _ _ _ _ _) = k
+wxTabOf (WasmCtx _ _ _ _ _ _ t _ _ _ _) = t
+wxMod (WasmCtx _ _ _ _ _ _ _ md _ _ _) = md
+wxCps (WasmCtx _ _ _ _ _ _ _ _ cp _ _) = cp
+wxDyn (WasmCtx _ _ _ _ _ _ _ _ _ dy _) = dy
+wxTr (WasmCtx _ _ _ _ _ _ _ _ _ _ tr) = tr
+
+wLoc w nm = C.cmGetOr nm (0 - 1) (wxLocs w)
+wStrOff w bs = C.cmGetOr bs 0 (wxStrs w)
+wFndOff w nm = C.cmGetOr nm 0 (wxFnd w)
+wFuncIdx w cname = C.cmGetOr cname 0 (wxFidx w)
+wTabOff w mnm = C.cmGetOr mnm 0 (wxTabOf w)
+wDynG w nm = C.cmGetOr nm 0 (wxDyn w)
+
+wError msg = error (T.charsToStr (C.append ['emitWasm: '] (C.append msg (Cons 10 Nil))))
+
+// == Operands, Expressions, Conditions (Direct from LowIr — NO parser) =======
+
+opToWasm w (L.OpVar _ nm _ _) = wLG (wLoc w nm)
+opToWasm _ (L.OpInt !n) = C.append (wI64 n) (Cons 66 (Cons 2 (Cons 134 Nil)))
+opToWasm _ (L.OpChar !c) = C.append (wI64 c) (Cons 66 (Cons 2 (Cons 134 (Cons 66 (Cons 3 (Cons 132 Nil))))))
+opToWasm _ (L.OpFloat s) = wI64 (floatCell s)
+opToWasm _ (L.OpCon0 !k) = C.append (wGG 4) (C.append (wI64 (8 * k)) (Cons 124 Nil))
+opToWasm _ L.OpZero = Cons 66 (Cons 0 Nil)
+
+arithOpcode o =
+  if (T.charsEq o ['+']) 124
+    (if (T.charsEq o ['-']) 125
+      (if (T.charsEq o ['*']) 126
+        (if (T.charsEq o ['/']) 127 129)))
+
+cmpOpcodeI32 o =
+  if (T.charsEq o ['<']) 72
+    (if (T.charsEq o ['>']) 74
+      (if (T.charsEq o ['<=']) 76
+        (if (T.charsEq o ['>=']) 78
+          (if (T.charsEq o ['==']) 70 71))))
+
+fastArithW w o a b =
+  let oa = opToWasm w a, ob = opToWasm w b, !opc = arithOpcode o in
+  if (eqnum opc 124 \/ eqnum opc 125)
+    (C.append oa (C.append ob (Cons opc Nil)))
+    (let na = C.append oa (Cons 66 (Cons 2 (Cons 135 Nil))),
+         nb = C.append ob (Cons 66 (Cons 2 (Cons 135 Nil))) in
+     C.append na (C.append nb (Cons opc (Cons 66 (Cons 2 (Cons 134 Nil))))))
+
+needTagZeroCheckW w !m a b =
+  let need = if (eqnum m 1)
+               (opToWasm w a)
+               (if (eqnum m 2)
+                 (opToWasm w b)
+                 (C.append (opToWasm w a) (C.append (opToWasm w b) (Cons 132 Nil)))) in
+  // !((need) & 3) -> need; i64.const 3; i64.and; i64.eqz (80)
+  C.append need (C.append (wI64 3) (Cons 131 (Cons 80 Nil)))
+
+slowEqW w !isNe a b =
+  let oa = opToWasm w a, ob = opToWasm w b,
+      test = C.concat (Cons oa (Cons ob (Cons (Cons 132 (C.append (wI64 2) (Cons 131 (Cons 66 (Cons 0 (Cons 82 (Cons 4 (Cons 127 Nil)))))))) Nil))),
+      slow = C.concat (Cons oa (Cons ob (Cons (wCall (wFuncIdx w ['$eq'])) (if isNe (Cons (Cons 69 Nil) Nil) Nil)))),
+      !cmpOp = if isNe 82 81,
+      fast = C.concat (Cons oa (Cons ob (Cons (Cons cmpOp Nil) Nil))) in
+  C.concat (Cons test (Cons slow (Cons (Cons 5 Nil) (Cons fast (Cons (Cons 11 Nil) Nil)))))
+
+slowOrdW w o a b !m =
+  let test = C.append (needTagZeroCheckW w m a b) (Cons 4 (Cons 127 Nil)),
+      oa = opToWasm w a, ob = opToWasm w b,
+      fast = C.append oa (C.append ob (Cons (cmpOpcodeI32 o + 11) Nil)),
+      !code = if (T.charsEq o ['<=']) 108 (if (T.charsEq o ['>=']) 103 (case o (Cons c _ -> c) (_ -> 60))),
+      slow = C.concat (Cons (wI32 code) (Cons oa (Cons ob (Cons (wCall (wFuncIdx w ['$cmp'])) Nil)))) in
+  C.concat (Cons test (Cons fast (Cons (Cons 5 Nil) (Cons slow (Cons (Cons 11 Nil) Nil)))))
+
+exprToWasm w (L.LeOp o) = opToWasm w o
+exprToWasm _ (L.LeCaf !idx) = C.append (wGG 5) (wLd64 (8 * idx))
+exprToWasm w (L.LeField sc !idx) = C.append (wPtr (opToWasm w sc)) (wLd64 (8 * idx))
+exprToWasm w (L.LeFastArith o a b) = fastArithW w o a b
+exprToWasm w (L.LeSlowArith o a b !m) =
+  let test = C.append (needTagZeroCheckW w m a b) (Cons 4 (Cons 126 Nil)),
+      fast = fastArithW w o a b,
+      !code = case o (Cons c _ -> c) (_ -> 43),
+      slow = C.concat (Cons (wI32 code) (Cons (opToWasm w a) (Cons (opToWasm w b) (Cons (wCall (rtIdx ['rt_arith'])) Nil)))) in
+  C.concat (Cons test (Cons fast (Cons (Cons 5 Nil) (Cons slow (Cons (Cons 11 Nil) Nil)))))
+exprToWasm w (L.LeFastCmp o a b) =
+  let cmp = C.append (opToWasm w a) (C.append (opToWasm w b) (Cons (cmpOpcodeI32 o + 11) Nil)) in
+  // i64.extend_i32_s (172); i64.const 2; i64.shl (134)
+  C.append cmp (Cons 172 (Cons 66 (Cons 2 (Cons 134 Nil))))
+exprToWasm w (L.LeSlowEq !isNe a b) =
+  C.append (slowEqW w isNe a b) (Cons 172 (Cons 66 (Cons 2 (Cons 134 Nil))))
+exprToWasm w (L.LeSlowOrd o a b !m) =
+  C.append (slowOrdW w o a b m) (Cons 172 (Cons 66 (Cons 2 (Cons 134 Nil))))
+exprToWasm w (L.LePurePrim nm ops) = purePrimW w nm ops
+
+setFieldW w (Cons a0 (Cons a1 (Cons a2 _))) =
+  let o0 = opToWasm w a0,
+      o1 = opToWasm w a1,
+      o2 = opToWasm w a2,
+      p0 = wPtr o0,
+      trapIf = Cons 4 (Cons 64 (Cons 0 (Cons 11 Nil))),
+      chkPtr = C.concat (Cons o0 (Cons (wI64 3) (Cons (Cons 131 Nil) (Cons (wI64 1) (Cons (Cons 82 Nil) (Cons trapIf Nil)))))),
+      chkCon = C.concat (Cons p0 (Cons (wLd64 0) (Cons (wI64 15) (Cons (Cons 131 Nil) (Cons (wI64 11) (Cons (Cons 82 Nil) (Cons trapIf Nil))))))),
+      idx64 = C.append o1 (C.append (wI64 2) (Cons 135 Nil)),
+      nf64 = C.concat (Cons p0 (Cons (wLd64 0) (Cons (wI64 36) (Cons (Cons 136 Nil) (Cons (wI64 1) (Cons (Cons 125 Nil) Nil)))))),
+      chkBnd = C.concat (Cons idx64 (Cons nf64 (Cons (Cons 90 Nil) (Cons trapIf Nil)))),
+      addr32 = C.concat (Cons p0 (Cons idx64 (Cons (Cons 167 Nil) (Cons (wI32 3) (Cons (Cons 116 (Cons 106 Nil)) Nil))))),
+      store = C.concat (Cons addr32 (Cons o2 (Cons (wSt64 8) Nil))) in
+  C.concat (Cons chkPtr (Cons chkCon (Cons chkBnd (Cons store (Cons o0 Nil)))))
+setFieldW _ _ = wError ['setField expects 3 arguments']
+
+purePrimW w nm ops =
+  if (T.charsEq nm ['setField'])
+    (setFieldW w ops)
+    (let args64 = C.concatMap (opToWasm w) ops in
+     if (T.charsEq nm ['ord'])
+       // SL(NUM(a0)) -> i64.const 2; i64.shr_s; i64.const 2; i64.shl
+       (C.append args64 (Cons 66 (Cons 2 (Cons 135 (Cons 66 (Cons 2 (Cons 134 Nil)))))))
+     (if (T.charsEq nm ['chr'])
+       // SLC(NUM(a0)) -> i64.const 2; i64.shr_s; i64.const 2; i64.shl; i64.const 3; i64.or
+       (C.append args64 (Cons 66 (Cons 2 (Cons 135 (Cons 66 (Cons 2 (Cons 134 (Cons 66 (Cons 3 (Cons 132 Nil))))))))))
+     (if (T.charsEq nm ['abs'])
+       (let !k = C.cmGetOr ['fabs'] 0 fopTab in C.append (wI32 k) (C.append args64 (wCall (rtIdx ['rt_fop']))))
+     (case (C.cmGet nm pureRtTab)
+       (C.Some rt -> C.append args64 (wCall (rtIdx rt)))
+       (C.None ->
+         case (C.cmGet nm withHpRtTab)
+           (C.Some rt ->
+             let !idx = if (T.charsEq nm ['strlen']) (wFuncIdx w ['$strlen'])
+                          (if (T.charsEq nm ['strat'] \/ T.charsEq nm ['get']) (wFuncIdx w ['$strat']) (rtIdx rt)) in
+             C.append (wLG 0) (C.append args64 (wCall idx)))
+           (C.None ->
+             case (C.cmGet nm fopTab)
+               (C.Some k -> C.append (wI32 k) (C.append args64 (wCall (rtIdx ['rt_fop']))))
+               (C.None -> wError (C.append ['unsupported pure primitive '] nm))))))))
+
+condToWasmI32 w (L.LcExpr v !provenInt) =
+  let tv = opToWasm w v in
+  if provenInt
+    (C.append tv (Cons 66 (Cons 0 (Cons 82 Nil))))
+    (C.append tv (wCall (wFuncIdx w ['$truth'])))
+condToWasmI32 w (L.LcCmp o a b !cmpMode) =
+  if (eqnum cmpMode 0)
+    (C.append (opToWasm w a) (C.append (opToWasm w b) (Cons (cmpOpcodeI32 o + 11) Nil)))
+    (if (eqnum cmpMode 1)
+      (slowEqW w (T.charsEq o ['!=']) a b)
+      (slowOrdW w o a b (cmpMode - 1)))
+
+// == Shadow-Stack Saves & Call Formatting ====================================
+
+finalKindW w o =
+  let cal = L.opCallee o in
+  if (C.isNil cal) (L.opKind o) (C.cmGetOr cal 2 (wxKinds w))
+
+inPV (L.PV p q) o = C.imHas (L.opId o) p \/ C.imHas (L.opId o) q
+
+mustSaveW w pv o =
+  if (L.opIsVar o)
+    (if (eqnum (finalKindW w o) 2) (boolNot (inPV pv o)) False)
+    False
+
+mergeOps w xs ys =
+  case xs
+    (Nil -> ys)
+    (Cons x xr -> case ys
+      (Nil -> xs)
+      (Cons y yr ->
+        if (T.charsCmp (L.opName x) (L.opName y) <= 0)
+          (Cons x (mergeOps w xr ys))
+          (Cons y (mergeOps w xs yr))))
+
+msortOps w os !n =
+  if (n <= 1) os
+    (let !h = n / 2 in mergeOps w (msortOps w (C.take h os) h) (msortOps w (C.drop h os) (n - h)))
+
+savedVarNamesW w pv live =
+  let vs = C.filter (mustSaveW w pv) (C.imVals live) in
+  C.map L.opName (msortOps w vs (C.length vs))
+
+spAddr !k = if (eqnum k 0) (wLG 1) (C.append (wLG 1) (C.append (wI32 (8 * k)) (Cons 106 Nil)))
+
+storeSpName w !i nm = C.append (wLG 1) (C.append (wLG (wLoc w nm)) (wSt64 (8 * i)))
+storeSpOp w !i o = C.append (wLG 1) (C.append (opToWasm w o) (wSt64 (8 * i)))
+
+svNames _ Nil _ = Nil
+svNames w (Cons v r) !i = C.append (storeSpName w i v) (svNames w r (i + 1))
+
+rsNames _ Nil _ = Nil
+rsNames w (Cons v r) !i =
+  C.append (wLG 1) (C.append (wLd64 (8 * i)) (C.append (wLS (wLoc w v)) (rsNames w r (i + 1))))
+
+storesFromOp _ Nil _ = Nil
+storesFromOp w (Cons o r) !k = C.append (storeSpOp w k o) (storesFromOp w r (k + 1))
+
+args6W w vals =
+  let first6 = C.take 6 vals in
+  C.append (C.concatMap (opToWasm w) first6) (wZ64 (6 - C.length first6))
+
+callPreW w vals !k = storesFromOp w (C.drop 6 vals) k
+callArgsW w vals !k =
+  let !spOff = k + C.length (C.drop 6 vals) in
+  C.append (wLG 0) (C.append (spAddr spOff) (args6W w vals))
+
+setHpD w d = C.append (wLS 0) (wLS (wLoc w (L.opName d)))
+
+thunkIdxRaw !adm =
+  C.append (wLG adm) (C.append (wI64 12) (C.append (Cons 136 (Cons 167 Nil)) (C.append (wI32 16777215) (Cons 113 Nil))))
+
+thunkIdxMod !md !adm =
+  if md (thunkIdxRaw adm) (C.append (wGG 0) (C.append (thunkIdxRaw adm) (Cons 106 Nil)))
+
+evalkW w vNm !k sv rs =
+  let !lv = wLoc w vNm, !adm = wLoc w ['adm_'],
+      p = wPtr (wLG lv),
+      isClos = C.append (wLG adm) (C.append (wI64 15) (C.append (Cons 131 Nil) (C.append (wI64 3) (Cons 81 Nil)))),
+      isBox = C.append (wLG adm) (C.append (wI64 15) (C.append (Cons 131 Nil) (C.append (wI64 5) (Cons 81 Nil)))) in
+  C.concat (Cons (wLG lv) (Cons (wI64 3) (Cons (Cons 131 Nil) (Cons (wI64 1) (Cons (Cons 81 (Cons 4 (Cons 64 Nil)))
+    (Cons p (Cons (wLd64 0) (Cons (wLS adm) (Cons isClos (Cons (Cons 4 (Cons 64 Nil))
+    (Cons sv (Cons (wLG 0) (Cons (spAddr k) (Cons (wLG lv) (Cons (wZ64 5) (Cons (thunkIdxMod (wxMod w) adm)
+    (Cons (Cons 17 (Cons 0 (Cons 0 Nil))) (Cons (wLS 0) (Cons (wLS lv) (Cons rs (Cons (Cons 5 Nil)
+    (Cons isBox (Cons (Cons 4 (Cons 64 Nil)) (Cons p (Cons (wLd64 8) (Cons (wLS lv) (Cons (Cons 11 (Cons 11 (Cons 11 Nil))) Nil)))))))))))))))))))))))))))
+
+// == Statements & Allocations (mk direct-call mode) ==========================
+
+emStmtsW _ _ Nil acc = acc
+emStmtsW w !d (Cons s r) acc = emStmtsW w d r (emStmW w d s acc)
+
+emBlockW w !d stmts = C.concat (C.reverse (emStmtsW w d stmts Nil))
+
+emStmW w !d (L.LsAssign dst ex _ _ !dead) acc =
+  if dead acc (Cons (C.append (exprToWasm w ex) (wLS (wLoc w (L.opName dst)))) acc)
+emStmW w _ (L.LsPrint v !fmt) acc =
+  let rt = if (eqnum fmt 2) ['rt_print_s'] (if (eqnum fmt 1) ['rt_print_char'] ['rt_print_int']) in
+  Cons (C.append (opToWasm w v) (wCall (rtIdx rt))) acc
+emStmW w _ (L.LsPrim dst prim _ pv af) acc = emPrimW w dst prim (savedVarNamesW w pv af) acc
+emStmW w _ (L.LsEval dst src pv af) acc = emEvalW w dst src (savedVarNamesW w pv af) acc
+emStmW w _ (L.LsCall dst fc vs pv af) acc = emCallW w dst fc vs (savedVarNamesW w pv af) acc
+emStmW w _ (L.LsDynCall dst nm vs pv af) acc = emDynCallW w dst nm vs (savedVarNamesW w pv af) acc
+emStmW w _ (L.LsApply dst f vs pv af) acc = emApplyW w dst f vs (savedVarNamesW w pv af) acc
+emStmW w _ (L.LsAlloc ns pv li !sz !ck) acc = emAllocW w ns pv li sz ck acc
+emStmW w !d (L.LsIf cond _ thn els) acc = emIfW w d cond thn els acc
+emStmW w !d (L.LsSwitch sc alts) acc = emSwitchW w d sc alts acc
+emStmW w _ (L.LsRet v) acc = Cons (C.append (opToWasm w v) (C.append (wLG 0) (Cons 15 Nil))) acc
+emStmW w !d (L.LsGoto vs) acc = Cons (emGotoW w d vs) acc
+emStmW w _ (L.LsTail fc vs) acc =
+  Cons (C.concat (Cons (callPreW w vs 0) (Cons (callArgsW w vs 0) (Cons (wRCallT (wxTr w) (wFuncIdx w fc)) Nil)))) acc
+emStmW w _ (L.LsTailDyn nm vs) acc =
+  Cons (C.concat (Cons (callPreW w vs 0) (Cons (callArgsW w vs 0) (Cons (wGG (wDynG w nm)) (Cons (wRCIT (wxTr w)) Nil))))) acc
+emStmW w _ (L.LsTailAp f vs) acc = Cons (emTailApW w f vs) acc
+emStmW w _ L.LsFail acc =
+  let !off = wStrOff w (L.shownUser (L.fnName (wxCur w))) in
+  Cons (C.concat (Cons (wDptr off) (Cons (wCall (rtIdx ['rt_nomatch'])) (Cons (Cons 0 Nil) Nil)))) acc
+emStmW w _ (L.LsRaiseError m) acc =
+  Cons (C.concat (Cons (wLG 0) (Cons (opToWasm w m) (Cons (wCall (rtIdx ['rt_error'])) (Cons (Cons 0 Nil) Nil))))) acc
+emStmW w _ (L.LsRaiseThrow nr pl) acc =
+  Cons (C.concat (Cons (wLG 0) (Cons (opToWasm w nr) (Cons (opToWasm w pl) (Cons (wCall (rtIdx ['rt_throw'])) (Cons (Cons 0 Nil) Nil)))))) acc
+emStmW w !d (L.LsTry !nr b v h pl pv hs) acc =
+  Cons (emTryW w d nr b v h pl (savedVarNamesW w pv hs)) acc
+
+emPrimW w dst prim vs acc =
+  let !k = C.length vs,
+      sv = svNames w vs 0,
+      rs = rsNames w vs 0,
+      call = primCallBytesW w prim k in
+  Cons (C.concat (Cons sv (Cons call (Cons (setHpD w dst) (Cons rs Nil))))) acc
+
+primCallBytesW w (L.ApMkStr raw) !k =
+  let !off = wStrOff w raw in
+  C.concat (Cons (wLG 0) (Cons (spAddr k) (Cons (wDptr off) (Cons (wI32 (C.length raw)) (Cons (wCall (wFuncIdx w ['$mkstr'])) Nil)))))
+primCallBytesW w (L.ApRuntime nm ops) !k =
+  if (T.charsEq nm ['sysArg'])
+    (wError ['sysArg is not supported on the Wasm target'])
+    (case (C.cmGet nm gcPrimRtTab)
+      (C.Some rt -> C.concat (Cons (wLG 0) (Cons (spAddr k) (Cons (C.concatMap (opToWasm w) ops) (Cons (wCall (rtIdx rt)) Nil)))))
+      (C.None -> wError (C.append ['unsupported runtime primitive '] nm)))
+
+emEvalW w dst src vs acc =
+  let !k = C.length vs, nm = L.opName dst in
+  Cons (evalkW w nm k (svNames w vs 0) (rsNames w vs 0))
+       (Cons (C.append (opToWasm w src) (wLS (wLoc w nm))) acc)
+
+emCallW w dst fc vs vsLive acc =
+  let !k = C.length vsLive in
+  Cons (C.concat (Cons (svNames w vsLive 0) (Cons (callPreW w vs k) (Cons (callArgsW w vs k)
+    (Cons (wCall (wFuncIdx w fc)) (Cons (setHpD w dst) (Cons (rsNames w vsLive 0) Nil))))))) acc
+
+emDynCallW w dst nm vs vsLive acc =
+  let !k = C.length vsLive in
+  Cons (C.concat (Cons (svNames w vsLive 0) (Cons (callPreW w vs k) (Cons (callArgsW w vs k)
+    (Cons (wGG (wDynG w nm)) (Cons (Cons 17 (Cons 0 (Cons 0 Nil))) (Cons (setHpD w dst) (Cons (rsNames w vsLive 0) Nil)))))))) acc
+
+emApplyW w dst f vals vsLive acc =
+  let !k = C.length vsLive, !n = C.length vals,
+      body = if (eqnum n 1)
+               (C.concat (Cons (wLG 0) (Cons (spAddr k) (Cons (opToWasm w f) (Cons (opToWasm w (case vals (Cons x _ -> x) (_ -> L.OpZero))) (Cons (wZ64 4) (Cons (wCall (wFuncIdx w ['$ap1'])) Nil)))))))
+               (C.concat (Cons (storesFromOp w (Cons f vals) k) (Cons (wLG 0) (Cons (spAddr (k + n + 1)) (Cons (wI64 n) (Cons (wZ64 5) (Cons (wCall (wFuncIdx w ['$apply_n'])) Nil))))))) in
+  Cons (C.concat (Cons (svNames w vsLive 0) (Cons body (Cons (setHpD w dst) (Cons (rsNames w vsLive 0) Nil))))) acc
+
+emTailApW w f vals =
+  let !n = C.length vals in
+  if (eqnum n 1)
+    (C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (opToWasm w f) (Cons (opToWasm w (case vals (Cons x _ -> x) (_ -> L.OpZero))) (Cons (wZ64 4) (Cons (wRCallT (wxTr w) (wFuncIdx w ['$ap1'])) Nil)))))))
+    (C.concat (Cons (storesFromOp w (Cons f vals) 0) (Cons (wLG 0) (Cons (spAddr (n + 1)) (Cons (wI64 n) (Cons (wZ64 5) (Cons (wRCallT (wxTr w) (wFuncIdx w ['$apply_n'])) Nil)))))))
+
+emTryW w !d !nr b v h pl vs =
+  let !k = C.length vs,
+      !hid = wLoc w ['hid_'],
+      sv = svNames w vs 0,
+      push = C.concat (Cons (wI32 nr) (Cons (spAddr k) (Cons (wI32 0) (Cons (wCall 53) (Cons (wLS hid)
+               (Cons (if (k > 0) (C.append (spAddr k) (wLS 1)) Nil) Nil)))))),
+      body = C.concat (Cons (Cons 2 (Cons 64 (Cons 31 (Cons 64 (Cons 1 (Cons 0 (Cons 0 (Cons 0 Nil))))))))
+               (Cons (emBlockW w (d + 2) b) (Cons (wCall 54) (Cons (opToWasm w v) (Cons (wLG 0)
+                 (Cons (Cons 15 (Cons 11 (Cons 0 (Cons 11 Nil)))) Nil)))))),
+      rethrow = C.concat (Cons (wLG hid) (Cons (wCall 55) (Cons (Cons 69 (Cons 4 (Cons 64 (Cons 8 (Cons 0 (Cons 11 Nil)))))) Nil))),
+      spRest = if (k > 0)
+                 (C.concat (Cons (wCall 57) (Cons (wI32 (8 * k)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil)))))
+                 (C.append (wCall 57) (wLS 1)),
+      rest = C.concat (Cons (wCall 56) (Cons (wLS 0) (Cons spRest (Cons (wCall 58)
+               (Cons (wLS (wLoc w (L.opName pl))) (Cons (rsNames w vs 0) (Cons (emBlockW w d h) Nil))))))) in
+  C.concat (Cons sv (Cons push (Cons body (Cons rethrow (Cons rest Nil)))))
+
+// Adjusted Wasm heap nodes
+::WField = WfOp !op | WfFnd !fnm
+::WNode = Wn !wnDst !wnKind !wnAdm !wnFields
+
+adjNode w (L.LowNode dst (L.AdmConstr !tid !idx !nFields) fs) =
+  let wfs = C.map (\o -> WfOp o) fs in
+  if (wxMod w /\ tid >= 5)
+    (Wn dst 2 (admWord 11 (tid - 5) idx nFields) wfs)
+    (Wn dst 0 (admWord 11 tid idx nFields) wfs)
+adjNode w (L.LowNode dst (L.AdmThunk fnm !nar) fs) =
+  let !tidx = wTabOff w (T.mangleIdent fnm),
+      !tid = tidx % 65536,
+      !aux = tidx / 65536 in
+  if (nar >= 1)
+    (Wn dst 1 (admWord 3 tid aux (nar + 1)) (C.map (\o -> WfOp o) fs))
+    (Wn dst 1 (admWord 3 tid aux 2) (Cons (WfOp L.OpZero) Nil))
+adjNode _ (L.LowNode dst (L.AdmCurried fnm !nar) fs) =
+  let wfs = C.append (C.map (\o -> WfOp o) fs) (Cons (WfFnd fnm) Nil) in
+  Wn dst 0 (admWord 7 0 0 (nar + 2)) wfs
+
+wNodesTotal Nil = 0
+wNodesTotal (Cons (Wn _ _ _ fs) r) = C.length fs + 1 + wNodesTotal r
+
+wFieldBytes w (WfOp o) = opToWasm w o
+wFieldBytes w (WfFnd fnm) = C.append (wDptr (wFndOff w (T.mangleIdent fnm))) (Cons 173 Nil)
+
+emAllocW w ns pv li !sz !ck acc =
+  let !rr = wLoc w ['r_'],
+      wns = C.map (adjNode w) ns,
+      !totalSz = wNodesTotal wns,
+      !ck2 = if (neqnum ck 0) (ck - (sz - totalSz)) 0,
+      a1 = if (neqnum ck2 0) (Cons (wHeapCheck w (savedVarNamesW w pv li) ck2) acc) acc,
+      a2 = Cons (C.concat (Cons (wLG 0) (Cons (wLS rr) (Cons (wLG 0) (Cons (wI32 (8 * totalSz)) (Cons (Cons 106 Nil) (Cons (wLS 0) Nil))))))) a1,
+      a3 = Cons (wNodeAddrs w rr wns 0) a2 in
+  Cons (wNodeStores w rr wns 0) a3
+
+wHeapCheck w vs !ck =
+  C.concat (Cons (wLG 0) (Cons (wI32 (8 * ck)) (Cons (Cons 106 Nil) (Cons (wGG 2) (Cons (wLd32 0)
+    (Cons (Cons 75 (Cons 4 (Cons 64 Nil))) (Cons (svNames w vs 0) (Cons (spAddr (C.length vs)) (Cons (wLG 0)
+      (Cons (wCall (rtIdx ['rt_gc'])) (Cons (wLS 0) (Cons (rsNames w vs 0) (Cons (Cons 11 Nil) Nil)))))))))))))
+
+wNodeAddrs _ _ Nil _ = Nil
+wNodeAddrs w !rr (Cons (Wn d _ _ fs) r) !off =
+  let addr = C.concat (Cons (wLG rr) (Cons (wI32 (8 * off)) (Cons (Cons 106 Nil) (Cons (wI32 1)
+               (Cons (Cons 114 (Cons 173 Nil)) (Cons (wLS (wLoc w (L.opName d))) Nil)))))) in
+  C.append addr (wNodeAddrs w rr r (off + C.length fs + 1))
+
+wNodeStores _ _ Nil _ = Nil
+wNodeStores w !rr (Cons (Wn _ !k !adm fs) r) !off =
+  let admBytes = if (wxMod w /\ eqnum k 1)
+                   (C.append (wI64 adm) (C.append (wGG (gTbaseShl12 (wxCps w))) (Cons 124 Nil)))
+                   (if (wxMod w /\ eqnum k 2)
+                     (C.concat (Cons (wI64 adm) (Cons (wGG (gTidbase (wxCps w))) (Cons (Cons 173 Nil) (Cons (wI64 12) (Cons (Cons 134 (Cons 124 Nil)) Nil))))))
+                     (wI64 adm)),
+      hdr = C.concat (Cons (wLG rr) (Cons admBytes (Cons (wSt64 (8 * off)) Nil))),
+      flds = wFieldStores w rr fs (off + 1) in
+  C.append hdr (C.append flds (wNodeStores w rr r (off + C.length fs + 1)))
+
+wFieldStores _ _ Nil _ = Nil
+wFieldStores w !rr (Cons f r) !i =
+  C.append (wLG rr) (C.append (wFieldBytes w f) (C.append (wSt64 (8 * i)) (wFieldStores w rr r (i + 1))))
+
+emIfW w !d cond thn els acc =
+  let a1 = Cons (C.append (condToWasmI32 w cond) (Cons 4 (Cons 64 Nil))) acc,
+      a2 = emStmtsW w (d + 1) thn a1,
+      a3 = if (C.isNil els) a2 (emStmtsW w (d + 1) els (Cons (Cons 5 Nil) a2)) in
+  Cons (Cons 11 Nil) a3
+
+emSwitchW w !d sc alts acc =
+  let aux = C.concat (Cons (wPtr (opToWasm w sc)) (Cons (wLd64 0) (Cons (wI64 28)
+              (Cons (Cons 136 Nil) (Cons (wI64 255) (Cons (Cons 131 (Cons 167 Nil)) Nil)))))) in
+  emAltsW w d aux alts 0 acc
+
+emAltsW _ _ _ Nil !j acc = wEnds j acc
+emAltsW w !d aux (Cons (L.LowAlt !i _ b) r) !j acc =
+  if (C.isNil r)
+    (wEnds j (emStmtsW w (d + j) b acc))
+    (let tst = C.concat (Cons aux (Cons (wI32 i) (Cons (Cons 70 (Cons 4 (Cons 64 Nil))) Nil))),
+         a1 = emStmtsW w (d + j + 1) b (Cons tst acc) in
+     emAltsW w d aux r (j + 1) (Cons (Cons 5 Nil) a1))
+
+wEnds !j acc = if (j <= 0) acc (wEnds (j - 1) (Cons (Cons 11 Nil) acc))
+
+gotoTmp !i = C.append ['n'] (C.append (T.intToChars i) ['_'])
+gotoTmps !i !n = if (i >= n) Nil (Cons (gotoTmp i) (gotoTmps (i + 1) n))
+
+emGotoW w !d vals =
+  let !n = C.length vals,
+      sets = gotoSets w vals 0,
+      regs = gotoRegs w 0 n,
+      ext = if (n > 6)
+              (C.append (gotoExt w 6 n) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * (n - 6))) (Cons (Cons 106 Nil) (Cons (wLS 1) Nil))))))
+              Nil in
+  C.concat (Cons sets (Cons regs (Cons ext (Cons (Cons 12 (uLeb d)) Nil))))
+
+gotoSets _ Nil _ = Nil
+gotoSets w (Cons v r) !i = C.append (opToWasm w v) (C.append (wLS (wLoc w (gotoTmp i))) (gotoSets w r (i + 1)))
+
+gotoRegs w !i !n =
+  if (i >= n \/ i >= 6) Nil
+    (C.append (wLG (wLoc w (gotoTmp i))) (C.append (wLS (2 + i)) (gotoRegs w (i + 1) n)))
+
+gotoExt w !i !n =
+  if (i >= n) Nil
+    (C.append (wLG 1) (C.append (wLG (wLoc w (gotoTmp i))) (C.append (wSt64 (8 * (i - 6))) (gotoExt w (i + 1) n))))
+
+// == String Registration in Data Segment (from LowStm) =======================
+
+regStmtsW _ _ Nil ds = ds
+regStmtsW !cp fname (Cons s r) ds = regStmtsW cp fname r (regStmW cp fname s ds)
+
+regStmW _ _ (L.LsPrim _ (L.ApMkStr raw) _ _ _) ds = dsAddStr ds raw
+regStmW !cp fname (L.LsIf _ _ t e) ds = regStmtsW cp fname e (regStmtsW cp fname t ds)
+regStmW !cp fname (L.LsSwitch _ alts) ds = regAltsW cp fname alts ds
+regStmW !cp fname (L.LsTry _ b _ h _ _ _) ds =
+  if cp
+    (regStmtsW cp fname b (regStmtsW cp fname h ds))
+    (regStmtsW cp fname h (regStmtsW cp fname b ds))
+regStmW _ fname L.LsFail ds = dsAddStr ds (L.shownUser fname)
+regStmW _ _ _ ds = ds
+
+regAltsW _ _ Nil ds = ds
+regAltsW !cp fname (Cons (L.LowAlt _ _ b) r) ds = regAltsW cp fname r (regStmtsW cp fname b ds)
+
+// == Locals & Body Helpers ===================================================
+
+localsDecl runs =
+  C.append (uLeb (C.length runs))
+    (C.concatMap (\(k, t) -> C.append (uLeb k) (Cons t Nil)) runs)
+
+makeBody runs code =
+  let bs = C.append (localsDecl runs) (C.append code (Cons 11 Nil)) in
+  C.append (uLeb (C.length bs)) bs
+
+rawBody bs = C.append (uLeb (C.length bs)) bs
+
+idxMap ns !i m =
+  case ns
+    (Nil -> m)
+    (Cons n r -> idxMap r (i + 1) (C.cmPut n i m))
+
+mergeStrs xs ys =
+  case xs
+    (Nil -> ys)
+    (Cons x xr -> case ys
+      (Nil -> xs)
+      (Cons y yr -> if (T.charsCmp x y <= 0) (Cons x (mergeStrs xr ys)) (Cons y (mergeStrs xs yr))))
+
+sortNames ns = sortNamesN ns (C.length ns)
+sortNamesN ns !n =
+  if (n <= 1) ns
+    (let !h = n / 2 in mergeStrs (sortNamesN (C.take h ns) h) (sortNamesN (C.drop h ns) (n - h)))
+
+maxGotoStmts Nil !m = m
+maxGotoStmts (Cons s r) !m = maxGotoStmts r (maxGoto1 s m)
+
+maxGoto1 (L.LsGoto vs) !m = max2 m (C.length vs)
+maxGoto1 (L.LsIf _ _ t e) !m = maxGotoStmts e (maxGotoStmts t m)
+maxGoto1 (L.LsSwitch _ alts) !m = maxGotoAlts alts m
+maxGoto1 (L.LsTry _ b _ h _ _ _) !m = maxGotoStmts h (maxGotoStmts b m)
+maxGoto1 _ !m = m
+
+maxGotoAlts Nil !m = m
+maxGotoAlts (Cons (L.LowAlt _ _ b) r) !m = maxGotoAlts r (maxGotoStmts b m)
+
+fnParamNames f = C.map (\(A.Param nm _) -> C.append ['p_'] (T.mangleIdent nm)) (L.fnParams f)
+uArgs !i = if (i >= 6) Nil (Cons (C.append ['u'] (C.append (T.intToChars i) ['_'])) (uArgs (i + 1)))
+
+// == Function & Entry Emission (mk mode) =====================================
+
+::WasmFold = WasmFold !wfBodies !wfInits !wfDs
+
+wfBodies (WasmFold b _ _) = b
+wfInits (WasmFold _ i _) = i
+wfDs (WasmFold _ _ d) = d
+
+emitFuncMk !md dynMap kinds needT needA fidx fnd tabOf wf (L.LowFunc f _ stmts temps !hasTry _ _) =
+  let bodies = wfBodies wf, inits = wfInits wf, ds0 = wfDs wf,
+      pnames = fnParamNames f,
+      pn = C.append (C.take 6 pnames) (uArgs (C.length (C.take 6 pnames))),
+      ext = C.drop 6 pnames,
+      tnames = C.map L.opName temps,
+      locs = sortNames (C.append ext (C.append tnames (gotoTmps 0 (maxGotoStmts stmts 0)))),
+      baseLocs = C.append (Cons ['hp'] (Cons ['sp'] pn)) (C.append locs (Cons ['adm_'] (Cons ['r_'] Nil))),
+      allLocs = if hasTry (C.append baseLocs (Cons ['hid_'] Nil)) baseLocs,
+      lmap = idxMap allLocs 0 C.cmEmpty,
+      ds1 = regStmtsW False (L.fnName f) stmts ds0,
+      w = WasmCtx lmap fidx fnd (dsMapOf ds1) f kinds tabOf md False dynMap False,
+      !nx = C.length ext,
+      pro = if (eqnum nx 0) Nil
+              (C.append (extLoadsW w ext 0 nx) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * nx)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil)))))),
+      code = C.concat (Cons (Cons 3 (Cons 64 Nil)) (Cons pro (Cons (emBlockW w 0 stmts) (Cons (Cons 11 (Cons 0 Nil)) Nil)))),
+      !nI32 = if hasTry 2 1,
+      b0 = makeBody (Cons (C.length locs + 1, 126) (Cons (nI32, 127) Nil)) code,
+      ents = entriesMk md dynMap f needT needA fidx fnd kinds,
+      mangled = T.mangleIdent (L.fnName f),
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      !needFnd = nt \/ na,
+      shown = L.shownName (L.fnName f),
+      ds2 = if needFnd (dsAddStr ds1 shown) ds1,
+      ini = if needFnd (fndInit (C.cmGetOr mangled 0 fnd) (L.fnArity f) (C.cmGetOr mangled 0 tabOf) nt na (C.cmGetOr shown 0 (dsMapOf ds2))) Nil in
+  WasmFold (C.append (C.reverse ents) (Cons b0 bodies)) (Cons ini inits) ds2
+
+extLoadsW _ Nil _ _ = Nil
+extLoadsW w (Cons x r) !i !nx =
+  C.concat (Cons (wLG 1) (Cons (wI32 (8 * nx)) (Cons (Cons 107 Nil) (Cons (wLd64 (8 * i))
+    (Cons (wLS (wLoc w x)) (Cons (extLoadsW w r (i + 1) nx) Nil))))))
+
+fndTabSt !d !off !ent = C.concat (Cons (wDptr d) (Cons (wGG 0) (Cons (wI32 ent) (Cons (Cons 106 Nil) (Cons (wSt32 off) Nil)))))
+
+fndInit !d !ar !tab !nt !na !nameOff =
+  let st = C.concat (Cons (wDptr d) (Cons (wI32 ar) (Cons (wSt32 0) Nil))),
+      tt = if nt (fndTabSt d 4 tab) Nil,
+      ta = if na (C.append (fndTabSt d 8 (tab + (if nt 1 0))) (fndTabSt d 12 (tab + (if nt 2 1)))) Nil,
+      nmSt = C.concat (Cons (wDptr d) (Cons (wDptr nameOff) (Cons (wSt32 16) Nil))) in
+  C.concat (Cons st (Cons tt (Cons ta (Cons nmSt Nil))))
+
+eArgs !i !n = if (i >= n) Nil (Cons (C.append ['e'] (T.intToChars i)) (eArgs (i + 1) n))
+entryRuns !k = Cons (k + 1, 126) (Cons (1, 127) Nil)
+aLocs =: T.charsSplit 32 ['hp sp a0 a1 a2 a3 a4 a5']
+
+entryWX !md !cp dynMap !tr names fidx fnd f kinds =
+  WasmCtx (idxMap (C.append aLocs (C.append names (Cons ['adm_'] (Cons ['r_'] Nil)))) 0 C.cmEmpty)
+    fidx fnd C.cmEmpty f kinds C.cmEmpty md cp dynMap tr
+
+argOpds args = C.map (\n -> L.OpVar 0 n 2 Nil) args
+
+entriesMk !md dynMap f needT needA fidx fnd kinds =
+  let !ar = L.fnArity f,
+      args = eArgs 0 ar,
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      !fi = C.cmGetOr (L.fnCName f) 0 fidx,
+      t = if nt (Cons (thunkEntryMk md dynMap f args fi fidx fnd kinds) Nil) Nil,
+      a = if na (Cons (apEntryMk md dynMap f args fi fidx fnd kinds) (Cons (stackEntryMk md dynMap f args fi fidx fnd kinds) Nil)) Nil in
+  C.append t a
+
+entryBodyMk w f args = entryBodyMkLoop w (L.fnParams f) 0 args
+entryBodyMkLoop _ Nil _ _ = Nil
+entryBodyMkLoop w (Cons (A.Param _ !strict) r) !i args =
+  let ev = if strict (entryEvalMk w args i) Nil in
+  C.append ev (entryBodyMkLoop w r (i + 1) args)
+
+withoutIdx Nil _ _ = Nil
+withoutIdx (Cons x r) !i !j = if (eqnum i j) (withoutIdx r i (j + 1)) (Cons x (withoutIdx r i (j + 1)))
+
+nthStr _ Nil = Nil
+nthStr !i (Cons x r) = if (eqnum i 0) x (nthStr (i - 1) r)
+
+entryEvalMk w args !i =
+  let others = withoutIdx args i 0 in
+  evalkW w (nthStr i args) (C.length others) (svNames w others 0) (rsNames w others 0)
+
+loadArgsW _ Nil _ _ = Nil
+loadArgsW w (Cons a r) !i !base =
+  C.concat (Cons (wPtr (wLG base)) (Cons (wLd64 (8 * i)) (Cons (wLS (wLoc w a)) (Cons (loadArgsW w r (i + 1) base) Nil))))
+
+stackLoadsW _ Nil _ _ = Nil
+stackLoadsW w (Cons a r) !i !ar =
+  C.concat (Cons (wLG 1) (Cons (wI32 (8 * (ar - i))) (Cons (Cons 107 Nil) (Cons (wLd64 0) (Cons (wLS (wLoc w a)) (Cons (stackLoadsW w r (i + 1) ar) Nil))))))
+
+thunkEntryMk !md dynMap f args !fi fidx fnd kinds =
+  let w = entryWX md False dynMap False (C.append args (Cons ['self_'] (Cons ['rv_'] Nil))) fidx fnd f kinds,
+      !self = wLoc w ['self_'], !rv = wLoc w ['rv_'], !rr = wLoc w ['r_'],
+      ops = argOpds args,
+      code = C.concat (Cons (wLG 2) (Cons (wLS self) (Cons (loadArgsW w args 1 self)
+        (Cons (C.concat (Cons (wLG 1) (Cons (wLG self) (Cons (wSt64 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wLS 1) Nil))))))))
+        (Cons (entryBodyMk w f args) (Cons (callPreW w ops 0) (Cons (callArgsW w ops 0) (Cons (wCall fi) (Cons (wLS 0) (Cons (wLS rv)
+        (Cons (wPtr (C.concat (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 107 Nil) (Cons (wLd64 0) Nil)))))) (Cons (wLS rr)
+        (Cons (C.concat (Cons (wLG rr) (Cons (wLG rv) (Cons (wSt64 8) Nil))))
+        (Cons (C.concat (Cons (wLG rr) (Cons (wI64 (admWord 5 0 0 2)) (Cons (wSt64 0) Nil))))
+        (Cons (C.concat (Cons (wLG rv) (Cons (wLG 0) (Cons (Cons 15 Nil) Nil)))) Nil))))))))))))))) in
+  makeBody (entryRuns (C.length args + 2)) code
+
+apEntryMk !md dynMap f args !fi fidx fnd kinds =
+  let w = entryWX md False dynMap False (C.append args (Cons ['fn_'] (Cons ['xl_'] Nil))) fidx fnd f kinds,
+      !fn = wLoc w ['fn_'], !xl = wLoc w ['xl_'],
+      ops = argOpds args,
+      !n = C.length args,
+      code = C.concat (Cons (wLG 2) (Cons (wLS fn) (Cons (wLG 3) (Cons (wLS xl) (Cons (loadArgsW w (C.take (n - 1) args) 1 fn)
+        (Cons (C.append (wLG xl) (wLS (wLoc w (nthStr (n - 1) args))))
+        (Cons (entryBodyMk w f args) (Cons (callPreW w ops 0) (Cons (callArgsW w ops 0) (Cons (wRCallT False fi) Nil)))))))))) in
+  makeBody (entryRuns (n + 2)) code
+
+stackEntryMk !md dynMap f args !fi fidx fnd kinds =
+  let w = entryWX md False dynMap False args fidx fnd f kinds,
+      ops = argOpds args,
+      !ar = C.length args,
+      code = C.concat (Cons (stackLoadsW w args 0 ar) (Cons (C.concat (Cons (wLG 1) (Cons (wI32 (8 * ar)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil)))))
+        (Cons (entryBodyMk w f args) (Cons (callPreW w ops 0) (Cons (callArgsW w ops 0) (Cons (wRCallT False fi) Nil)))))) in
+  makeBody (entryRuns ar) code
+
+// == Fixed Helpers & Module Runtime Tables ===================================
+
+ap1SlowHex =: ['da0303017f017e057f200242038342015104402002a7417c712108200829030021092009420f834207520440200120033703002009420f8342035104402000200141086a20024200420042004200420023002009420c88a741ffffff07716a11000021002102052009420f834205510440200829030821020b0b200129030021030b0b200242038342015204402000200120022003420042004200420012050b2002a7417c712108200829030021092009420f8342075204402000200120022003420042004200420012050b2009422488a7210a200841086b2009422488a74103746a290300a7210b200a41026b210c200c41016a200b28020046044020002001200220034200420042004200200b2802081300000b2000200a41016a4103746a23022802004b04402001200237030020012003370308200141106a20001000210020012903002102200129030821032002a7417c7121080b2000210d2000200a41016a4103746a2100200d4207200c41036aad422486843703004100210e02400340200e200c4e0d01200d4101200e6a4103746a20084101200e6a4103746a290300370300200e41016a210e0c000b0b200d200c41016a4103746a2003370300200d200c41026a4103746a200bad370300200d410172ad20000f0b']
+applyNHex =: ['820704027f027e0a7f017e2002a721082001200841016a4103746b210903402009290300210a200a4203834201510440200aa7417c71210c200c290300210b200b420f83420351044020002001200a420042004200420042002300200b420c88a741ffffff07716a1100002100210a05200b420f834205510440200c290308210a0b0b0b2009200a370300200a4203834201520440200020012008ad4200420042004200420012060b200aa7417c71210c200c290300210b200b420f834207520440200020012008ad4200420042004200420012060b200b422488a7210d200c41086b200b422488a74103746a290300a7210e200d41026b210f200e280200200f6b211020082010480440200f20086a41026a2115200020154103746a23022802004b044020012000100021002009290300210a200aa7417c71210c0b20002113200020154103746a2100201342072015ad4224868437030041002112024003402012200f4e0d012013410120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220084e0d012013200f41016a20126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b2013201541016b4103746a200ead3703002013410172ad20000f0b200841084a0440200020012008ad4200420042004200420012060b200820106b21112008200f6a41016a21154100211202400340201220084e0d012009201520126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220114e0d012009410020126a4103746a2009201520106a20126a4103746a290300370300201241016a21120c000b0b41002112024003402012200f4e0d012009201120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220104e0d0120092011200f6a20126a4103746a2009201520126a4103746a290300370300201241016a21120c000b0b20092008200f6a4103746a2114201145044020002014420042004200420042004200200e28020c1300000b20002014420042004200420042004200200e28020c110000210021162011211202400340201241004c0d01200920124103746a2009201241016b4103746a290300370300201241016b21120c000b0b20092016370300201121082009201141016a4103746a21010c000b000b']
+ap1SlowHexM =: ['d70303017f017e057f200242038342015104402002a7417c712108200829030021092009420f834207520440200120033703002009420f8342035104402000200141086a2002420042004200420042002009420c88a741ffffff077111000021002102052009420f834205510440200829030821020b0b200129030021030b0b200242038342015204402000200120022003420042004200420012050b2002a7417c712108200829030021092009420f8342075204402000200120022003420042004200420012050b2009422488a7210a200841086b2009422488a74103746a290300a7210b200a41026b210c200c41016a200b28020046044020002001200220034200420042004200200b2802081300000b2000200a41016a4103746a23022802004b04402001200237030020012003370308200141106a20001000210020012903002102200129030821032002a7417c7121080b2000210d2000200a41016a4103746a2100200d4207200c41036aad422486843703004100210e02400340200e200c4e0d01200d4101200e6a4103746a20084101200e6a4103746a290300370300200e41016a210e0c000b0b200d200c41016a4103746a2003370300200d200c41026a4103746a200bad370300200d410172ad20000f0b']
+applyNHexM =: ['ff0604027f027e0a7f017e2002a721082001200841016a4103746b210903402009290300210a200a4203834201510440200aa7417c71210c200c290300210b200b420f83420351044020002001200a42004200420042004200200b420c88a741ffffff07711100002100210a05200b420f834205510440200c290308210a0b0b0b2009200a370300200a4203834201520440200020012008ad4200420042004200420012060b200aa7417c71210c200c290300210b200b420f834207520440200020012008ad4200420042004200420012060b200b422488a7210d200c41086b200b422488a74103746a290300a7210e200d41026b210f200e280200200f6b211020082010480440200f20086a41026a2115200020154103746a23022802004b044020012000100021002009290300210a200aa7417c71210c0b20002113200020154103746a2100201342072015ad4224868437030041002112024003402012200f4e0d012013410120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220084e0d012013200f41016a20126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b2013201541016b4103746a200ead3703002013410172ad20000f0b200841084a0440200020012008ad4200420042004200420012060b200820106b21112008200f6a41016a21154100211202400340201220084e0d012009201520126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220114e0d012009410020126a4103746a2009201520106a20126a4103746a290300370300201241016a21120c000b0b41002112024003402012200f4e0d012009201120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220104e0d0120092011200f6a20126a4103746a2009201520126a4103746a290300370300201241016a21120c000b0b20092008200f6a4103746a2114201145044020002014420042004200420042004200200e28020c1300000b20002014420042004200420042004200200e28020c110000210021162011211202400340201241004c0d01200920124103746a2009201241016b4103746a290300370300201241016b21120c000b0b20092016370300201121082009201141016a4103746a21010c000b000b']
+eqHex =: ['2600200042017c200142017c8442028350047f2000420287200142028751052000200110030b0b']
+cmpHex =: ['6500200142017c200242017c8442028350047f2000413c46047f2001420287200242028753052000413e46047f200142028720024202875505200041ec0046047f20014202872002420287570520014202872002420287590b0b0b0520002001200210020b0b']
+strlenHex =: ['3401017f200142038342015104402001a7417c7121022002290300420f83420d51044020022903084202860f0b0b2000200110130b']
+stratHex =: ['4f02017f017e200242038342015104402002a7417c712103200329030021042004428f808080ff0183428d8080800151044020032001420287a76a3100104202864203840f0b0b20002001200210140b']
+mkstrHex =: ['830101027f4101200341086a4103766a21042000200441016a4103746a23022802004b044020012000100021000b200021052000200441016a4103746a21002005428d80808001200441016aad4224868437030020052003ad370308200541106a4100200441016b410374fc0b00200541106a20022003fc0a00002005410172ad20000f0b']
+
+kHaltHex =: ['0700200220000f0b']
+kAp1SlowM =: ['03017f017e057f200242038342015104402002a7417c712108200829030021092009420f834207520440012009420f834203510440200120033703002001230041016aad4202863703082000200141106a20024200420042004200420023002009420c88a741ffffff07716ag0b2009420f834205510440200829030821020b010b0b2002420383420152044020002001200220034200420042004200h050b2002a7417c712108200829030021092009420f83420752044020002001200220034200420042004200h050b2009422488a7210a200841086b2009422488a74103746a290300a7210b200a41026b210c200c41016a200b28020046044020002001200220034200420042004200200b280208g0b2000200a41016a4103746a23022802004b04402001200237030020012003370308200141106a20001000210020012903002102200129030821032002a7417c7121080b2000210d2000200a41016a4103746a2100200d4207200c41036aad422486843703004100210e02400340200e200c4e0d01200d4101200e6a4103746a20084101200e6a4103746a290300370300200e41016a210e0c000b0b200d200c41016a4103746a2003370300200d200c41026a4103746a200bad3703002000200141086b200d410172ad42004200420042004200200141086b290300420288a7g0b']
+kApplyNM =: ['05027f027e0a7f017e017f2002a721082001200841016a4103746b210903402009290300210a200a4203834201510440200aa7417c71210c200c290300210b200b420f83420351044020012008ad4202863703002001230041026aad4202863703082000200141106a200a420042004200420042002300200b420c88a741ffffff07716ag0b200b420f834205510440200c290308210a0b0b2009200a370300200a4203834201520440200020012008ad42004200420042004200h060b200aa7417c71210c200c290300210b200b420f834207520440200020012008ad42004200420042004200h060b200b422488a7210d200c41086b200b422488a74103746a290300a7210e200d41026b210f200e280200200f6b211020082010480440200f20086a41026a2115200020154103746a23022802004b044020012000100021002009290300210a200aa7417c71210c0b20002113200020154103746a2100201342072015ad4224868437030041002112024003402012200f4e0d012013410120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220084e0d012013200f41016a20126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b2013201541016b4103746a200ead3703002000200141086b2013410172ad42004200420042004200200141086b290300420288a7g0b200841084a0440200020012008ad42004200420042004200h060b200820106b21114102410020111b21172008200f6a41016a20176a21154100211202400340201220084e0d012009201520126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220114e0d012009410020126a4103746a2009201520106a20126a4103746a290300370300201241016a21120c000b0b41002112024003402012200f4e0d012009201120176a20126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220104e0d0120092011200f6a20176a20126a4103746a2009201520126a4103746a290300370300201241016a21120c000b0b20092008200f6a20176a4103746a2114201145044020002014420042004200420042004200200e28020cg0b200920114103746a2011ad420286370300200920114103746a230041036aad42028637030820002014420042004200420042004200200e28020cg0b000b']
+kAp1SlowMM =: ['03017f017e057f200242038342015104402002a7417c712108200829030021092009420f834207520440012009420f834203510440200120033703002001230041016aad4202863703082000200141106a2002420042004200420042002009420c88a741ffffff0771g0b2009420f834205510440200829030821020b010b0b2002420383420152044020002001200220034200420042004200h050b2002a7417c712108200829030021092009420f83420752044020002001200220034200420042004200h050b2009422488a7210a200841086b2009422488a74103746a290300a7210b200a41026b210c200c41016a200b28020046044020002001200220034200420042004200200b280208g0b2000200a41016a4103746a23022802004b04402001200237030020012003370308200141106a20001000210020012903002102200129030821032002a7417c7121080b2000210d2000200a41016a4103746a2100200d4207200c41036aad422486843703004100210e02400340200e200c4e0d01200d4101200e6a4103746a20084101200e6a4103746a290300370300200e41016a210e0c000b0b200d200c41016a4103746a2003370300200d200c41026a4103746a200bad3703002000200141086b200d410172ad42004200420042004200200141086b290300420288a7g0b']
+kApplyNMM =: ['05027f027e0a7f017e017f2002a721082001200841016a4103746b210903402009290300210a200a4203834201510440200aa7417c71210c200c290300210b200b420f83420351044020012008ad4202863703002001230041026aad4202863703082000200141106a200a42004200420042004200200b420c88a741ffffff0771g0b200b420f834205510440200c290308210a0b0b2009200a370300200a4203834201520440200020012008ad42004200420042004200h060b200aa7417c71210c200c290300210b200b420f834207520440200020012008ad42004200420042004200h060b200b422488a7210d200c41086b200b422488a74103746a290300a7210e200d41026b210f200e280200200f6b211020082010480440200f20086a41026a2115200020154103746a23022802004b044020012000100021002009290300210a200aa7417c71210c0b20002113200020154103746a2100201342072015ad4224868437030041002112024003402012200f4e0d012013410120126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220084e0d012013200f41016a20126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b2013201541016b4103746a200ead3703002000200141086b2013410172ad42004200420042004200200141086b290300420288a7g0b200841084a0440200020012008ad42004200420042004200h060b200820106b21114102410020111b21172008200f6a41016a20176a21154100211202400340201220084e0d012009201520126a4103746a2009410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220114e0d012009410020126a4103746a2009201520106a20126a4103746a290300370300201241016a21120c000b0b41002112024003402012200f4e0d012009201120176a20126a4103746a200c410120126a4103746a290300370300201241016a21120c000b0b4100211202400340201220104e0d0120092011200f6a20176a20126a4103746a2009201520126a4103746a290300370300201241016a21120c000b0b20092008200f6a20176a4103746a2114201145044020002014420042004200420042004200200e28020cg0b200920114103746a2011ad420286370300200920114103746a230041036aad42028637030820002014420042004200420042004200200e28020cg0b000b']
+kUpdM =: ['01017f200141086b21012001290300a7417c712108200820023703082008428580808080043703002000200141086b200242004200420042004200200141086b290300420288a7g0b']
+kStartPre =: ['01017f02401f400100000020002001200220032004200520062007']
+kStartPost =: ['0f0b000b03401038210010392101103a2102103b210802401f40010000002000200120024200420042004200420020081100000f0b000b0c000b000b']
+tHaltHex =: ['0020002001200242004200420042004200417f0f0b']
+tRtAp1Hex =: ['02017e017f2000200120022003200420052006200710052109210820092001200842004200420042004200417f0f0b']
+tRtApplyNHex =: ['02017e017f2000200120022003200420052006200710062109210820092001200842004200420042004200417f0f0b']
+tStukHex =: ['01017f41e80721090240034020084100480d012009450d01200941016b21092000200120022003200420052006200720081100002108210721062105210421032102210121000c000b0b2000200120022003200420052006200720080b']
+tLusPre =: ['01017f024002401f400100000020002001200220032004200520062007']
+tLusMid =: ['2108210721062105210421032102210121000c020b000b1038210010392101103a21024200210342002104420021054200210642002107103b21080b0240034020084100480d0102401f4001000000200020012002200320042005200620072008']
+tLusPost =: ['2108210721062105210421032102210121000c020b000b1038210010392101103a21024200210342002104420021054200210642002107103b21080c000b0b200220000b']
+kAp1sKPre =: ['002000200141086b2002200141086b2903004200420042004200']
+kAp1sKPost =: ['0b']
+kApnKPre =: ['01017f200141086b290300420288a72108200141086b21012001200841016a4103746b2002370300200020012008ad42004200420042004200']
+kApnKPost =: ['0b']
+kApnK2Pre =: ['01037f200141086b290300420288a72108200141086b20084103746b21092008210a02400340200a41004c0d012009200a4103746a2009200a41016b4103746a290300370300200a41016b210a0c000b0b2009200237030020002009200841016a4103746a2008ad42004200420042004200']
+kApnK2Post =: ['0b']
+
+truthBody =:
+  makeBody Nil (C.concat (Cons (wLG 0) (Cons (wI64 2) (Cons (Cons 131 (Cons 167 (Cons 4 (Cons 127 Nil)))) (Cons (wLG 0) (Cons (wCall (rtIdx ['rt_truth']))
+    (Cons (Cons 5 Nil) (Cons (wLG 0) (Cons (wI64 0) (Cons (Cons 82 (Cons 11 Nil)) Nil))))))))))
+
+ap1BodyT !tr !slowIdx =
+  let sz = C.concat (Cons (wLG 9) (Cons (wI64 36) (Cons (Cons 136 (Cons 167 Nil)) Nil))),
+      code = C.concat (Cons (wLG 2) (Cons (wI64 3) (Cons (Cons 131 Nil) (Cons (wI64 1) (Cons (Cons 81 (Cons 4 (Cons 64 Nil)))
+        (Cons (wPtr (wLG 2)) (Cons (wLS 8) (Cons (wLG 8) (Cons (wLd64 0) (Cons (wLS 9)
+        (Cons (wLG 9) (Cons (wI64 15) (Cons (Cons 131 Nil) (Cons (wI64 7) (Cons (Cons 81 (Cons 4 (Cons 64 Nil)))
+        (Cons (wLG 8) (Cons (wI32 8) (Cons (Cons 107 Nil) (Cons sz (Cons (wI32 3) (Cons (Cons 116 (Cons 106 Nil)) (Cons (wLd64 0) (Cons (Cons 167 Nil) (Cons (wLS 10)
+        (Cons sz (Cons (wI32 1) (Cons (Cons 107 Nil) (Cons (wLG 10) (Cons (wLd32 0) (Cons (Cons 70 (Cons 4 (Cons 64 Nil)))
+        (Cons (wLG 0) (Cons (wLG 1) (Cons (wLG 2) (Cons (wLG 3) (Cons (wZ64 4) (Cons (wLG 10) (Cons (wLd32 8) (Cons (wRCIT tr)
+        (Cons (Cons 11 (Cons 11 (Cons 11 Nil)))
+        (Cons (wLG 0) (Cons (wLG 1) (Cons (wLG 2) (Cons (wLG 3) (Cons (wZ64 4) (Cons (wRCallT tr slowIdx) Nil))))))))))))))))))))))))))))))))))))))))))))) in
+  makeBody (Cons (1, 127) (Cons (1, 126) (Cons (1, 127) Nil))) code
+
+// == Init Tail, CAFs, Lookup, ThunkTab, DynTab ==============================
+
+strictMaskW ps = strictMaskWLoop ps 0
+strictMaskWLoop Nil _ = 0
+strictMaskWLoop (Cons (A.Param _ !strict) r) !i =
+  let !bit = if (strict /\ i < 60) (pow2 i) 0 in
+  bit + strictMaskWLoop r (i + 1)
+
+st32I !o !k !v = C.concat (Cons (wGG 1) (Cons (wI32 v) (Cons (wSt32 (o + k)) Nil)))
+
+namesInit _ _ Nil _ _ ds acc = (C.concat (C.reverse acc), ds)
+namesInit !md !cps (Cons (L.ConInfo nm (L.AdtInfo !tid !idx _ _) _) r) !off !i ds acc =
+  let ds1 = dsAddStr ds nm,
+      a = if (md /\ tid >= 5)
+            (C.concat (Cons (wGG 1) (Cons (wGG (gTidbase cps)) (Cons (wI32 8) (Cons (Cons 116 Nil) (Cons (wI32 ((tid - 5) * 256 + idx)) (Cons (Cons 106 Nil) (Cons (wSt32 (off + 8 * i)) Nil))))))))
+            (C.concat (Cons (wGG 1) (Cons (wI32 (256 * tid + idx)) (Cons (wSt32 (off + 8 * i)) Nil)))),
+      b = C.concat (Cons (wGG 1) (Cons (wDptr (C.cmGetOr nm 0 (dsMapOf ds1))) (Cons (wSt32 (off + 8 * i + 4)) Nil))) in
+  namesInit md cps r off (i + 1) ds1 (Cons (C.append a b) acc)
+
+needsDesc f needT needA =
+  let nm = L.fnName f in C.cmHas nm needT \/ C.cmHas nm needA
+
+::LkEnt = LkEnt !lkNm !lkFnd !lkTid !lkIdx
+
+lookupInit !md !cps ctx needT needA fnd ds0 =
+  let fs = C.filter (\f -> boolNot (T.charsStartsWith ['__con_'] (L.fnName f) \/ T.charsStartsWith ['__extt_'] (L.fnName f)) /\ needsDesc f needT needA) (L.ctxFuncs ctx),
+      fEnts = C.map (\f -> LkEnt (L.shownUser (L.fnName f)) (C.cmGet (T.mangleIdent (L.fnName f)) fnd) 0 0) fs,
+      cEnts = C.map (\(L.ConInfo nm (L.AdtInfo tid idx ar _) _) ->
+                if (eqnum ar 0) (LkEnt nm C.None tid idx) (LkEnt nm (C.cmGet (T.mangleIdent (C.append ['__con_'] nm)) fnd) 0 0)) (L.ctxCons ctx),
+      ents = C.append fEnts cEnts,
+      ds1 = dsAlign ds0 4,
+      !lk = dsLenOf ds1,
+      ds2 = dsZeros ds1 (16 * C.length ents),
+      !(code, ds3) = lookupInitsLoop md cps ents lk 0 ds2 Nil,
+      call = if md
+               (C.concat (Cons (wGG (gModId cps)) (Cons (wDptr lk) (Cons (wI32 (C.length ents)) (Cons (wCall 63) Nil)))))
+               (C.concat (Cons (wDptr lk) (Cons (wI32 (C.length ents)) (Cons (wCall (rtIdx ['rt_set_lookup'])) Nil)))) in
+  (C.append code call, ds3)
+
+lookupInitsLoop _ _ Nil _ _ ds acc = (C.concat (C.reverse acc), ds)
+lookupInitsLoop !md !cps (Cons (LkEnt nm d !tid !idx) r) !lk !i ds acc =
+  let ds1 = dsAddStr ds nm,
+      !o = lk + 16 * i,
+      a = C.concat (Cons (wGG 1) (Cons (wDptr (C.cmGetOr nm 0 (dsMapOf ds1))) (Cons (wSt32 o) Nil))),
+      b = case d
+            (C.Some x -> C.concat (Cons (wGG 1) (Cons (wDptr x) (Cons (wSt32 (o + 4)) Nil))))
+            (C.None -> Nil),
+      tVal = if (md /\ boolNot (C.isSome d) /\ tid >= 5)
+               (C.concat (Cons (wGG 1) (Cons (wGG (gTidbase cps)) (Cons (wI32 (tid - 5)) (Cons (Cons 106 (wSt32 (o + 8))) Nil)))))
+               (st32I o 8 tid),
+      c = C.concat (Cons tVal (Cons (wGG 1) (Cons (wI32 idx) (Cons (wSt32 (o + 12)) Nil)))) in
+  lookupInitsLoop md cps r lk (i + 1) ds1 (Cons (C.concat (Cons a (Cons b (Cons c Nil)))) acc)
+
+thunkTabInit !md !cps fs needT fnd tabOf ds0 =
+  let ts = C.filter (\f -> C.cmHas (L.fnName f) needT) fs,
+      !n = C.foldl (\m f -> max2 m (C.cmGetOr (T.mangleIdent (L.fnName f)) 0 tabOf + 1)) 0 ts,
+      ds1 = dsAlign ds0 4,
+      !thk = dsLenOf ds1,
+      ds2 = dsZeros ds1 (4 * n),
+      st = C.concatMap (\f ->
+             let m = T.mangleIdent (L.fnName f) in
+             C.concat (Cons (wGG 1) (Cons (wDptr (C.cmGetOr m 0 fnd)) (Cons (wSt32 (thk + 4 * C.cmGetOr m 0 tabOf)) Nil)))) ts,
+      call = if md
+               (C.concat (Cons (wGG (gModId cps)) (Cons (wDptr thk) (Cons (wI32 n) (Cons (wCall 64) Nil)))))
+               (C.concat (Cons (wDptr thk) (Cons (wI32 n) (Cons (wCall (rtIdx ['rt_set_thunks'])) Nil)))) in
+  (C.append st call, ds2)
+
+::DynEnt = DynEnt !deNm !deTn !deFnd !deTid !deAux !deAr !deMask
+
+exttTarget (A.EApp g _) = g
+exttTarget (A.EVar g) = g
+exttTarget _ = Nil
+
+dynTabInit !md !cps ctx fnd ds0 =
+  let fEnts = C.map (\f ->
+                let nm = L.fnName f in
+                if (T.charsStartsWith ['__extt_'] nm)
+                  (DynEnt (L.shownUser (exttTarget (L.fnBody f))) C.None (C.cmGet (T.mangleIdent nm) fnd) 0 (0 - 1) (L.fnArity f) 0)
+                  (DynEnt (L.shownUser nm) C.None (C.cmGet (T.mangleIdent nm) fnd) 0 0 (L.fnArity f) (strictMaskW (L.fnParams f)))) (L.ctxFuncs ctx),
+      cEnts = C.map (\(L.ConInfo nm (L.AdtInfo tid idx ar _) tn) ->
+                DynEnt nm (C.Some tn) (if (ar > 0) (C.cmGet (T.mangleIdent (C.append ['__con_'] nm)) fnd) C.None) tid idx ar 0) (L.ctxCons ctx),
+      ents = C.append fEnts cEnts,
+      ds1 = dsAlign ds0 4,
+      !dy = dsLenOf ds1,
+      ds2 = dsZeros ds1 (32 * C.length ents),
+      !(code, ds3) = dynInitsLoop md cps ents dy 0 ds2 Nil,
+      call = if md
+               (C.concat (Cons (wGG (gModId cps)) (Cons (wDptr dy) (Cons (wI32 (C.length ents)) (Cons (wCall 65) Nil)))))
+               (C.concat (Cons (wDptr dy) (Cons (wI32 (C.length ents)) (Cons (wCall (rtIdx ['rt_set_dyn'])) Nil)))) in
+  (C.append code call, ds3)
+
+dynInitsLoop _ _ Nil _ _ ds acc = (C.concat (C.reverse acc), ds)
+dynInitsLoop !md !cps (Cons (DynEnt nm tn d !tid !aux !ar !mk) r) !dy !i ds acc =
+  let ds1 = dsAddStrOpt (dsAddStr ds nm) tn,
+      !o = dy + 32 * i,
+      a = C.concat (Cons (wGG 1) (Cons (wDptr (C.cmGetOr nm 0 (dsMapOf ds1))) (Cons (wSt32 o) Nil))),
+      b = case tn
+            (C.Some t -> C.concat (Cons (wGG 1) (Cons (wDptr (C.cmGetOr t 0 (dsMapOf ds1))) (Cons (wSt32 (o + 4)) Nil))))
+            (C.None -> Nil),
+      c = case d
+            (C.Some x -> C.concat (Cons (wGG 1) (Cons (wDptr x) (Cons (wSt32 (o + 8)) Nil))))
+            (C.None -> Nil),
+      tVal = if (md /\ C.isSome tn /\ tid >= 5)
+               (C.concat (Cons (wGG 1) (Cons (wGG (gTidbase cps)) (Cons (wI32 (tid - 5)) (Cons (Cons 106 (wSt32 (o + 12))) Nil)))))
+               (st32I o 12 tid),
+      e = C.concat (Cons tVal (Cons (st32I o 16 aux) (Cons (st32I o 20 ar) (Cons (wGG 1) (Cons (wI64 mk) (Cons (wSt64 (o + 24)) Nil)))))) in
+  dynInitsLoop md cps r dy (i + 1) ds1 (Cons (C.concat (Cons a (Cons b (Cons c (Cons e Nil))))) acc)
+
+conInitsW _ _ Nil _ = Nil
+conInitsW !md !cps (Cons (L.ConInfo _ (L.AdtInfo !tid !idx _ _) _) r) !k =
+  let val = if (md /\ tid >= 5)
+              (C.concat (Cons (wI64 (admWord 11 (tid - 5) idx 1)) (Cons (wGG (gTidbase cps)) (Cons (Cons 173 Nil) (Cons (wI64 12) (Cons (Cons 134 (Cons 124 Nil)) Nil))))))
+              (wI64 (admWord 11 tid idx 1)) in
+  C.append (C.concat (Cons (wGG 3) (Cons val (Cons (wSt64 (8 * k)) Nil)))) (conInitsW md cps r (k + 1))
+
+initTailM !md !cps ctx needT needA fnd tabOf ds0 =
+  let cons = L.ctxCons ctx,
+      ds1 = dsAlign ds0 4,
+      !namesOff = dsLenOf ds1,
+      ds2 = dsZeros ds1 (8 * C.length cons),
+      !(ncode, ds3) = namesInit md cps cons namesOff 0 ds2 Nil,
+      c1 = C.append ncode (if md
+             (C.concat (Cons (wGG (gModId cps)) (Cons (wDptr namesOff) (Cons (wI32 (C.length cons)) (Cons (wCall 62) Nil)))))
+             (C.concat (Cons (wDptr namesOff) (Cons (wI32 (C.length cons)) (Cons (wCall (rtIdx ['rt_set_names'])) Nil))))),
+      !(lcode, ds4) = if (L.ctxUsesLookup ctx) (lookupInit md cps ctx needT needA fnd ds3) (Nil, ds3),
+      !(tcode, ds5) = thunkTabInit md cps (L.ctxFuncs ctx) needT fnd tabOf ds4,
+      !(dcode, ds6) = if (L.ctxUsesDyn ctx) (dynTabInit md cps ctx fnd ds5) (Nil, ds5),
+      c3 = conInitsW md cps (L.ctxNullaryCons ctx) 0,
+      c4 = if md Nil (C.append (wGG 0) (wCall (rtIdx ['rt_set_start']))) in
+  (C.concat (Cons c1 (Cons lcode (Cons tcode (Cons dcode (Cons c3 (Cons c4 Nil)))))), ds6)
+
+cafInitW !md !cps fnd tabOf f =
+  let nm = T.mangleIdent (L.fnName f),
+      !tidx = C.cmGetOr nm 0 tabOf,
+      !adm = admWord 3 (tidx % 65536) (tidx / 65536) 2,
+      tbaseAdd = if md (C.append (wGG (gTbaseShl12 cps)) (Cons 124 Nil)) Nil in
+  C.concat (Cons (wGG 5) (Cons (wLG 0) (Cons (wI32 1) (Cons (Cons 114 (Cons 173 Nil)) (Cons (wSt64 (8 * L.fnCafIdx f))
+    (Cons (wLG 0) (Cons (wI64 adm) (Cons tbaseAdd (Cons (wSt64 0)
+    (Cons (wLG 0) (Cons (wDptr (C.cmGetOr nm 0 fnd)) (Cons (Cons 173 Nil) (Cons (wSt64 8)
+    (Cons (wLG 0) (Cons (wI32 16) (Cons (Cons 106 Nil) (Cons (wLS 0) Nil)))))))))))))))))
+
+initCafsBody !cps ctx fnd tabOf =
+  let cafs = L.ctxCafs ctx,
+      !n = C.length cafs,
+      chk = if (eqnum n 0) Nil
+              (C.concat (Cons (wLG 0) (Cons (wI32 (16 * n)) (Cons (Cons 106 Nil) (Cons (wGG 2) (Cons (wLd32 0) (Cons (Cons 75 (Cons 4 (Cons 64 Nil)))
+                (Cons (wLG 1) (Cons (wLG 0) (Cons (wCall (rtIdx ['rt_gc'])) (Cons (wLS 0) (Cons (Cons 11 Nil) Nil)))))))))))),
+      inits = C.concatMap (cafInitW True cps fnd tabOf) cafs,
+      ret = C.append (wLG 0) (Cons 15 Nil) in
+  makeBody Nil (C.concat (Cons chk (Cons inits (Cons ret Nil))))
+
+startBodyMk !md ctx fidx fnd tabOf =
+  let en = L.ctxEntryName ctx,
+      code = if md
+               (case (L.ctxFunc ctx en)
+                 (C.Some sf -> C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (wZ64 6) (Cons (wRCallT False (C.cmGetOr (L.fnCName sf) 0 fidx)) Nil)))))
+                 (C.None -> Cons 0 Nil))
+               (let sf = case (L.ctxFunc ctx en) (C.Some x -> x) (C.None -> wError ['missing entry function']),
+                    !si = C.cmGetOr (L.fnCName sf) 0 fidx in
+                C.concat (C.append (C.map (cafInitW False False fnd tabOf) (L.ctxCafs ctx))
+                  (Cons (C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (wZ64 6) (Cons (wRCallT False si) Nil))))) Nil))) in
+  makeBody (Cons (1, 126) (Cons (1, 127) Nil)) code
+
+// == JSON Metadata Formatting ================================================
+
+jsonStr cs = Cons 34 (C.append (jsonEsc cs) (Cons 34 Nil))
+jsonEsc Nil = Nil
+jsonEsc (Cons c r) =
+  if (eqnum c 34 \/ eqnum c 92) (Cons 92 (Cons c (jsonEsc r)))
+    (if (eqnum c 10) (Cons 92 (Cons 110 (jsonEsc r)))
+      (if (eqnum c 13) (Cons 92 (Cons 114 (jsonEsc r)))
+        (if (eqnum c 9) (Cons 92 (Cons 116 (jsonEsc r)))
+          (Cons c (jsonEsc r)))))
+
+jsonJoin _ Nil = Nil
+jsonJoin _ (Cons x Nil) = x
+jsonJoin sep (Cons x r) = C.append x (C.append sep (jsonJoin sep r))
+
+jsonKV (k, !v) = C.append (jsonStr k) (C.append [': '] (T.intToChars v))
+jsonObj ps = C.append ['{'] (C.append (jsonJoin [', '] (C.map jsonKV ps)) ['}'])
+jsonStrArr xs = C.append ['['] (C.append (jsonJoin [', '] (C.map jsonStr xs)) [']'])
+
+boolJson b = if b ['true'] ['false']
+
+modMetaJson !tbl !dat !ncon !ncaf !ntid !cps exps dsps dyns !tr =
+  let p1 = C.append ['{"table": '] (C.append (T.intToChars tbl) (C.append [', "data": '] (T.intToChars dat))),
+      p2 = C.append [', "ncon": '] (C.append (T.intToChars ncon) (C.append [', "ncaf": '] (T.intToChars ncaf))),
+      p3 = C.append [', "ntid": '] (C.append (T.intToChars ntid) (C.append [', "mod": true, "cps": '] (C.append (boolJson cps) [', "exports": ']))),
+      p4 = C.append (jsonObj exps) (C.append [', "dispatch": '] (C.append (jsonObj dsps) (C.append [', "dynImports": '] (jsonStrArr dyns)))),
+      p5 = if tr [', "tramp": "central"}'] ['}'] in
+  T.charsToStr (C.concat (Cons p1 (Cons p2 (Cons p3 (Cons p4 (Cons p5 Nil))))))
+
+simpleMetaJson !tbl !dat =
+  T.charsToStr (C.append ['{"table": '] (C.append (T.intToChars tbl) (C.append [', "data": '] (C.append (T.intToChars dat) ['}']))))
+
+// == Shared Index & Module Export Helpers ====================================
+
+isModExport f =
+  let nm = L.fnName f,
+      !skip = T.charsStartsWith ['__con_'] nm \/ T.charsStartsWith ['__extt_'] nm in
+  if skip False (L.fnArity f <= 6)
+
+fndMapOf Nil _ m = m
+fndMapOf (Cons f r) !i m = fndMapOf r (i + 1) (C.cmPut (T.mangleIdent (L.fnName f)) (24 * i) m)
+
+helperIdxMk !startI m =
+  C.cmPut ['$mkstr'] (startI + 9) (C.cmPut ['$strat'] (startI + 8) (C.cmPut ['$strlen'] (startI + 7)
+  (C.cmPut ['$cmp'] (startI + 6) (C.cmPut ['$eq'] (startI + 5) m))))
+
+::IxMk = IxMk !imF !imT !imFi !imTi !imTab
+
+mkTabSlots !j !rem acc = if (rem <= 0) acc (mkTabSlots (j + 1) (rem - 1) (Cons j acc))
+
+indexMk Nil _ _ ix = ix
+indexMk (Cons f r) needT needA (IxMk fm tm !fi !ti tab) =
+  let nm = L.fnName f,
+      !nt = C.cmHas nm needT,
+      !na = C.cmHas nm needA,
+      !kt = (if nt 1 0) + (if na 2 0),
+      !k = 1 + kt,
+      tm2 = if (kt > 0) (C.cmPut (T.mangleIdent nm) ti tm) tm,
+      tab2 = mkTabSlots (fi + 1) kt tab in
+  indexMk r needT needA (IxMk (C.cmPut (L.fnCName f) fi fm) tm2 (fi + k) (ti + kt) tab2)
+
+modExpSlotsMk Nil _ exAcc dspAcc tabAcc _ = (C.reverse exAcc, C.reverse dspAcc, C.reverse tabAcc)
+modExpSlotsMk (Cons f r) !slot exAcc dspAcc tabAcc !funcIdx =
+  let nm = L.shownUser (L.fnName f) in
+  modExpSlotsMk r (slot + 2) (Cons (nm, slot) exAcc) (Cons (nm, slot + 1) dspAcc)
+    (Cons (funcIdx + 1) (Cons funcIdx tabAcc)) (funcIdx + 2)
+
+modDirectWrapPair dynMap fidx f =
+  let body = if (L.fnIsCaf f)
+               (let w = entryWX True False C.cmEmpty False (Cons ['v_'] Nil) C.cmEmpty C.cmEmpty f C.cmEmpty,
+                    code = C.concat (Cons (wGG 5) (Cons (wLd64 (8 * L.fnCafIdx f)) (Cons (wLS 8)
+                             (Cons (evalkW w ['v_'] 0 Nil Nil) (Cons (wLG 8) (Cons (wLG 0) (Cons (Cons 15 Nil) Nil))))))) in
+                makeBody (Cons (2, 126) (Cons (1, 127) Nil)) code)
+               (let !ar = L.fnArity f,
+                    args = eArgs 0 ar,
+                    w = entryWX True False dynMap False args fidx C.cmEmpty f C.cmEmpty,
+                    setArgs = setEntryArgs w args 0,
+                    ops = argOpds args,
+                    !fi = C.cmGetOr (L.fnCName f) 0 fidx,
+                    code = C.concat (Cons setArgs (Cons (entryBodyMk w f args) (Cons (callPreW w ops 0) (Cons (callArgsW w ops 0) (Cons (wRCallT False fi) Nil))))) in
+                makeBody (entryRuns ar) code) in
+  Cons body (Cons body Nil)
+
+setEntryArgs _ Nil _ = Nil
+setEntryArgs w (Cons a r) !i =
+  C.append (wLG (2 + i)) (C.append (wLS (wLoc w a)) (setEntryArgs w r (i + 1)))
+
+// == Complete mk Compiler ====================================================
+
+imF (IxMk f _ _ _ _) = f
+imT (IxMk _ t _ _ _) = t
+imFi (IxMk _ _ i _ _) = i
+imTab (IxMk _ _ _ _ b) = b
+
+emitWasmMk !md lp =
+  let ctx = L.lpCtx lp,
+      fs = L.ctxFuncs ctx,
+      lfs = L.lpFuncs lp,
+      kinds = L.lpKinds lp,
+      dynSyms = if md (C.foldl (\acc lf -> C.foldl (\a d -> if (C.elemBy T.charsEq d a) a (Cons d a)) acc (L.lfDyns lf)) Nil lfs) Nil,
+      dynSymsOrd = C.reverse dynSyms,
+      dynMap = if md (dynGlobalIdx False dynSymsOrd 0 C.cmEmpty) C.cmEmpty,
+      needT = if md (C.cmSetAll (C.map L.fnName fs) C.cmEmpty) (L.lpNeedT lp),
+      needA = if md (C.cmSetAll (C.map L.fnName (C.filter (\f -> L.fnArity f > 0) fs)) C.cmEmpty) (L.lpNeedA lp),
+      nfs = C.filter (\f -> needsDesc f needT needA) fs,
+      fnd = fndMapOf nfs 0 C.cmEmpty,
+      !nImp = if md nImportsMod nImportsBase,
+      ixMk = indexMk fs needT needA (IxMk C.cmEmpty C.cmEmpty nImp 1 Nil),
+      fmRaw = imF ixMk,
+      tabOf = imT ixMk,
+      !fiEnd = imFi ixMk,
+      tabRev = imTab ixMk,
+      expFs = if md (C.filter isModExport fs) Nil,
+      !nExpF = 2 * C.length expFs,
+      !nDef = fiEnd - nImp + nExpF,
+      !startI = nImp + nDef,
+      fidx = helperIdxMk startI (C.cmPut ['$apply_n'] (startI + 4) (C.cmPut ['$ap1_slow'] (startI + 3) (C.cmPut ['$truth'] (startI + 2) (C.cmPut ['$ap1'] (startI + 1) fmRaw)))),
+      baseTab = C.reverse tabRev,
+      !(expPairs, dspPairs, expTab) = modExpSlotsMk expFs (1 + C.length baseTab) Nil Nil Nil fiEnd,
+      table = Cons startI (C.append baseTab expTab),
+      ds0 = dsZeros (DataSeg Nil 0 C.cmEmpty) (24 * C.length nfs),
+      wfRes = C.foldl (emitFuncMk md dynMap kinds needT needA fidx fnd tabOf) (WasmFold Nil Nil ds0) lfs,
+      fbRev = wfBodies wfRes,
+      iniRev = wfInits wfRes,
+      ds1 = wfDs wfRes,
+      fbodies = C.append (C.reverse fbRev) (if md (C.concatMap (modDirectWrapPair dynMap fidx) expFs) Nil),
+      finit = C.concat (C.reverse iniRev),
+      !(itCode, ds2) = initTailM md False ctx needT needA fnd tabOf ds1,
+      initBody = makeBody Nil (C.append finit itCode),
+      initCafs = initCafsBody False ctx fnd tabOf,
+      startBody = startBodyMk md ctx fidx fnd tabOf,
+      ap1SlowB = decodeHex (if md ap1SlowHexM ap1SlowHex),
+      applyNB = decodeHex (if md applyNHexM applyNHex),
+      eqB = decodeHex eqHex,
+      cmpB = decodeHex cmpHex,
+      strlenB = decodeHex strlenHex,
+      stratB = decodeHex stratHex,
+      mkstrB = decodeHex mkstrHex,
+      tailBodies = Cons startBody (Cons (ap1BodyT False (startI + 3)) (Cons truthBody (Cons ap1SlowB (Cons applyNB
+                     (Cons eqB (Cons cmpB (Cons strlenB (Cons stratB (Cons mkstrB (if md (Cons initBody (Cons initCafs Nil)) (Cons initBody Nil))))))))))),
+      bodies = C.append fbodies tailBodies,
+      !nFuncs = nDef + (if md 12 11),
+      funcSec = C.append (uLeb nFuncs) (C.append (wRep (nDef + 2) 0)
+                  (Cons 5 (Cons 0 (Cons 0 (Cons 4 (Cons 3 (Cons 11 (Cons 2 (Cons 6 (if md (Cons 22 (Cons 1 Nil)) (Cons 22 Nil))))))))))),
+      exportSec = if md
+                    (C.append (uLeb 2) (C.append (C.append (wName ['init']) (Cons 0 (uLeb (startI + 10)))) (C.append (wName ['init_cafs']) (Cons 0 (uLeb (startI + 11))))))
+                    (C.append (uLeb 1) (C.append (wName ['init']) (Cons 0 (uLeb (startI + 10))))),
+      elemSec = C.concat (Cons (Cons 1 (Cons 0 (Cons 35 (Cons 0 (Cons 11 Nil))))) (Cons (uLeb (C.length table)) (Cons (C.concatMap uLeb table) Nil))),
+      dbytes = dsBytes ds2,
+      dataSec = C.concat (Cons (Cons 1 (Cons 0 (Cons 35 (Cons 1 (Cons 11 Nil))))) (Cons (uLeb (C.length dbytes)) (Cons dbytes Nil))),
+      !codeLen = lenSum bodies 0 + C.length (uLeb nFuncs),
+      head = C.concat (Cons (Cons 0 (Cons 97 (Cons 115 (Cons 109 (Cons 1 (Cons 0 (Cons 0 (Cons 0 Nil))))))))
+               (Cons (wSec 1 (wTypeSec md False)) (Cons (wSec 2 (wImportSec md False False dynSymsOrd)) (Cons (wSec 3 funcSec)
+               (Cons (wSec 7 exportSec) (Cons (wSec 9 elemSec) (Cons (Cons 10 (uLeb codeLen)) (Cons (uLeb nFuncs) Nil)))))))),
+      pieces = Cons head (C.append bodies (Cons (wSec 11 dataSec) Nil)),
+      meta = if md
+               (modMetaJson (C.length table) (C.length dbytes) (C.length (L.ctxNullaryCons ctx)) (C.length (L.ctxCafs ctx)) (L.ctxNtid ctx) False expPairs dspPairs dynSymsOrd False)
+               (simpleMetaJson (C.length table) (C.length dbytes)) in
+  WasmOut (packBytes pieces) (C.length table) (C.length dbytes) meta
+
+// == Continuation-Passing Style (mt) & Safari Trampoline =====================
+
+::KItem = KiStm !stm | KiUpd !fc !vs | KiEv !dst !liveList | KiTryEnd !tn !tv
+
+kLiveNames ls af =
+  let vs = C.filter (\o -> L.opIsVar o /\ C.cmHas (L.opName o) ls) (C.imVals af) in
+  sortNames (C.map L.opName vs)
+
+kLiveCount ls af = kLiveCountLoop ls af
+kLiveCountLoop _ C.ImEmpty = 0
+kLiveCountLoop ls (C.ImNode h z o) =
+  let !hc = case h (C.Some o2 -> if (L.opIsVar o2 /\ C.cmHas (L.opName o2) ls) 1 0) (C.None -> 0) in
+  hc + kLiveCountLoop ls z + kLiveCountLoop ls o
+
+kName base !k = C.append base (C.append ['_k'] (T.intToChars k))
+
+::KNameEnt = KNameEnt !knNm !knMem
+
+knNm (KNameEnt n _) = n
+knMem (KNameEnt _ m) = m
+
+planItems _ _ Nil !k acc = (k, acc)
+planItems base ls (Cons it r) !k acc =
+  case it
+    (KiStm s -> planStm base ls s r k acc)
+    (KiUpd _ _ -> planItems base ls r k acc)
+    (KiEv _ l -> planMake base ls (C.length l) r k acc)
+    (KiTryEnd _ _ -> planItems base ls r k acc)
+
+planStm base ls (L.LsEval _ _ _ af) r !k acc = planMake base ls (kLiveCount ls af) r k acc
+planStm base ls (L.LsCall _ _ _ _ af) r !k acc = planMake base ls (kLiveCount ls af) r k acc
+planStm base ls (L.LsDynCall _ _ _ _ af) r !k acc = planMake base ls (kLiveCount ls af) r k acc
+planStm base ls (L.LsApply _ _ _ _ af) r !k acc = planMake base ls (kLiveCount ls af) r k acc
+planStm base ls (L.LsIf _ _ t e) r !k acc =
+  let !(k1, a1) = planItems base ls (C.map KiStm t) k acc,
+      !(k2, a2) = planItems base ls (C.map KiStm e) k1 a1 in
+  planItems base ls r k2 a2
+planStm base ls (L.LsSwitch _ alts) r !k acc =
+  let !(k1, a1) = C.foldl (\(kk, aa) (L.LowAlt _ _ b) -> planItems base ls (C.map KiStm b) kk aa) (k, acc) alts in
+  planItems base ls r k1 a1
+planStm base ls (L.LsTry _ b v h _ _ _) r !k acc =
+  let nm = C.append (kName base (k + 1)) ['m'],
+      !(k1, a1) = planItems base ls (C.map KiStm h) (k + 1) acc,
+      !(k2, a2) = planItems base ls (C.append (C.map KiStm b) (Cons (KiTryEnd 0 v) Nil)) k1 (Cons (KNameEnt nm True) a1) in
+  planItems base ls r k2 a2
+planStm base ls _ r !k acc = planItems base ls r k acc
+
+planMake base ls !n r !k acc =
+  let nm = kName base (k + 1),
+      !(k1, a1) = planItems base ls r (k + 1) acc,
+      a2 = if (n <= 5)
+             (Cons (KNameEnt (C.append nm ['m']) True) (Cons (KNameEnt (C.append nm ['r']) False) a1))
+             (Cons (KNameEnt (C.append nm ['m']) True) a1) in
+  (k1, a2)
+
+planKNames base ls items =
+  let !(_, acc) = planItems base ls items 0 Nil in
+  C.reverse acc
+
+kParams =: T.charsSplit 32 ['kv k1 k2 k3 k4 k5']
+kRuns0 =: Cons (1, 126) (Cons (1, 127) Nil)
+
+kCell !t = C.concat (Cons (wGG 0) (Cons (wI32 t) (Cons (Cons 106 (Cons 173 Nil)) (Cons (wI64 2) (Cons (Cons 134 Nil) Nil)))))
+
+kRetT !tr vBytes =
+  C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 107 Nil) (Cons vBytes (Cons (wZ64 5)
+    (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 107 Nil) (Cons (wLd64 0) (Cons (wI64 2) (Cons (Cons 136 (Cons 167 (wRCIT tr))) Nil))))))))))))
+
+kRetW w vBytes = kRetT (wxTr w) vBytes
+
+kCheck =: C.concat (Cons (wLG 1) (Cons (wGG 6) (Cons (wLd32 0) (Cons (Cons 75 (Cons 4 (Cons 64 Nil)))
+  (Cons (wLG 1) (Cons (wCall 60) (Cons (wLS 1) (Cons (Cons 11 Nil) Nil))))))))
+
+::KCtx = KCtx !kcBase !kcLs !kcW !kcCur !kcTab !kcRuns
+
+kcBase (KCtx b _ _ _ _ _) = b
+kcLs (KCtx _ l _ _ _ _) = l
+kcW (KCtx _ _ w _ _ _) = w
+kcCur (KCtx _ _ _ c _ _) = c
+kcTab (KCtx _ _ _ _ t _) = t
+kcRuns (KCtx _ _ _ _ _ r) = r
+
+kCellN kc nm = kCell (C.cmGetOr nm 0 (kcTab kc))
+
+kFrame kc w l kname =
+  C.append kCheck (C.append (svNames w l 0) (C.concat (Cons (wLG 1) (Cons (kCellN kc kname) (Cons (wSt64 (8 * C.length l)) Nil)))))
+
+emC _ !kCnt pend _ _ _ Nil acc = (acc, kCnt, pend)
+emC kc !kCnt pend w !inC !d (Cons it r) acc =
+  case it
+    (KiStm s -> emCS kc kCnt pend w inC d s r acc)
+    (KiUpd fc vs ->
+      let code = C.concat (Cons (wLG 1) (Cons (kCell 5) (Cons (wSt64 0) (Cons (callPreW w vs 1) (Cons (callArgsW w vs 1) (Cons (wRCallT (wxTr w) (wFuncIdx w fc)) Nil)))))) in
+      emC kc kCnt pend w inC d r (Cons code acc))
+    (KiEv dst l -> kSplitEval kc kCnt pend w dst (wLG (wLoc w dst)) l r acc)
+    (KiTryEnd n v ->
+      let popSp = if (n > 0) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * n)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil))))) Nil,
+          code = C.concat (Cons (wCall 54) (Cons popSp (Cons (kRetW w (opToWasm w v)) Nil))) in
+      emC kc kCnt pend w inC d r (Cons code acc))
+
+emCS kc !kCnt pend w !inC !d s r acc =
+  case s
+    (L.LsEval dst src _ af ->
+      kSplitEval kc kCnt pend w (L.opName dst) (opToWasm w src) (kLiveNames (kcLs kc) af) r acc)
+    (L.LsCall dst fc vs _ af ->
+      kSplitCall kc kCnt pend w (L.opName dst) fc vs (kLiveNames (kcLs kc) af) r acc)
+    (L.LsDynCall dst nm vs _ af ->
+      kSplitDynCall kc kCnt pend w (L.opName dst) nm vs (kLiveNames (kcLs kc) af) r acc)
+    (L.LsApply dst f vs _ af ->
+      kSplitApply kc kCnt pend w (L.opName dst) f vs (kLiveNames (kcLs kc) af) r acc)
+    (L.LsIf cond _ thn els ->
+      let a1 = Cons (C.append (condToWasmI32 w cond) (Cons 4 (Cons 64 Nil))) acc,
+          !(a2, k2, p2) = emC kc kCnt pend w inC (d + 1) (C.map KiStm thn) a1 in
+      if (C.isNil els)
+        (emC kc k2 p2 w inC d r (Cons (Cons 11 Nil) a2))
+        (let !(a3, k3, p3) = emC kc k2 p2 w inC (d + 1) (C.map KiStm els) (Cons (Cons 5 Nil) a2) in
+         emC kc k3 p3 w inC d r (Cons (Cons 11 Nil) a3)))
+    (L.LsSwitch sc alts ->
+      let aux = C.concat (Cons (wPtr (opToWasm w sc)) (Cons (wLd64 0) (Cons (wI64 28) (Cons (Cons 136 Nil) (Cons (wI64 255) (Cons (Cons 131 (Cons 167 Nil)) Nil)))))),
+          !(a2, k2, p2) = emKAlts kc kCnt pend w inC d aux alts 0 acc in
+      emC kc k2 p2 w inC d r a2)
+    (L.LsTry nr b v h pl _ hs ->
+      kSplitTry kc kCnt pend w inC d nr b v h (L.opName pl) (kLiveNames (kcLs kc) hs) acc)
+    (L.LsRet v -> emC kc kCnt pend w inC d r (Cons (kRetW w (opToWasm w v)) acc))
+    (L.LsGoto vs ->
+      if inC
+        (let code = C.concat (Cons (callPreW w vs 0) (Cons (callArgsW w vs 0) (Cons (wRCallT (wxTr w) (wFuncIdx w (kcCur kc))) Nil))) in
+         emC kc kCnt pend w inC d r (Cons code acc))
+        (emC kc kCnt pend w inC d r (emStmW w d s acc)))
+    (_ -> emC kc kCnt pend w inC d r (emStmW w d s acc))
+
+emKAlts _ !kCnt pend _ _ _ _ Nil !j acc = (wEnds j acc, kCnt, pend)
+emKAlts kc !kCnt pend w !inC !d aux (Cons (L.LowAlt !i _ b) rr) !j acc =
+  if (C.isNil rr)
+    (let !(a2, k2, p2) = emC kc kCnt pend w inC (d + j) (C.map KiStm b) acc in
+     (wEnds j a2, k2, p2))
+    (let tst = C.concat (Cons aux (Cons (wI32 i) (Cons (Cons 70 (Cons 4 (Cons 64 Nil))) Nil))),
+         !(a2, k2, p2) = emC kc kCnt pend w inC (d + j + 1) (C.map KiStm b) (Cons tst acc) in
+     emKAlts kc k2 p2 w inC d aux rr (j + 1) (Cons (Cons 5 Nil) a2))
+
+kSplitTry kc !kCnt pend w !inC !d !nr b v h plNm l acc =
+  let !n = C.length l,
+      !k1 = kCnt + 1,
+      nm = C.append (kName (kcBase kc) k1) ['m'],
+      tidxRaw = C.concat (Cons (wGG 0) (Cons (wI32 (C.cmGetOr nm 0 (kcTab kc))) (Cons (Cons 106 Nil) Nil))),
+      code = C.concat (Cons kCheck (Cons (svNames w l 0) (Cons (wI32 nr) (Cons (spAddr n) (Cons tidxRaw (Cons (wCall 53) (Cons (Cons 26 Nil)
+               (Cons (if (n > 0) (C.append (spAddr n) (wLS 1)) Nil) Nil)))))))),
+      wc = kcW kc,
+      init = C.concat (Cons (wLG 2) (Cons (wLS (wLoc wc plNm)) (Cons (kLoadsL wc l 0 n)
+               (Cons (if (n > 0) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * n)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil))))) Nil) Nil)))),
+      !(a2, k2, p2) = emC kc k1 pend wc True 0 (C.map KiStm h) (Cons init Nil),
+      pend2 = Cons (makeBody (kcRuns kc) (C.concat (C.reverse (Cons (Cons 0 Nil) a2)))) p2 in
+  emC kc k2 pend2 w inC d (C.append (C.map KiStm b) (Cons (KiTryEnd n v) Nil)) (Cons code acc)
+
+kSplitCall kc !kCnt pend w dstNm fc vals l r acc =
+  let !n = C.length l,
+      mem = C.append (kName (kcBase kc) (kCnt + 1)) ['m'],
+      code = C.concat (Cons (kFrame kc w l mem) (Cons (callPreW w vals (n + 1)) (Cons (callArgsW w vals (n + 1)) (Cons (wRCallT (wxTr w) (wFuncIdx w fc)) Nil)))),
+      !(k2, p2) = kMake kc kCnt pend dstNm l r in
+  (Cons code acc, k2, p2)
+
+kSplitDynCall kc !kCnt pend w dstNm nm vals l r acc =
+  let !n = C.length l,
+      mem = C.append (kName (kcBase kc) (kCnt + 1)) ['m'],
+      code = C.concat (Cons (kFrame kc w l mem) (Cons (callPreW w vals (n + 1)) (Cons (callArgsW w vals (n + 1)) (Cons (wGG (wDynG w nm)) (Cons (wRCIT (wxTr w)) Nil))))),
+      !(k2, p2) = kMake kc kCnt pend dstNm l r in
+  (Cons code acc, k2, p2)
+
+kSplitApply kc !kCnt pend w dstNm f vals l r acc =
+  let !n = C.length l, !k = n + 1, !m = C.length vals,
+      mem = C.append (kName (kcBase kc) (kCnt + 1)) ['m'],
+      call = if (eqnum m 1)
+               (C.concat (Cons (wLG 0) (Cons (spAddr k) (Cons (opToWasm w f) (Cons (opToWasm w (case vals (Cons x _ -> x) (_ -> L.OpZero))) (Cons (wZ64 4) (Cons (wRCallT (wxTr w) (wFuncIdx w ['$ap1'])) Nil)))))))
+               (C.concat (Cons (storesFromOp w (Cons f vals) k) (Cons (wLG 0) (Cons (spAddr (k + m + 1)) (Cons (wI64 m) (Cons (wZ64 5) (Cons (wRCallT (wxTr w) (wFuncIdx w ['$apply_n'])) Nil))))))),
+      code = C.append (kFrame kc w l mem) call,
+      !(k2, p2) = kMake kc kCnt pend dstNm l r in
+  (Cons code acc, k2, p2)
+
+kIsTagAdm !adm !t =
+  C.concat (Cons (wLG adm) (Cons (wI64 15) (Cons (Cons 131 Nil) (Cons (wI64 t) (Cons (Cons 81 (Cons 4 (Cons 64 Nil))) Nil)))))
+
+kSplitEval kc !kCnt pend w vNm srcCode l r acc =
+  let !n = C.length l,
+      nm = kName (kcBase kc) (kCnt + 1),
+      mem = C.append nm ['m'], reg = C.append nm ['r'],
+      !lv = wLoc w vNm, !adm = wLoc w ['adm_'],
+      p = wPtr (wLG lv),
+      head = C.concat (Cons srcCode (Cons (wLS lv) (Cons (wLG lv) (Cons (wI64 3) (Cons (Cons 131 Nil) (Cons (wI64 1) (Cons (Cons 81 (Cons 4 (Cons 64 Nil)))
+        (Cons p (Cons (wLd64 0) (Cons (wLS adm)
+        (Cons (kIsTagAdm adm 3) (Cons (kFrame kc w l mem) (Cons (wLG 0) (Cons (spAddr (n + 1)) (Cons (wLG lv) (Cons (wZ64 5) (Cons (thunkIdxMod (wxMod w) adm) (Cons (C.append (wRCIT (wxTr w)) (Cons 11 Nil))
+        (Cons (kIsTagAdm adm 5) (Cons p (Cons (wLd64 8) (Cons (wLS lv) (Cons (Cons 11 (Cons 11 Nil)) Nil))))))))))))))))))))))),
+      tl = if (n <= 5)
+             (C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (wLG lv) (Cons (C.concatMap (\x -> wLG (wLoc w x)) l) (Cons (wZ64 (5 - n)) (Cons (wRCallT (wxTr w) (wFuncIdx w reg)) Nil)))))))
+             (C.concat (Cons (svNames w l 0) (Cons (wLG 0) (Cons (spAddr n) (Cons (wLG lv) (Cons (wZ64 5) (Cons (wRCallT (wxTr w) (wFuncIdx w mem)) Nil))))))),
+      !(k2, p2) = kMake kc kCnt pend vNm l r in
+  (Cons (C.append head tl) acc, k2, p2)
+
+kMake kc !kCnt pend dstNm l rest =
+  let !k1 = kCnt + 1,
+      !n = C.length l, wc = kcW kc,
+      nm = kName (kcBase kc) k1,
+      regN = C.append nm ['r'],
+      first = C.append (wLG 2) (wLS (wLoc wc dstNm)) in
+  if (n <= 5)
+    (let !(a2, k2, p2) = emC kc k1 pend wc True 0 rest (Cons (C.append first (kSetRegs wc l 3)) Nil),
+         regBody = makeBody (kcRuns kc) (C.concat (C.reverse (Cons (Cons 0 Nil) a2))),
+         memBody = makeBody kRuns0 (kMemCode (wxTr wc) n (wFuncIdx wc regN)) in
+     (k2, Cons memBody (Cons regBody p2)))
+    (let init = C.concat (Cons first (Cons (kLoadsL wc l 0 n) (Cons (C.concat (Cons (wLG 1) (Cons (wI32 (8 * n)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil))))) Nil))),
+         !(a2, k2, p2) = emC kc k1 pend wc True 0 rest (Cons init Nil) in
+     (k2, Cons (makeBody (kcRuns kc) (C.concat (C.reverse (Cons (Cons 0 Nil) a2)))) p2))
+
+kSetRegs _ Nil _ = Nil
+kSetRegs wc (Cons x r) !i = C.append (wLG i) (C.append (wLS (wLoc wc x)) (kSetRegs wc r (i + 1)))
+
+kLoadsL _ Nil _ _ = Nil
+kLoadsL wc (Cons x r) !i !n =
+  C.concat (Cons (wLG 1) (Cons (wI32 (8 * (n - i))) (Cons (Cons 107 Nil) (Cons (wLd64 0) (Cons (wLS (wLoc wc x)) (Cons (kLoadsL wc r (i + 1) n) Nil))))))
+
+kMemLoads !n !i =
+  if (i >= n) Nil
+    (C.concat (Cons (wLG 1) (Cons (wI32 (8 * (n - i))) (Cons (Cons 107 Nil) (Cons (wLd64 0) (Cons (kMemLoads n (i + 1)) Nil))))))
+
+kMemCode !tr !n !regIdx =
+  C.concat (Cons (wLG 0) (Cons (wLG 1) (Cons (wI32 (8 * n)) (Cons (Cons 107 Nil) (Cons (wLG 2) (Cons (kMemLoads n 0) (Cons (wZ64 (5 - n)) (Cons (wRCallT tr regIdx) Nil))))))))
+
+// == CPS Function Planning, Indexing, Emission, Resolution =================
+
+maxGotoK Nil !m = m
+maxGotoK (Cons (L.LsEval _ _ _ _) _) !m = m
+maxGotoK (Cons (L.LsCall _ _ _ _ _) _) !m = m
+maxGotoK (Cons (L.LsDynCall _ _ _ _ _) _) !m = m
+maxGotoK (Cons (L.LsApply _ _ _ _ _) _) !m = m
+maxGotoK (Cons (L.LsGoto vs) r) !m = maxGotoK r (max2 m (C.length vs))
+maxGotoK (Cons (L.LsIf _ _ t e) r) !m = maxGotoK r (maxGotoK e (maxGotoK t m))
+maxGotoK (Cons (L.LsSwitch _ alts) r) !m = maxGotoK r (C.foldl (\mm (L.LowAlt _ _ b) -> maxGotoK b mm) m alts)
+maxGotoK (Cons (L.LsTry _ b _ h _ _ _) r) !m = maxGotoK r (maxGotoK h (maxGotoK b m))
+maxGotoK (Cons _ r) !m = maxGotoK r m
+
+kEvItems ps !i args =
+  case ps
+    (Nil -> Nil)
+    (Cons (A.Param _ strict) r ->
+      if strict
+        (Cons (KiEv (nthStr i args) (sortNames (withoutIdx args i 0))) (kEvItems r (i + 1) args))
+        (kEvItems r (i + 1) args))
+
+kEntryItems f args tl = C.append (kEvItems (L.fnParams f) 0 args) (Cons tl Nil)
+
+::FnKPlan = FnKPlan !fkpLf !fkpB !fkpT !fkpA !fkpS
+
+fkpLf (FnKPlan l _ _ _ _) = l
+fkpB (FnKPlan _ b _ _ _) = b
+fkpT (FnKPlan _ _ t _ _) = t
+fkpA (FnKPlan _ _ _ a _) = a
+fkpS (FnKPlan _ _ _ _ s) = s
+
+kLocalSetOf (L.LowFunc f _ _ temps _ _ _) =
+  C.cmSetAll (C.append (fnParamNames f) (C.map L.opName temps)) C.cmEmpty
+
+planFuncK needT needA lf =
+  let f = L.lfInfo lf,
+      n = T.mangleIdent (L.fnName f),
+      args = eArgs 0 (L.fnArity f),
+      ops = argOpds args,
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      tl = KiStm (L.LsTail (L.fnCName f) ops) in
+  FnKPlan lf
+    (planKNames (L.fnCName f) (kLocalSetOf lf) (C.map KiStm (L.lfStmts lf)))
+    (if nt (planKNames (C.append ['t_'] n) C.cmEmpty (kEntryItems f args (KiUpd (L.fnCName f) ops))) Nil)
+    (if na (planKNames (C.append ['a_'] n) C.cmEmpty (kEntryItems f args tl)) Nil)
+    (if na (planKNames (C.append ['s_'] n) C.cmEmpty (kEntryItems f args tl)) Nil)
+
+::IxK = IxK !ikFi !ikTi !ikFm !ikTm !ikTab !ikMem
+
+ikFi (IxK a _ _ _ _ _) = a
+ikTi (IxK _ b _ _ _ _) = b
+ikFm (IxK _ _ c _ _ _) = c
+ikTm (IxK _ _ _ d _ _) = d
+ikTab (IxK _ _ _ _ e _) = e
+ikMem (IxK _ _ _ _ _ f) = f
+
+ikFunc nm (IxK !fi !ti fm tm tab mem) = IxK (fi + 1) ti (C.cmPut nm fi fm) tm tab mem
+ikTmSet nm (IxK !fi !ti fm tm tab mem) = IxK fi ti fm (C.cmPut nm ti tm) tab mem
+ikEntry (IxK !fi !ti fm tm tab mem) = IxK (fi + 1) (ti + 1) fm tm (Cons fi tab) mem
+
+ikConts Nil ik = ik
+ikConts (Cons (KNameEnt nm !isMem) r) (IxK !fi !ti fm tm tab mem) =
+  ikConts r (IxK (fi + 1) ti (C.cmPut nm fi fm) tm tab (if isMem (Cons nm mem) mem))
+
+indexK Nil _ _ ik = ik
+indexK (Cons kp r) needT needA ik =
+  let f = L.lfInfo (fkpLf kp),
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      ik1 = ikConts (fkpB kp) (ikFunc (L.fnCName f) ik),
+      ik2 = if (nt \/ na) (ikTmSet (T.mangleIdent (L.fnName f)) ik1) ik1,
+      ik3 = if nt (ikConts (fkpT kp) (ikEntry ik2)) ik2,
+      ik4 = if na (ikConts (fkpS kp) (ikEntry (ikConts (fkpA kp) (ikEntry ik3)))) ik3 in
+  indexK r needT needA ik4
+
+kVastTab =:
+  C.cmPut ['upd'] 5 (C.cmPut ['halt'] 4 (C.cmPut ['apn_k2'] 3 (C.cmPut ['apn_k'] 2 (C.cmPut ['ap1s_k'] 1 C.cmEmpty))))
+
+kTabMap Nil _ m = m
+kTabMap (Cons nm r) !t m = kTabMap r (t + 1) (C.cmPut nm t m)
+
+indexExpK Nil ik exAcc dspAcc = (ik, C.reverse exAcc, C.reverse dspAcc)
+indexExpK (Cons f r) ik exAcc dspAcc =
+  let n = T.mangleIdent (L.fnName f),
+      nm = L.shownUser (L.fnName f),
+      !ar = L.fnArity f,
+      args = eArgs 0 ar,
+      ops = argOpds args,
+      items = if (L.fnIsCaf f) Nil (kEntryItems f args (KiStm (L.LsTail (L.fnCName f) ops))),
+      ksE = if (L.fnIsCaf f) Nil (planKNames (C.append ['e_'] n) C.cmEmpty items),
+      ksD = if (L.fnIsCaf f) Nil (planKNames (C.append ['d_'] n) C.cmEmpty items),
+      !tiE = ikTi ik,
+      ik1 = ikConts ksE (ikEntry ik),
+      !tiD = ikTi ik1,
+      ik2 = ikConts ksD (ikEntry ik1) in
+  indexExpK r ik2 (Cons (nm, tiE) exAcc) (Cons (nm, tiD) dspAcc)
+
+emitFuncK !md !tr dynMap kinds needT needA fidx fnd tabOf tabK wf kp =
+  let lf = fkpLf kp,
+      f = L.lfInfo lf,
+      stmts = L.lfStmts lf,
+      pnames = fnParamNames f,
+      pn = C.append (C.take 6 pnames) (uArgs (C.length (C.take 6 pnames))),
+      ext = C.drop 6 pnames,
+      tnames = C.map L.opName (L.lfTemps lf),
+      gt = gotoTmps 0 (maxGotoK stmts 0),
+      locs = sortNames (C.append ext (C.append tnames gt)),
+      lmap = idxMap (C.append (Cons ['hp'] (Cons ['sp'] pn)) (C.append locs (Cons ['adm_'] (Cons ['r_'] Nil)))) 0 C.cmEmpty,
+      ds1 = regStmtsW True (L.fnName f) stmts (wfDs wf),
+      w = WasmCtx lmap fidx fnd (dsMapOf ds1) f kinds tabOf md True dynMap tr,
+      clocs = sortNames (C.append pn (C.append ext (C.append tnames gt))),
+      wc = WasmCtx (idxMap (C.append (Cons ['hp'] (Cons ['sp'] kParams)) (C.append clocs (Cons ['adm_'] (Cons ['r_'] Nil)))) 0 C.cmEmpty)
+             fidx fnd (dsMapOf ds1) f kinds tabOf md True dynMap tr,
+      kc = KCtx (L.fnCName f) (kLocalSetOf lf) wc (L.fnCName f) tabK (Cons (C.length clocs + 1, 126) (Cons (1, 127) Nil)),
+      !nx = C.length ext,
+      pro = if (eqnum nx 0) Nil
+              (C.append (extLoadsW w ext 0 nx) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * nx)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil)))))),
+      !(aEnd, _, pend) = emC kc 0 Nil w False 0 (C.map KiStm stmts) (Cons pro (Cons (Cons 3 (Cons 64 Nil)) Nil)),
+      code = C.concat (C.reverse (Cons (Cons 11 (Cons 0 Nil)) aEnd)),
+      b0 = makeBody (Cons (C.length locs + 1, 126) (Cons (1, 127) Nil)) code,
+      conts = C.reverse pend,
+      ents = entriesK md tr dynMap f needT needA fidx fnd kinds tabK,
+      mangled = T.mangleIdent (L.fnName f),
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      !needFnd = nt \/ na,
+      shown = L.shownName (L.fnName f),
+      ds2 = if needFnd (dsAddStr ds1 shown) ds1,
+      ini = if needFnd (fndInit (C.cmGetOr mangled 0 fnd) (L.fnArity f) (C.cmGetOr mangled 0 tabOf) nt na (C.cmGetOr shown 0 (dsMapOf ds2))) Nil in
+  WasmFold (C.append (C.reverse ents) (C.append (C.reverse conts) (Cons b0 (wfBodies wf)))) (Cons ini (wfInits wf)) ds2
+
+entryK !md !tr dynMap f base names fidx fnd kinds tabK pro items =
+  let w = entryWX md True dynMap tr names fidx fnd f kinds,
+      clocs = sortNames names,
+      wc = WasmCtx (idxMap (C.append (Cons ['hp'] (Cons ['sp'] kParams)) (C.append clocs (Cons ['adm_'] (Cons ['r_'] Nil)))) 0 C.cmEmpty)
+             fidx fnd C.cmEmpty f kinds C.cmEmpty md True dynMap tr,
+      kc = KCtx base C.cmEmpty wc (L.fnCName f) tabK (Cons (C.length clocs + 1, 126) (Cons (1, 127) Nil)),
+      !(aEnd, _, pend) = emC kc 0 Nil w False 0 items (Cons (pro w) Nil),
+      body = makeBody (entryRuns (C.length names)) (C.concat (C.reverse aEnd)) in
+  Cons body (C.reverse pend)
+
+kThunkPro args w =
+  let !self = wLoc w ['self_'] in
+  C.concat (Cons (wLG 2) (Cons (wLS self) (Cons (loadArgsW w args 1 self)
+    (Cons (C.concat (Cons (wLG 1) (Cons (wLG self) (Cons (wSt64 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wLS 1) Nil)))))))) Nil))))
+
+kApPro !ar args w =
+  let !fn = wLoc w ['fn_'], !xl = wLoc w ['xl_'] in
+  C.concat (Cons (wLG 2) (Cons (wLS fn) (Cons (wLG 3) (Cons (wLS xl) (Cons (loadArgsW w (C.take (ar - 1) args) 1 fn)
+    (Cons (C.append (wLG xl) (wLS (wLoc w (nthStr (ar - 1) args)))) Nil))))))
+
+kStackPro !ar args w =
+  C.append (stackLoadsW w args 0 ar) (C.concat (Cons (wLG 1) (Cons (wI32 (8 * ar)) (Cons (Cons 107 Nil) (Cons (wLS 1) Nil)))))
+
+entriesK !md !tr dynMap f needT needA fidx fnd kinds tabK =
+  let !ar = L.fnArity f,
+      args = eArgs 0 ar,
+      n = T.mangleIdent (L.fnName f),
+      ops = argOpds args,
+      !nt = C.cmHas (L.fnName f) needT,
+      !na = C.cmHas (L.fnName f) needA,
+      tl = KiStm (L.LsTail (L.fnCName f) ops),
+      t = if nt (entryK md tr dynMap f (C.append ['t_'] n) (C.append args (Cons ['self_'] (Cons ['rv_'] Nil))) fidx fnd kinds tabK (kThunkPro args) (kEntryItems f args (KiUpd (L.fnCName f) ops))) Nil,
+      a = if na (C.append (entryK md tr dynMap f (C.append ['a_'] n) (C.append args (Cons ['fn_'] (Cons ['xl_'] Nil))) fidx fnd kinds tabK (kApPro ar args) (kEntryItems f args tl))
+                          (entryK md tr dynMap f (C.append ['s_'] n) args fidx fnd kinds tabK (kStackPro ar args) (kEntryItems f args tl))) Nil in
+  C.append t a
+
+modCafK !tr !pushHalt f =
+  let hpPush = if pushHalt (C.concat (Cons (wLG 1) (Cons (kCell 4) (Cons (wSt64 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wLS 1) Nil)))))))) Nil,
+      vLoad = C.append (wGG 5) (C.append (wLd64 (8 * L.fnCafIdx f)) (wLS 8)),
+      p = wPtr (wLG 8),
+      !adm = 9,
+      ev = C.concat (Cons (wLG 8) (Cons (wI64 3) (Cons (Cons 131 Nil) (Cons (wI64 1) (Cons (Cons 81 (Cons 4 (Cons 64 Nil)))
+             (Cons p (Cons (wLd64 0) (Cons (wLS adm)
+             (Cons (kIsTagAdm adm 3) (Cons (wLG 0) (Cons (wLG 1) (Cons (wLG 8) (Cons (wZ64 5) (Cons (thunkIdxRaw adm) (Cons (C.append (wRCIT tr) (Cons 11 Nil))
+             (Cons (kIsTagAdm adm 5) (Cons p (Cons (wLd64 8) (Cons (wLS 8) (Cons (Cons 11 (Cons 11 Nil)) Nil)))))))))))))))))))),
+      ret = kRetT tr (wLG 8) in
+  makeBody (Cons (2, 126) (Cons (1, 127) Nil)) (C.concat (Cons hpPush (Cons vLoad (Cons ev (Cons ret Nil)))))
+
+modProE args w =
+  C.concat (Cons (setEntryArgs w args 0)
+    (Cons (wLG 1) (Cons (kCell 4) (Cons (wSt64 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wLS 1) Nil))))))))
+
+modProD args w = setEntryArgs w args 0
+
+emitModWrapperPairK !tr dynMap kinds fidx tabK f =
+  if (L.fnIsCaf f)
+    (Cons (modCafK tr True f) (Cons (modCafK tr False f) Nil))
+    (let !ar = L.fnArity f,
+         args = eArgs 0 ar,
+         n = T.mangleIdent (L.fnName f),
+         ops = argOpds args,
+         items = kEntryItems f args (KiStm (L.LsTail (L.fnCName f) ops)) in
+     C.append (entryK True tr dynMap f (C.append ['e_'] n) args fidx C.cmEmpty kinds tabK (modProE args) items)
+              (entryK True tr dynMap f (C.append ['d_'] n) args fidx C.cmEmpty kinds tabK (modProD args) items))
+
+startBodyK !tr ctx fidx fnd tabOf =
+  let en = L.ctxEntryName ctx,
+      code = case (L.ctxFunc ctx en)
+               (C.Some sf ->
+                 let !si = C.cmGetOr (L.fnCName sf) 0 fidx in
+                 C.concat (C.append (C.map (cafInitW False False fnd tabOf) (L.ctxCafs ctx))
+                   (Cons (C.concat (Cons (wLG 1) (Cons (kCell 4) (Cons (wSt64 0)
+                     (Cons (wLG 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wZ64 6) (Cons (wRCallT tr si) Nil)))))))))) Nil)))
+               (C.None -> wError ['missing entry function']) in
+  makeBody (Cons (1, 126) (Cons (1, 127) Nil)) code
+
+startBodyKM !tr ctx fidx =
+  let en = L.ctxEntryName ctx,
+      code = case (L.ctxFunc ctx en)
+               (C.Some sf ->
+                 C.concat (Cons (wLG 1) (Cons (kCell 4) (Cons (wSt64 0)
+                   (Cons (wLG 0) (Cons (wLG 1) (Cons (wI32 8) (Cons (Cons 106 Nil) (Cons (wZ64 6) (Cons (wRCallT tr (C.cmGetOr (L.fnCName sf) 0 fidx)) Nil))))))))))
+               (C.None -> Cons 0 Nil) in
+  makeBody (Cons (1, 126) (Cons (1, 127) Nil)) code
+
+kSplitBody !tr preHex postHex !i =
+  let bs = C.append (decodeHex preHex) (C.append (wRCallT tr i) (decodeHex postHex)) in
+  C.append (uLeb (C.length bs)) bs
+
+skipLeb (Cons x r) = if (x >= 128) (skipLeb r) r
+skipLeb Nil = Nil
+
+resolveBody !tb !nd body = rawBody (resolveLoop tb nd (skipLeb body))
+resolveLoop _ _ Nil = Nil
+resolveLoop !tb !nd (Cons x r) =
+  if (x >= 0) (Cons x (resolveLoop tb nd r))
+    (if (eqnum x (0 - 2))
+      (if (tb < 0) (Cons 19 (Cons 0 (Cons 0 (resolveLoop tb nd r)))) (Cons 15 (resolveLoop tb nd r)))
+      (case r
+        (Cons i r2 ->
+          let !tdef = if (eqnum i 5) (nd + 15) (if (eqnum i 6) (nd + 16) (i - nImportsBase)),
+              rc = if (tb < 0) (Cons 18 (uLeb i)) (C.concat (Cons (wGG 0) (Cons (wI32 (tb + tdef)) (Cons (Cons 106 (Cons 15 Nil)) Nil)))) in
+          C.append rc (resolveLoop tb nd r2))
+        (Nil -> Nil)))
+
+resolveBodyM plaats body = rawBody (resolveMLoop plaats (skipLeb body))
+resolveMLoop _ Nil = Nil
+resolveMLoop plaats (Cons x r) =
+  if (x >= 0) (Cons x (resolveMLoop plaats r))
+    (if (eqnum x (0 - 2))
+      (Cons 15 (resolveMLoop plaats r))
+      (case r
+        (Cons i r2 ->
+          let !v = C.optOr (0 - 1) (C.imGet i plaats) in
+          if (v < 0) (wError ['missing table slot in trampoline resolution'])
+            (C.append (C.concat (Cons (wGG 0) (Cons (wI32 v) (Cons (Cons 106 (Cons 15 Nil)) Nil)))) (resolveMLoop plaats r2)))
+        (Nil -> Nil)))
+
+tabPosLoop Nil _ m = m
+tabPosLoop (Cons x r) !i m = tabPosLoop r (i + 1) (C.imPut x i m)
+
+fromTo !a !b = if (a > b) Nil (Cons a (fromTo (a + 1) b))
+
+helperIdxK !startI m =
+  C.cmPut ['$mkstr'] (startI + 12) (C.cmPut ['$strat'] (startI + 11) (C.cmPut ['$strlen'] (startI + 10)
+  (C.cmPut ['$cmp'] (startI + 9) (C.cmPut ['$eq'] (startI + 8) (C.cmPut ['$apply_n'] (startI + 5)
+  (C.cmPut ['$ap1_slow'] (startI + 3) (C.cmPut ['$truth'] (startI + 2) (C.cmPut ['$ap1'] (startI + 1) m))))))))
+
+emitWasmMt !md !tr lp =
+  let ctx = L.lpCtx lp,
+      fs = L.ctxFuncs ctx,
+      lfs = L.lpFuncs lp,
+      kinds = L.lpKinds lp,
+      dynSyms = if md (C.foldl (\acc lf -> C.foldl (\a d -> if (C.elemBy T.charsEq d a) a (Cons d a)) acc (L.lfDyns lf)) Nil lfs) Nil,
+      dynSymsOrd = C.reverse dynSyms,
+      dynMap = if md (dynGlobalIdx True dynSymsOrd 0 C.cmEmpty) C.cmEmpty,
+      needT = if md (C.cmSetAll (C.map L.fnName fs) C.cmEmpty) (L.lpNeedT lp),
+      needA = if md (C.cmSetAll (C.map L.fnName (C.filter (\f -> L.fnArity f > 0) fs)) C.cmEmpty) (L.lpNeedA lp),
+      nfs = C.filter (\f -> needsDesc f needT needA) fs,
+      fnd = fndMapOf nfs 0 C.cmEmpty,
+      fkps = C.map (planFuncK needT needA) lfs,
+      !nImp = if md nImportsMod nImportsBase,
+      ik0 = indexK fkps needT needA (IxK nImp 6 C.cmEmpty C.cmEmpty Nil Nil),
+      expFs = if md (C.filter isModExport fs) Nil,
+      !(ikExp, expPairsExp, dspPairsExp) = indexExpK expFs ik0 Nil Nil,
+      ik = if md ikExp ik0,
+      expPairs = if md expPairsExp Nil,
+      dspPairs = if md dspPairsExp Nil,
+      !nDef = ikFi ik - nImp,
+      !startI = nImp + nDef,
+      mems = C.reverse (ikMem ik),
+      tabK = kTabMap mems (ikTi ik) kVastTab,
+      fidx = helperIdxK startI (ikFm ik),
+      tabOf = ikTm ik,
+      !firstSlot = if (tr /\ boolNot md) (startI + 18) (if md startI (startI + 15)),
+      table0 = Cons firstSlot (C.append (C.map (\o -> startI + o) (Cons 4 (Cons 6 (Cons 7 (Cons 13 (Cons 14 Nil))))))
+                 (C.append (C.reverse (ikTab ik)) (C.map (\nm -> C.cmGetOr nm 0 fidx) mems))),
+      allKMod = C.append (fromTo nImportsMod (startI - 1))
+                  (C.map (\o -> startI + o) (Cons 0 (Cons 1 (Cons 3 (Cons 4 (Cons 5 (Cons 6 (Cons 7 (Cons 13 (Cons 14 (Cons 15 (Cons 16 Nil)))))))))))),
+      tabSet = C.foldl (\m x -> C.imPut x True m) C.imEmpty table0,
+      table = if tr
+                (if md (C.append table0 (C.filter (\x -> boolNot (C.imHas x tabSet)) allKMod))
+                       (C.append table0 (fromTo nImportsBase (startI + 18))))
+                table0,
+      !tb = if tr (C.length table0) (0 - 1),
+      plaats0 = tabPosLoop table 0 C.imEmpty,
+      plaats = C.imPut 5 (C.optOr 0 (C.imGet (startI + 15) plaats0))
+                 (C.imPut 6 (C.optOr 0 (C.imGet (startI + 16) plaats0)) plaats0),
+      ds0 = dsZeros (DataSeg Nil 0 C.cmEmpty) (24 * C.length nfs),
+      wfRes = C.foldl (emitFuncK md tr dynMap kinds needT needA fidx fnd tabOf tabK) (WasmFold Nil Nil ds0) fkps,
+      fbRev = wfBodies wfRes,
+      iniRev = wfInits wfRes,
+      ds1 = wfDs wfRes,
+      fbodies = C.append (C.reverse fbRev) (if md (C.concatMap (emitModWrapperPairK tr dynMap kinds fidx tabK) expFs) Nil),
+      finit = C.concat (C.reverse iniRev),
+      !(itCode, ds2) = initTailM md True ctx needT needA fnd tabOf ds1,
+      initBody = makeBody Nil (C.append finit itCode),
+      initCafs = initCafsBody True ctx fnd tabOf,
+      ap1SlowB = rawBody (decodeHexMT tr (if md kAp1SlowMM kAp1SlowM)),
+      applyNB = rawBody (decodeHexMT tr (if md kApplyNMM kApplyNM)),
+      startB = if md (startBodyKM tr ctx fidx) (startBodyK tr ctx fidx fnd tabOf),
+      trampFuncs = Cons (rawBody (decodeHex tRtAp1Hex)) (Cons (rawBody (decodeHex tRtApplyNHex)) (Cons (rawBody (decodeHex tStukHex))
+                     (Cons (rawBody (C.concat (Cons (decodeHex tLusPre) (Cons (wCall startI) (Cons (decodeHex tLusMid) (Cons (wCall (startI + 17)) (Cons (decodeHex tLusPost) Nil)))))))
+                     (Cons initBody Nil)))),
+      trTail = if md
+                 (Cons (rawBody (decodeHex tRtAp1Hex)) (Cons (rawBody (decodeHex tRtApplyNHex)) (Cons initBody (Cons initCafs Nil))))
+                 trampFuncs,
+      kStartLoop = rawBody (C.concat (Cons (decodeHex kStartPre) (Cons (wCall startI) (Cons (decodeHex kStartPost) Nil)))),
+      tailList = if tr trTail (if md (Cons initBody (Cons initCafs Nil)) (Cons kStartLoop (Cons initBody Nil))),
+      updB = rawBody (decodeHexMT tr kUpdM),
+      haltB = if tr (rawBody (decodeHex tHaltHex)) (decodeHex kHaltHex),
+      fixed = Cons startB (Cons (ap1BodyT tr (startI + 3)) (Cons truthBody
+              (Cons ap1SlowB (Cons (kSplitBody tr kAp1sKPre kAp1sKPost (startI + 3))
+              (Cons applyNB (Cons (kSplitBody tr kApnKPre kApnKPost (startI + 5)) (Cons (kSplitBody tr kApnK2Pre kApnK2Post (startI + 5))
+              (Cons (decodeHex eqHex) (Cons (decodeHex cmpHex) (Cons (decodeHex strlenHex) (Cons (decodeHex stratHex) (Cons (decodeHex mkstrHex)
+              (Cons haltB (Cons updB tailList)))))))))))))),
+      rawBodies = C.append fbodies fixed,
+      bodies = if tr (if md (C.map (resolveBodyM plaats) rawBodies) (C.map (resolveBody tb nDef) rawBodies)) rawBodies,
+      !nFuncs = nDef + (if tr (if md 19 20) 17),
+      endTys = if tr (if md (Cons 0 (Cons 0 (Cons 23 (Cons 1 Nil)))) (Cons 0 (Cons 0 (Cons 27 (Cons 6 (Cons 23 Nil))))))
+                     (if md (Cons 22 (Cons 1 Nil)) (Cons 0 (Cons 22 Nil))),
+      midTys = C.map (tTyF tr) (Cons 5 (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Cons 0 (Cons 4 (Cons 3 (Cons 11 (Cons 2 (Cons 6 (Cons 0 (Cons 0 Nil))))))))))))),
+      funcSec = C.append (uLeb nFuncs) (C.append (wRep (nDef + 2) 0) (C.append midTys endTys)),
+      !modInitOff = if tr 17 15,
+      exportSec = if md
+                    (C.append (uLeb 2) (C.append (C.append (wName ['init']) (Cons 0 (uLeb (startI + modInitOff)))) (C.append (wName ['init_cafs']) (Cons 0 (uLeb (startI + modInitOff + 1))))))
+                    (C.append (uLeb 1) (C.append (wName ['init']) (Cons 0 (uLeb (startI + (if tr 19 16)))))),
+      elemSec = C.concat (Cons (Cons 1 (Cons 0 (Cons 35 (Cons 0 (Cons 11 Nil))))) (Cons (uLeb (C.length table)) (Cons (C.concatMap uLeb table) Nil))),
+      dbytes = dsBytes ds2,
+      dataSec = C.concat (Cons (Cons 1 (Cons 0 (Cons 35 (Cons 1 (Cons 11 Nil))))) (Cons (uLeb (C.length dbytes)) (Cons dbytes Nil))),
+      !codeLen = lenSum bodies 0 + C.length (uLeb nFuncs),
+      head = C.concat (Cons (Cons 0 (Cons 97 (Cons 115 (Cons 109 (Cons 1 (Cons 0 (Cons 0 (Cons 0 Nil))))))))
+               (Cons (wSec 1 (wTypeSec md tr)) (Cons (wSec 2 (wImportSec md True tr dynSymsOrd)) (Cons (wSec 3 funcSec)
+               (Cons (wSec 7 exportSec) (Cons (wSec 9 elemSec) (Cons (Cons 10 (uLeb codeLen)) (Cons (uLeb nFuncs) Nil)))))))),
+      pieces = Cons head (C.append bodies (Cons (wSec 11 dataSec) Nil)),
+      meta = if md
+               (modMetaJson (C.length table) (C.length dbytes) (C.length (L.ctxNullaryCons ctx)) (C.length (L.ctxCafs ctx)) (L.ctxNtid ctx) True expPairs dspPairs dynSymsOrd tr)
+               (simpleMetaJson (C.length table) (C.length dbytes)) in
+  WasmOut (packBytes pieces) (C.length table) (C.length dbytes) meta
+
+// == Public Dispatcher =======================================================
+
+// cps = True -> mt (continuation passing), mod = True -> R2W_INCR module, tr = True -> Safari trampoline
+emitWasm !cps !mod !tr lp =
+  if cps (emitWasmMt mod tr lp) (emitWasmMk mod lp)

@@ -1,0 +1,143 @@
+// lib/list.spp -- list functions as a Sapl+ module (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 2.
+//
+// Use:  import "lib/list.spp" as L            // L.range, L.sum, ...
+//       import "lib/list.spp" as L (..)       // everything also unqualified
+//
+// Standalone: no stdlib needed. `::list` is declared here; the module step
+// (preprocess/modules.cfp) takes it into the program only once, so lists
+// from here and from stdlib are the same.
+//
+// No type classes in Sapl: comparing uses `==`/`<` (Sapl+ makes `==` a
+// structural comparison), and where an order is needed, the `...By` variant
+// takes a function of its own (`sortBy (\a b -> a <= b) xs`).
+module List
+
+::list = Nil | Cons !x xs
+
+// == Building ================================================================
+
+// range a b = [a .. b]; from n = [n ..] (infinite, lazy).
+range a b = if (a > b) Nil (Cons a (range (a + 1) b))
+
+from n = Cons n (from (n + 1))
+
+iterate f x = Cons x (iterate f (f x))
+
+repeat x = Cons x (repeat x)
+
+replicate n x = if (n <= 0) Nil (Cons x (replicate (n - 1) x))
+
+// == Basics ==================================================================
+
+length xs = lengthAcc 0 xs
+
+lengthAcc !n xs = case xs (Nil -> n) (Cons y ys -> lengthAcc (n + 1) ys)
+
+append xs ys = case xs (Nil -> ys) (Cons z zs -> Cons z (append zs ys))
+
+reverse xs = revAcc xs Nil
+
+revAcc xs acc = case xs (Nil -> acc) (Cons y ys -> revAcc ys (Cons y acc))
+
+map f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (map f ys))
+
+filter p xs = case xs (Nil -> Nil) (Cons y ys -> if (p y) (Cons y (filter p ys)) (filter p ys))
+
+foldl f !acc xs = case xs (Nil -> acc) (Cons y ys -> foldl f (f acc y) ys)
+
+foldr f z xs = case xs (Nil -> z) (Cons y ys -> f y (foldr f z ys))
+
+concat xss = foldr append Nil xss
+
+concatMap f xs = case xs (Nil -> Nil) (Cons y ys -> append (f y) (concatMap f ys))
+
+head xs = case xs (Cons y ys -> y) (Nil -> error "List.head: empty list")
+
+tail xs = case xs (Cons y ys -> ys) (Nil -> error "List.tail: empty list")
+
+last xs = case xs (Cons y ys -> case ys (Nil -> y) (_ -> last ys)) (Nil -> error "List.last: empty list")
+
+isEmpty xs = case xs (Nil -> True) (_ -> False)
+
+// nth 0 xs = the first element.
+nth n xs = case xs (Cons y ys -> if (n == 0) y (nth (n - 1) ys)) (Nil -> error "List.nth: index too large")
+
+// == Cutting and searching ===================================================
+
+take n xs = if (n <= 0) Nil (takePos n xs)
+
+takePos n xs = case xs (Nil -> Nil) (Cons y ys -> Cons y (take (n - 1) ys))
+
+drop n xs = if (n <= 0) xs (dropPos n xs)
+
+dropPos n xs = case xs (Nil -> Nil) (Cons y ys -> drop (n - 1) ys)
+
+takeWhile p xs = case xs (Nil -> Nil) (Cons y ys -> if (p y) (Cons y (takeWhile p ys)) Nil)
+
+dropWhile p xs = case xs (Nil -> Nil) (Cons y ys -> if (p y) (dropWhile p ys) xs)
+
+elem x xs = any (\y -> y == x) xs
+
+// Index of the first element that satisfies p, or -1.
+findIndex p xs = findIndexFrom 0 p xs
+
+findIndexFrom !i p xs = case xs (Nil -> 0 - 1) (Cons y ys -> if (p y) i (findIndexFrom (i + 1) p ys))
+
+// == Summarizing =============================================================
+
+sum xs = foldl (\a b -> a + b) 0 xs
+
+product xs = foldl (\a b -> a * b) 1 xs
+
+maximum xs = case xs (Cons y ys -> foldl (\a b -> if (b > a) b a) y ys) (Nil -> error "List.maximum: empty list")
+
+minimum xs = case xs (Cons y ys -> foldl (\a b -> if (b < a) b a) y ys) (Nil -> error "List.minimum: empty list")
+
+any p xs = case xs (Nil -> False) (Cons y ys -> if (p y) True (any p ys))
+
+all p xs = case xs (Nil -> True) (Cons y ys -> if (p y) (all p ys) False)
+
+and xs = all (\b -> b) xs
+
+or xs = any (\b -> b) xs
+
+count p xs = length (filter p xs)
+
+// == Combining ===============================================================
+
+zipWith f xs ys = case xs (Nil -> Nil) (Cons a as -> case ys (Nil -> Nil) (Cons b bs -> Cons (f a b) (zipWith f as bs)))
+
+zip xs ys = zipWith (\a b -> (a, b)) xs ys
+
+// Pairs (index, element), from 0.
+indexed xs = zip (from 0) xs
+
+intersperse sep xs = case xs (Nil -> Nil) (Cons y ys -> Cons y (prependAll sep ys))
+
+prependAll sep xs = case xs (Nil -> Nil) (Cons y ys -> Cons sep (Cons y (prependAll sep ys)))
+
+// == Sorting and grouping ====================================================
+
+// Stable merge sort; `le a b` says whether a comes before (or equal to) b.
+sortBy le xs = sortByLen le xs (length xs)
+
+sortByLen le xs n = if (n <= 1) xs (sortBySplit le xs n)
+
+sortBySplit le xs n =
+  let mid = n / 2 in
+  merge le (sortByLen le (take mid xs) mid) (sortByLen le (drop mid xs) (n - mid))
+
+merge le xs ys = case xs (Nil -> ys) (Cons a as -> mergeCons le a as ys)
+
+mergeCons le a as ys = case ys (Nil -> Cons a as) (Cons b bs -> if (le a b) (Cons a (merge le as ys)) (Cons b (merge le (Cons a as) bs)))
+
+sort xs = sortBy (\a b -> a <= b) xs
+
+// Consecutive elements for which `eq` holds, together in one group.
+groupBy eq xs = case xs (Nil -> Nil) (Cons y ys -> Cons (Cons y (takeWhile (\z -> eq y z) ys)) (groupBy eq (dropWhile (\z -> eq y z) ys)))
+
+// Duplicates removed, the first occurrence stays (quadratic, for small lists).
+nub xs = nubSeen Nil xs
+
+nubSeen seen xs = case xs (Nil -> Nil) (Cons y ys -> if (elem y seen) (nubSeen seen ys) (Cons y (nubSeen (Cons y seen) ys)))

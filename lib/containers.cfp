@@ -1,0 +1,346 @@
+#import "lib/stdlib.cfp"
+#import "lib/dict.cfp"
+
+// containers.cfp -- incremental O(log n) AVL trees (String and Int keys)
+// plus top-indexed stack operations on ordinary lists.
+
+::OptVal = ONone | OSome val
+
+optGetOr opt dflt =
+  case opt
+    (ONone -> dflt)
+    (OSome v -> v)
+
+optIsSome opt =
+  case opt
+    (ONone -> 0)
+    (OSome v -> 1)
+
+// ============================================================================
+// String-keyed AVL Map (SMap) and Set (SSet)
+// ============================================================================
+
+::SMap = SMLeaf | SMNode !h !k v !l !r
+
+smEmpty = SMLeaf
+
+smMax !a !b = if (a > b) a b
+
+smHeight t =
+  case t
+    (SMLeaf -> 0)
+    (SMNode h k v l r -> h)
+
+smMake !k v !l !r = SMNode (1 + smMax (smHeight l) (smHeight r)) k v l r
+
+smBf t =
+  case t
+    (SMLeaf -> 0)
+    (SMNode h k v l r -> smHeight l - smHeight r)
+
+smRotR t =
+  case t
+    (SMLeaf -> SMLeaf)
+    (SMNode h k v l r -> smRotRCase k v l r)
+
+smRotRCase k v l r =
+  case l
+    (SMLeaf -> smMake k v l r)
+    (SMNode lh lk lv ll lr -> smMake lk lv ll (smMake k v lr r))
+
+smRotL t =
+  case t
+    (SMLeaf -> SMLeaf)
+    (SMNode h k v l r -> smRotLCase k v l r)
+
+smRotLCase k v l r =
+  case r
+    (SMLeaf -> smMake k v l r)
+    (SMNode rh rk rv rl rr -> smMake rk rv (smMake k v l rl) rr)
+
+smBalance !k v !l !r =
+  let !bf = smHeight l - smHeight r in
+  if (bf > 1)
+    (if (smBf l < 0)
+      (smRotR (smMake k v (smRotL l) r))
+      (smRotR (smMake k v l r)))
+    (if (bf < (0 - 1))
+      (if (smBf r > 0)
+        (smRotL (smMake k v l (smRotR r)))
+        (smRotL (smMake k v l r)))
+      (smMake k v l r))
+
+smPut !k v !m =
+  case m
+    (SMLeaf -> SMNode 1 k v SMLeaf SMLeaf)
+    (SMNode h nk nv l r -> smPutCmp (strCompare k nk) h k v nk nv l r)
+
+smPutCmp !cmp !h !k v nk nv l r =
+  if (cmp == 0) (SMNode h k v l r)
+  (if (cmp < 0)
+    (smBalance nk nv (smPut k v l) r)
+    (smBalance nk nv l (smPut k v r)))
+
+smGet !k !m =
+  case m
+    (SMLeaf -> ONone)
+    (SMNode h nk nv l r -> smGetCmp (strCompare k nk) k nv l r)
+
+smGetCmp !cmp !k nv l r =
+  if (cmp == 0) (OSome nv)
+  (if (cmp < 0) (smGet k l) (smGet k r))
+
+smGetOr !k dflt !m = optGetOr (smGet k m) dflt
+
+smHas !k !m =
+  case m
+    (SMLeaf -> 0)
+    (SMNode h nk nv l r -> smHasCmp (strCompare k nk) k l r)
+
+smHasCmp !cmp !k l r =
+  if (cmp == 0) 1
+  (if (cmp < 0) (smHas k l) (smHas k r))
+
+smMinNode m =
+  case m
+    (SMLeaf -> DictEntry "" 0)
+    (SMNode h k v l r ->
+      case l
+        (SMLeaf -> DictEntry k v)
+        (SMNode lh lk lv ll lr -> smMinNode l))
+
+smDeleteMin m =
+  case m
+    (SMLeaf -> SMLeaf)
+    (SMNode h k v l r ->
+      case l
+        (SMLeaf -> r)
+        (SMNode lh lk lv ll lr -> smBalance k v (smDeleteMin l) r))
+
+smRemove !k !m =
+  case m
+    (SMLeaf -> SMLeaf)
+    (SMNode h nk nv l r -> smRemoveCmp (strCompare k nk) k nk nv l r)
+
+smRemoveCmp !cmp !k nk nv l r =
+  if (cmp < 0) (smBalance nk nv (smRemove k l) r)
+  (if (cmp > 0) (smBalance nk nv l (smRemove k r))
+    (smJoinChildren l r))
+
+smJoinChildren l r =
+  case l
+    (SMLeaf -> r)
+    (SMNode lh lk lv ll lr ->
+      case r
+        (SMLeaf -> l)
+        (SMNode rh rk rv rl rr -> smJoinWithMin l r (smMinNode r)))
+
+smJoinWithMin l r minEntry =
+  case minEntry
+    (DictEntry mk mv -> smBalance mk mv l (smDeleteMin r))
+
+smToList !m = smToListAcc m Nil
+
+smToListAcc m acc =
+  case m
+    (SMLeaf -> acc)
+    (SMNode h k v l r -> smToListAcc l (Cons (DictEntry k v) (smToListAcc r acc)))
+
+smKeys !m = smKeysAcc m Nil
+
+smKeysAcc m acc =
+  case m
+    (SMLeaf -> acc)
+    (SMNode h k v l r -> smKeysAcc l (Cons k (smKeysAcc r acc)))
+
+smFromList xs = smFromListAcc xs SMLeaf
+
+smFromListAcc xs !m =
+  case xs
+    (Nil -> m)
+    (Cons e rest ->
+      case e
+        (DictEntry k v -> smFromListAcc rest (smPut k v m)))
+
+smSize !m =
+  case m
+    (SMLeaf -> 0)
+    (SMNode h k v l r -> 1 + smSize l + smSize r)
+
+// SSet (a String set based on SMap)
+ssEmpty = SMLeaf
+ssAdd !k !s = smPut k 1 s
+ssHas !k !s = smHas k s
+ssRemove !k !s = smRemove k s
+ssToList !s = smKeys s
+ssSize !s = smSize s
+
+ssFromList xs = ssFromListAcc xs SMLeaf
+
+ssFromListAcc xs !s =
+  case xs
+    (Nil -> s)
+    (Cons k rest -> ssFromListAcc rest (smPut k 1 s))
+
+ssUnion !s1 !s2 = ssUnionList (smKeys s1) s2
+
+ssUnionList ks !s =
+  case ks
+    (Nil -> s)
+    (Cons k rest -> ssUnionList rest (smPut k 1 s))
+
+// ============================================================================
+// Int-keyed AVL Map (IMap)
+// ============================================================================
+
+::IMap = IMLeaf | IMNode !h !k v !l !r
+
+imEmpty = IMLeaf
+
+imHeight t =
+  case t
+    (IMLeaf -> 0)
+    (IMNode h k v l r -> h)
+
+imMake !k v !l !r = IMNode (1 + smMax (imHeight l) (imHeight r)) k v l r
+
+imBf t =
+  case t
+    (IMLeaf -> 0)
+    (IMNode h k v l r -> imHeight l - imHeight r)
+
+imRotR t =
+  case t
+    (IMLeaf -> IMLeaf)
+    (IMNode h k v l r -> imRotRCase k v l r)
+
+imRotRCase k v l r =
+  case l
+    (IMLeaf -> imMake k v l r)
+    (IMNode lh lk lv ll lr -> imMake lk lv ll (imMake k v lr r))
+
+imRotL t =
+  case t
+    (IMLeaf -> IMLeaf)
+    (IMNode h k v l r -> imRotLCase k v l r)
+
+imRotLCase k v l r =
+  case r
+    (IMLeaf -> imMake k v l r)
+    (IMNode rh rk rv rl rr -> imMake rk rv (imMake k v l rl) rr)
+
+imBalance !k v !l !r =
+  let !bf = imHeight l - imHeight r in
+  if (bf > 1)
+    (if (imBf l < 0)
+      (imRotR (imMake k v (imRotL l) r))
+      (imRotR (imMake k v l r)))
+    (if (bf < (0 - 1))
+      (if (imBf r > 0)
+        (imRotL (imMake k v l (imRotR r)))
+        (imRotL (imMake k v l r)))
+      (imMake k v l r))
+
+imPut !k v !m =
+  case m
+    (IMLeaf -> IMNode 1 k v IMLeaf IMLeaf)
+    (IMNode h nk nv l r ->
+      if (k == nk) (IMNode h k v l r)
+      (if (k < nk)
+        (imBalance nk nv (imPut k v l) r)
+        (imBalance nk nv l (imPut k v r))))
+
+imGet !k !m =
+  case m
+    (IMLeaf -> ONone)
+    (IMNode h nk nv l r ->
+      if (k == nk) (OSome nv)
+      (if (k < nk) (imGet k l) (imGet k r)))
+
+imGetOr !k dflt !m = optGetOr (imGet k m) dflt
+
+imHas !k !m =
+  case m
+    (IMLeaf -> 0)
+    (IMNode h nk nv l r ->
+      if (k == nk) 1
+      (if (k < nk) (imHas k l) (imHas k r)))
+
+imMinNode m =
+  case m
+    (IMLeaf -> DictEntry 0 0)
+    (IMNode h k v l r ->
+      case l
+        (IMLeaf -> DictEntry k v)
+        (IMNode lh lk lv ll lr -> imMinNode l))
+
+imDeleteMin m =
+  case m
+    (IMLeaf -> IMLeaf)
+    (IMNode h k v l r ->
+      case l
+        (IMLeaf -> r)
+        (IMNode lh lk lv ll lr -> imBalance k v (imDeleteMin l) r))
+
+imRemove !k !m =
+  case m
+    (IMLeaf -> IMLeaf)
+    (IMNode h nk nv l r ->
+      if (k < nk) (imBalance nk nv (imRemove k l) r)
+      (if (k > nk) (imBalance nk nv l (imRemove k r))
+        (imJoinChildren l r)))
+
+imJoinChildren l r =
+  case l
+    (IMLeaf -> r)
+    (IMNode lh lk lv ll lr ->
+      case r
+        (IMLeaf -> l)
+        (IMNode rh rk rv rl rr -> imJoinWithMin l r (imMinNode r)))
+
+imJoinWithMin l r minEntry =
+  case minEntry
+    (DictEntry mk mv -> imBalance mk mv l (imDeleteMin r))
+
+imToList !m = imToListAcc m Nil
+
+imToListAcc m acc =
+  case m
+    (IMLeaf -> acc)
+    (IMNode h k v l r -> imToListAcc l (Cons (DictEntry k v) (imToListAcc r acc)))
+
+imKeys !m = imKeysAcc m Nil
+
+imKeysAcc m acc =
+  case m
+    (IMLeaf -> acc)
+    (IMNode h k v l r -> imKeysAcc l (Cons k (imKeysAcc r acc)))
+
+imSize !m =
+  case m
+    (IMLeaf -> 0)
+    (IMNode h k v l r -> 1 + imSize l + imSize r)
+
+// ============================================================================
+// Top-indexed Stack (top of stack = index 0 = head of the list)
+// ============================================================================
+
+stkEmpty = Nil
+
+stkPush v stk = Cons v stk
+
+stkGet !k stk =
+  case stk
+    (Nil -> error "stkGet: index out of bounds")
+    (Cons x rest -> if (k == 0) x (stkGet (k - 1) rest))
+
+stkSet !k v stk =
+  case stk
+    (Nil -> error "stkSet: index out of bounds")
+    (Cons x rest -> if (k == 0) (Cons v rest) (Cons x (stkSet (k - 1) v rest)))
+
+stkPopN !n stk = if (n <= 0) stk (drop n stk)
+
+stkTopN !n stk = if (n <= 0) Nil (take n stk)
+
+stkTopNRev !n stk = reverse (stkTopN n stk)
