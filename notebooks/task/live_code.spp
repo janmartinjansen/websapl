@@ -24,6 +24,26 @@
 // only calls functions named `wf_...`. Typing the name of another function
 // does nothing, because calling it with the wrong argument would crash the
 // session. (This is a naming convention, not yet a type check.)
+//%% [markdown]
+// ## Try it
+//
+// Leave a field with **Tab** before you click a button. Keep the engine on **JMVM**.
+//
+// 1. **Start**: in the console, **Add**, type `incident`, **Tab**, **Start**.
+//    Casualties `6`, **Tab**, **Ok** → priority **1**. Upgrade is disabled.
+// 2. **Change the rule**: in the `prio` cell write
+//    `prio n = if (n >= 10) 1 (if (n >= 3) 2 3)` and press **Shift+Enter**.
+//    The running incident keeps priority **1**, and **Upgrade** becomes enabled.
+// 3. **New incident**: **Add**, `incident`, **Start**, `6`, **Ok** → priority **2**
+//    (new rule, different code hash, no Upgrade).
+// 4. **Upgrade** the first incident → priority **2**, same hash as the second.
+//    Its data (6 casualties) is kept.
+// 5. **New workflow**: **Add**, type `evacuation` → Start stays disabled.
+//    In the last cell remove the `// ` before both definitions, **Shift+Enter**.
+//    Now **Start** works: people `120`, **Ok** → **3** buses. The incidents keep running.
+//
+// Run single cells, not ▶ Run all: Run all restarts the console.
+// If the console doesn't show a change yet, click in it once to redraw.
 //%%
 import "lib/text.spp" as T
 import "lib/task.spp" as K
