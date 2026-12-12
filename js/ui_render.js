@@ -35,6 +35,10 @@
 .top-ui .top-label { font-weight: 600; margin-bottom: .2em; }
 .top-ui .top-edit, .top-ui .top-view { display: flex; flex-direction: column; }
 .top-ui .top-edit > input, .top-ui .top-edit > select { align-self: flex-start; }
+.top-ui .top-map { position: relative; z-index: 0; height: 420px; min-width: 280px; border-radius: 6px; border: 1px solid rgba(127,127,127,.45); }
+.top-ui table.top-list { border-collapse: collapse; font-size: .92em; }
+.top-ui table.top-list th, .top-ui table.top-list td { padding: .15em .6em; border-bottom: 1px solid rgba(127,127,127,.3); text-align: left; }
+.top-map-label { font-size: 11px; padding: 0 4px; }
 .top-ui fieldset { border: 1px solid rgba(127,127,127,.45); border-radius: 6px; padding: .4em .7em .6em; margin: 0; min-width: 0; }
 .top-ui .top-fields { display: flex; flex-direction: column; gap: .35em; }
 .top-ui .top-rec.top-horizontal > .top-fields, .top-ui .top-sum.top-horizontal { flex-direction: row; flex-wrap: wrap; gap: .35em 1.2em; }
@@ -189,10 +193,12 @@
     const kind = readOnly ? "view" : "edit";
     const h = hints(ctx, { id: n.id, type: typeOf(n.form) });
     if (h.hidden) return null;
-    const d = div(ctx, kind + ":" + n.id, "top-" + kind);
+    const k = readOnly ? stableId(n.id) : n.id;   // a view has no input to lose
+    const d = div(ctx, kind + ":" + k, "top-" + kind);
     boxClass(d, "top-" + kind, { class: h.class });
-    const label = text(div(ctx, kind + "-label:" + n.id, "top-label"), n.label || "");
-    const parts = [n.label && !h.hideLabel ? label : null, form(ctx, n.id, "", null, n.form, readOnly)];
+    const label = text(div(ctx, kind + "-label:" + k, "top-label"), n.label || "");
+    const body = h.map ? mapView(ctx, n.id, h.map, n.form) : form(ctx, n.id, "", null, n.form, readOnly);
+    const parts = [n.label && !h.hideLabel ? label : null, body];
     if (!readOnly) parts.push(text(div(ctx, "msg:" + n.id, "top-msg"), n.msg || ""));
     placeChildren(d, parts);
     return d;
@@ -209,6 +215,7 @@
       case "sum": w = sumForm(ctx, key, id, path, f, readOnly); break;
       case "bool": w = readOnly ? valueText(ctx, key, f.v === null ? "" : f.v ? "True" : "False") : checkbox(ctx, key, id, path, f.v); break;
       case "text": w = valueText(ctx, key, f.v); break;
+      case "list": w = listForm(ctx, key, f); break;
       case "choice": w = readOnly ? valueText(ctx, key, f.v < 0 ? "" : f.opts[f.v]) : choiceSelect(ctx, key, id, path, f); break;
       case "choices": w = readOnly ? valueText(ctx, key, f.v.map((k) => f.opts[k]).join(", ")) : choiceBoxes(ctx, key, id, path, f); break;
       default: w = readOnly ? valueText(ctx, key, f.v) : textInput(ctx, key, id, path, f.t, f.v);
@@ -224,6 +231,137 @@
   }
 
   const sub = (path, name) => (path === "" ? name : path + "/" + name);
+
+  // The text of a form, for a table cell or a popup.
+  function formText(f) {
+    switch (f.t) {
+      case "bool": return f.v === null ? "" : f.v ? "True" : "False";
+      case "choice": return f.v < 0 ? "" : f.opts[f.v];
+      case "choices": return f.v.map((k) => f.opts[k]).join(", ");
+      case "rec": return f.name + " {" + f.fields.map((x) => x.n + " = " + formText(x.f)).join(", ") + "}";
+      case "sum": return [f.con].concat(f.fields.map((x) => formText(x.f))).join(" ");
+      case "list": return "[" + f.items.map(formText).join(", ") + "]";
+      default: return f.v === undefined || f.v === null ? "" : String(f.v);
+    }
+  }
+
+  // A task made again for every version of a share (K.withShared) has the
+  // version in its id ("0/1#259/2"). Parts that are only shown (a map, a
+  // table) keep their element across versions by the id without it, so a map
+  // keeps its pan and zoom and nothing flickers.
+  const stableId = (id) => id.replace(/#\d+/g, "");
+
+  // A list (only shown): a table when the elements are records, else text.
+  function listForm(ctx, key, f) {
+    key = stableId(key);
+    const recs = f.items.length > 0 && f.items.every((x) => x.t === "rec");
+    if (!recs) return valueText(ctx, key, f.items.map(formText).join(", "));
+    const names = f.items[0].fields.map((x) => x.n);
+    const sig = "table:" + names.join(",");
+    const t = el(ctx, key, sig, () => {
+      const t = ctx.doc.createElement("table");
+      t.className = "top-list";
+      const tr = t.createTHead().insertRow();
+      names.forEach((n) => { const th = ctx.doc.createElement("th"); th.textContent = n; tr.appendChild(th); });
+      t.createTBody();
+      return t;
+    });
+    const body = t.tBodies[0];
+    while (body.rows.length > f.items.length) body.deleteRow(-1);
+    f.items.forEach((it, r) => {
+      const row = body.rows[r] || body.insertRow();
+      it.fields.forEach((x, c) => { const cell = row.cells[c] || row.insertCell(); const v = formText(x.f); if (cell.textContent !== v) cell.textContent = v; });
+    });
+    return t;
+  }
+
+  // == Maps (the Map hint) =====================================================
+  //
+  // Every record in the value with fields `lat` and `lng` is a point (label:
+  // `name`; a field `rangeKm` above 0 makes it a circle). One Leaflet map per task id,
+  // kept across renders; the view is set only the first time, so the user's
+  // pan and zoom survive a new value. Points are matched by `id` (else
+  // `name`) and moved in place.
+  const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/leaflet";
+  let leafletPromise = null;
+  function loadLeaflet(doc) {
+    const win = doc.defaultView || global;
+    if (win.L && typeof win.L.map === "function") return Promise.resolve(win.L);
+    if (leafletPromise) return leafletPromise;
+    leafletPromise = new Promise((resolve) => {
+      const link = doc.createElement("link");
+      link.rel = "stylesheet"; link.href = LEAFLET + ".css";
+      doc.head.appendChild(link);
+      const sc = doc.createElement("script");
+      sc.src = LEAFLET + ".js"; sc.async = true;
+      sc.onload = () => resolve(win.L && typeof win.L.map === "function" ? win.L : null);
+      sc.onerror = () => resolve(null);
+      doc.head.appendChild(sc);
+    });
+    return leafletPromise;
+  }
+
+  function points(f, out) {
+    if (!f) return out;
+    if (f.t === "list") f.items.forEach((x) => points(x, out));
+    else if (f.t === "rec" || f.t === "sum") {
+      const by = {};
+      f.fields.forEach((x) => { by[x.n] = x.f; });
+      if (by.lat && by.lng) {
+        const lat = parseFloat(by.lat.v), lng = parseFloat(by.lng.v);
+        if (isFinite(lat) && isFinite(lng)) {
+          const name = by.name ? formText(by.name) : "";
+          const id = by.id ? formText(by.id) : name;
+          const range = by.rangeKm ? parseFloat(by.rangeKm.v) : NaN;
+          const info = f.fields.filter((x) => x.n !== "lat" && x.n !== "lng").map((x) => x.n + ": " + formText(x.f)).join("<br>");
+          out.push({ key: f.name + ":" + id, lat, lng, name, range, info, type: f.name });
+        }
+      }
+      f.fields.forEach((x) => { if (x.f.t === "list" || x.f.t === "rec" || x.f.t === "sum") points(x.f, out); });
+    }
+    return out;
+  }
+
+  function mapView(ctx, id, m, f) {
+    const box = el(ctx, "map:" + stableId(id), "div.top-map", () => {
+      const d = ctx.doc.createElement("div");
+      d.className = "top-map";
+      d.__layers = new Map();
+      return d;
+    });
+    box.__points = points(f, []);
+    box.__view = m;
+    loadLeaflet(ctx.doc).then((L) => {
+      if (!L) { box.textContent = box.__points.map((p) => `${p.name} (${p.lat.toFixed(4)}, ${p.lng.toFixed(4)})`).join(", "); return; }
+      if (!box.__map) {
+        box.__map = L.map(box, { zoomControl: true }).setView([+m.lat, +m.lng], +m.zoom);
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap" }).addTo(box.__map);
+        setTimeout(() => box.__map && box.__map.invalidateSize(), 0);
+      }
+      const seen = new Set();
+      box.__points.forEach((p) => {
+        seen.add(p.key);
+        let lay = box.__layers.get(p.key);
+        const circle = isFinite(p.range) && p.range > 0;
+        if (lay && lay.__circle !== circle) { lay.remove(); lay = null; }
+        if (!lay) {
+          lay = circle
+            ? L.circle([p.lat, p.lng], { radius: p.range * 1000, weight: 1, fillOpacity: 0.06 })
+            : L.circleMarker([p.lat, p.lng], { radius: 6, weight: 2, fillOpacity: 0.8 });
+          lay.__circle = circle;
+          lay.bindTooltip("", { permanent: !circle, direction: "right", offset: [6, 0], className: "top-map-label" });
+          lay.bindPopup("");
+          lay.addTo(box.__map);
+          box.__layers.set(p.key, lay);
+        } else lay.setLatLng([p.lat, p.lng]);
+        if (circle) lay.setRadius(p.range * 1000);
+        lay.setTooltipContent(p.name);
+        lay.setPopupContent("<b>" + p.name + "</b><br>" + p.info);
+      });
+      box.__layers.forEach((lay, k) => { if (!seen.has(k)) { lay.remove(); box.__layers.delete(k); } });
+    });
+    return box;
+  }
 
   // Fields in the order of the layout: the named ones first, then the rest.
   function ordered(fields, order) {

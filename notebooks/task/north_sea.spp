@@ -1,0 +1,129 @@
+//%% [markdown]
+// # The North Sea: a shared store of contacts, and radars that see part of it
+//
+// The first step of a coastguard picture, after
+// [the live-code note](../../docs/2026-12-09_live_code_applications.md) §6:
+//
+// - **The store** is one share with all contacts on the North Sea (radar
+//   contacts or AIS): a position and a velocity each. It takes events
+//   (`K.shareWithEvents`); the only event so far is `Advance seconds`.
+// - **The clock** is not a task. Every second the cell sends `Advance 60`
+//   to the store (`Clock.cell`, `lib/task_clock.spp`): one minute of sea time per second.
+//   Tasks only see a new version of the share.
+// - **The radars** each see the contacts within their range. The view is
+//   the store *filtered* (`inRange`), turned into points on a map by a
+//   layout hint (`U.Map`): the task is an ordinary view of a record; only
+//   the renderer knows it is a map. The same filter will later choose which
+//   contacts get a task (a keyed pool, `K.poolOver`).
+//
+// Next steps: contacts that change course and speed (an event `Course`),
+// and rescue operations for contacts in trouble.
+//%% [markdown]
+// ## Try it
+//
+// Run the notebook (**Run all**) and scroll to **The coastguard centre**.
+//
+// 1. The map shows three radar stations on the Dutch coast, each with its
+//    range (a circle), and the contacts inside a range. Sea time runs one
+//    minute per second.
+// 2. Watch a contact sail into a range: it appears on the map and in the
+//    table *In range*. One that sails out disappears.
+// 3. Pan and zoom the map: it stays where you put it while the contacts
+//    move. Click a contact or a circle for its details.
+// 4. Change a range in **The radars** (say `40` to `80` for Den Helder) and
+//    run the cells from there down: more contacts appear.
+//%%
+import "lib/text.spp" as T
+import "lib/list.spp" as L
+import "lib/shape.spp" as Sh
+import "lib/ui.spp" as U
+import "lib/task.spp" as K
+import "lib/task_clock.spp" as Clock
+//%% [markdown]
+// ## The store
+//
+// Positions are in metres east (`x`) and north (`y`) of a point in the
+// North Sea (53.5 N, 3.5 E); velocities in metres per second. Whole numbers,
+// so that a contact moves exactly as far on every engine.
+//%%
+::Contact = Contact !id !name !x !y !ve !vn
+
+::Sea = Sea !time contacts
+
+::SeaEvent = Advance !seconds
+
+seaTime s = case s (Sea t cs -> t)
+
+seaContacts s = case s (Sea t cs -> cs)
+
+move !dt c = case c (Contact i n x y ve vn -> Contact i n (x + ve * dt) (y + vn * dt) ve vn)
+
+onSea ev s = case ev (Advance dt -> K.Applied (Sea (seaTime s + dt) (L.map (move dt) (seaContacts s))))
+
+contacts0 =
+  [ Contact 1 "Nordic Star" 33106 (0 - 77924) 7 0
+  , Contact 2 "Maas Trader" 52970 (0 - 133584) 0 5
+  , Contact 3 "Wadden Pilot" 119183 5566 (0 - 3) 0
+  , Contact 4 "Ferry Texel" 84753 (0 - 57886) (0 - 1) 0
+  , Contact 5 "Dogger Fisher" (0 - 6621) 77924 3 (0 - 4)
+  , Contact 6 "Elbe Express" 165532 13358 (0 - 9) (0 - 1)
+  , Contact 7 "Humber Queen" (0 - 59592) (0 - 77924) 7 0
+  , Contact 8 "Zephyr" 62902 (0 - 94622) (0 - 1) 2
+  , Contact 9 "Rotterdam Bulk" 33106 (0 - 161414) 5 7
+  , Contact 10 "Helgoland Tug" 112562 11132 0 9
+  ]
+
+sea =: K.shareWithEvents "sea" (Sh.TUnknown "Sea") (Sea 0 contacts0) onSea
+//%% [markdown]
+// ## The radars
+//
+// A station has a name, a position (metres, like the contacts) and a range
+// in km. `inRange` is the filter on the store.
+//%%
+::Station = Station !sname !sx !sy !rangeKm
+
+stations =
+  [ Station "Den Helder" 83400 (0 - 60100) 40
+  , Station "IJmuiden" 71500 (0 - 115800) 40
+  , Station "Terschelling" 120500 (0 - 11100) 40
+  ]
+
+seenBy st c = case st (Station n sx sy r -> case c (Contact i nm x y ve vn ->
+  let dx = itof (x - sx), dy = itof (y - sy), rm = itof (r * 1000) in dx * dx + dy * dy < rm * rm))
+
+inRange c = L.any (\st -> seenBy st c) stations
+//%% [markdown]
+// ## The picture
+//
+// What the map shows: records with `lat` and `lng` (and `rangeKm` for a
+// circle). Metres become degrees around 53.5 N.
+//%%
+::Point = { !id : String, !name : String, !lat : Float, !lng : Float, !rangeKm : Int, !info : String }
+
+::Picture = { !radars : [Point], !contacts : [Point] }
+
+latOf y = 53.5 + itof y / 111320.0
+
+lngOf x = 3.5 + itof x / 66213.0
+
+knots ve vn = T.showFixed 1 (sqrt (itof (ve * ve + vn * vn)) * 1.944)
+
+stationPoint st = case st (Station n sx sy r -> Point (T.append "radar " n) n (latOf sy) (lngOf sx) r (T.concat ["range ", T.showInt r, " km"]))
+
+contactPoint c = case c (Contact i n x y ve vn -> Point (T.showInt i) n (latOf y) (lngOf x) 0 (T.concat [knots ve vn, " kn"]))
+
+picture s = Picture (L.map stationPoint stations) (L.map contactPoint (L.filter inRange (seaContacts s)))
+
+clock s = let m = seaTime s / 60 in T.concat ["Sea time ", T.showInt (m / 60), ":", if (m % 60 < 10) "0" "", T.showInt (m % 60), "  (", T.showInt (L.length (L.filter inRange (seaContacts s))), " of ", T.showInt (L.length (seaContacts s)), " contacts in range)"]
+
+centre s = K.both (K.viewWith "Clock" clock s) (K.both (K.viewAs "Radar picture" (Sh.ofCon Picture) (picture s)) (K.viewAs "In range" (Sh.TList (Sh.ofCon Point)) (picturePoints s)))
+
+picturePoints s = L.map contactPoint (L.filter inRange (seaContacts s))
+
+layout = U.Layout [U.ForType "Picture" [U.Map 53.0 4.6 8, U.HideLabel]]
+//%% [markdown]
+// ## The coastguard centre
+//
+// One sea minute per second: the clock sends `Advance 60` to the store.
+//%%
+Clock.cell layout 1000 sea (Advance 60) (K.withShared sea centre)

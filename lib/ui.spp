@@ -43,10 +43,11 @@ import "lib/shape.spp" as Sh
 // fields the fields of con. FText: a value we have no widget for (a list, an
 // unknown type), shown as text. FChoice selected labels: one of a list
 // (selected -1: none yet); FChoices selected labels: several (selected: the
-// indices).
+// indices). FList items: a list, the form of every element (only shown,
+// never edited).
 ::Form = FInt !text | FFloat !text | FStr !text | FChar !text | FBool !state
        | FRec !name fields | FSum !name !con alts fields | FText !text
-       | FChoice !selected labels | FChoices selected labels
+       | FChoice !selected labels | FChoices selected labels | FList items
 
 ::FormField = FormField !name !form
 
@@ -69,11 +70,17 @@ import "lib/shape.spp" as Sh
 // Width css: the width of an input ("6em"). HideDisabled: a step shows only
 // the buttons that are enabled. Class name: an extra CSS class, so a
 // stylesheet can style this part (styling stays in CSS).
+// Map lat lng zoom: show a view as a map (OpenStreetMap), centred on lat lng
+// at this zoom level. Every record in the value with the fields `lat` and
+// `lng` (floats) is a point; its `name` is the label, and a field `rangeKm`
+// above 0 makes it a circle of that radius (km); `id` keeps a point the same
+// point while it moves. The renderer moves the points in place,
+// so the map keeps its own pan and zoom while the value changes.
 ::Layout = Layout rules
 
 ::Rule = ForId !key hints | ForField !name hints | ForType !name hints | ForAction !label hints
 
-::Hint = Horizontal | Columns !n | HideLabel | Order names | Hidden | Width !css | HideDisabled | Class !name
+::Hint = Horizontal | Columns !n | HideLabel | Order names | Hidden | Width !css | HideDisabled | Class !name | Map !lat !lng !zoom
 
 noLayout = Layout Nil
 
@@ -99,6 +106,7 @@ form ty has v =
     (Sh.TBool -> FBool (if has (if (Sh.dyn v) 1 0) (0 - 1)))
     (Sh.TRec n fs -> FRec n (fieldForms fs has v 0))
     (Sh.TSum n as -> sumForm ty n has v)
+    (Sh.TList e -> if has (FList (L.map (form e True) (Sh.dyn v))) (FText ""))
     (_ -> FText (shown ty has v))
 
 shown ty has v = if has (Sh.showAs ty v) ""
@@ -147,6 +155,7 @@ hintJson h =
     (Width w -> ("width", str w))
     (HideDisabled -> ("hideDisabled", "true"))
     (Class c -> ("class", str c))
+    (Map la lo z -> ("map", obj [("lat", T.showFixed 5 la), ("lng", T.showFixed 5 lo), ("zoom", T.showInt z)]))
 
 // The content of a `@@ui` block: the tree, and on a second line the layout.
 withLayout l u = T.concat [json u, T.fromChar (chr 10), layoutJson l]
@@ -165,6 +174,7 @@ formJson f =
     (FSum n c as fs -> obj [("t", str "sum"), ("name", str n), ("con", str c), ("alts", arr (L.map str as)), ("fields", arr (L.map fieldJson fs))])
     (FChoice k ls -> obj [("t", str "choice"), ("v", T.showInt k), ("opts", arr (L.map str ls))])
     (FChoices ks ls -> obj [("t", str "choices"), ("v", arr (L.map T.showInt ks)), ("opts", arr (L.map str ls))])
+    (FList fs -> obj [("t", str "list"), ("items", arr (L.map formJson fs))])
 
 prim t s = obj [("t", str t), ("v", str s)]
 

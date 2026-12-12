@@ -3517,6 +3517,14 @@ window.WEBSAPL_TREE = [
         "isBinary": false
       },
       {
+        "name": "task_clock.spp",
+        "path": "lib/task_clock.spp",
+        "type": "file",
+        "ext": ".spp",
+        "size": 1052,
+        "isBinary": false
+      },
+      {
         "name": "task_live.spp",
         "path": "lib/task_live.spp",
         "type": "file",
@@ -3585,7 +3593,7 @@ window.WEBSAPL_TREE = [
         "path": "lib/ui.spp",
         "type": "file",
         "ext": ".spp",
-        "size": 8437,
+        "size": 9259,
         "isBinary": false
       },
       {
@@ -3806,7 +3814,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/battlefield.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 4127,
+            "size": 4820,
             "isBinary": false
           },
           {
@@ -3814,7 +3822,7 @@ window.WEBSAPL_TREE = [
             "path": "notebooks/task/index.spp",
             "type": "file",
             "ext": ".spp",
-            "size": 2912,
+            "size": 3169,
             "isBinary": false
           },
           {
@@ -3855,6 +3863,14 @@ window.WEBSAPL_TREE = [
             "type": "file",
             "ext": ".spp",
             "size": 2531,
+            "isBinary": false
+          },
+          {
+            "name": "north_sea.spp",
+            "path": "notebooks/task/north_sea.spp",
+            "type": "file",
+            "ext": ".spp",
+            "size": 5471,
             "isBinary": false
           },
           {
