@@ -1927,6 +1927,7 @@ function nbR2wCallTool(cs, mod, fnName, argStr) {
   const { sess } = cs;
   const tP0 = performance.now();
   sess.output();
+  sess.errors();   // only what this call writes goes with a trap
   let argRoot = 0, resRoot = 0;
   try {
     argRoot = sess.rootString(argStr);
@@ -1936,7 +1937,11 @@ function nbR2wCallTool(cs, mod, fnName, argStr) {
     nbR2wProfAdd(NB_R2W_PROF_STAP[fnName] || fnName, performance.now() - tP0);
     return { rc, output };
   } catch (err) {
+    // what the runtime wrote to stderr before it stopped (rt_fail: "error: out of memory ...")
+    let why = "";
+    try { why = sess.errors().join("\n").trim(); } catch (_) {}
     nbR2wCompilerSession = null;
+    if (why && err && typeof err === "object") err.message = `${why} (${fnName}: ${err.message})`;
     throw err;
   } finally {
     if (argRoot) try { sess.rootFree(argRoot); } catch (_) {}
@@ -2764,13 +2769,16 @@ async function nbR2wRun(input, onProgress) {
 
     const tR0 = performance.now();
     sess.output(); // drain
+    sess.errors();
     if (onProgress) onProgress(`@@begin ${ec.n}\n`);
     let rRoot;
     try {
       rRoot = sess.call(compiled.modHandle, fnGo, []);
     } catch (err) {
       runMs += Math.round(performance.now() - tR0);
-      const partial = sess.output().join("\n");
+      let partial = sess.output().join("\n");
+      // what the runtime wrote to stderr before it stopped (rt_fail: "error: ...")
+      try { const why = sess.errors().join("\n").trim(); if (why) partial = partial ? `${partial}\n${why}` : why; } catch (_) {}
       if (partial) { out.push(partial); if (onProgress) onProgress(partial + "\n"); }
       nbR2wSession = null;
       return { output: out.join("\n") + (out.length ? "\n" : ""), trapped: true, restarted: true, saved: [], ms: { compile: compileMs, run: runMs, prof: nbR2wProfOut() } };
