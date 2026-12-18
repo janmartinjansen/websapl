@@ -1,0 +1,608 @@
+// generate: makes the files in vm/gen/ from the instruction table
+// vm/instructions.tab (docs/2026-10-11_vm_uit_leesbare_bronnen_plan.md, §2).
+// Run: bash vm/generate.sh (reads the target directory from stdin).
+//
+// Output:
+//   opcodes.h    enum InstructionType and enum _Aux, with explicit numbers
+//   lengths.inc  jmvmInstrLen (the length of the instruction at p[i]) and
+//                jmvmCodeOperand (which operand makeCode relocates)
+//   names.inc    the names of the opcodes and the subcodes, for traces
+//   operands.inc the kinds of operands per instruction (resolving labels etc.)
+//   dispatch_table_goto.inc, dispatch_table_switch.inc, dispatch_goto.inc, dispatch_switch.inc,
+//   dispatch_*_musttail.inc
+//                the dispatch loop: the bodies from vm/instr/ with their labels
+// plus the generated blocks in laadformaat/link.cfp, sapl_compiler/jvb_asm.cfp
+// and lib/codehash.spp (between the BEGIN/EINDE GEGENEREERD lines).
+//
+// The table is checked strictly: ascending numbers without a gap, only
+// known kinds of operands, `rel*n` only after an `n`, `float?k` only after
+// an operand. An error stops with a message (error).
+//
+// Sapl rules (docs/sapl_programmeer_regels.md): text as a char list,
+// compare with `same`.
+//
+// The Sapl code and the comments this generator writes into link.cfp,
+// jvb_asm.cfp and codehash.spp (lkGOnbekend, jaEigen_<ENUM>, the markers,
+// ...) belong to those files and are still Dutch: they change with them.
+
+#import "lib/stdlib.cfp"
+
+::Ins = Op !nr enm lab name ops own notext expl | Aux !nr enm name ops own notext expl
+::Tab = Tab ops auxs
+::Opt = None | Some x
+
+// --- text -----------------------------------------------------------------------
+
+t s = str2list s
+
+same xs ys = case xs (Nil -> empty ys) (Cons x r -> sameC x r ys)
+sameC x r ys = case ys (Nil -> False) (Cons y s -> if (x == y) (same r s) False)
+
+empty xs = case xs (Nil -> True) (Cons x r -> False)
+
+startsWith pre xs = case pre (Nil -> True) (Cons p r -> startsWithC p r xs)
+startsWithC p r xs = case xs (Nil -> False) (Cons x s -> if (p == x) (startsWith r s) False)
+
+isWhite c = if (c == ' ') True (c == '\t')
+
+lines cs = linesAcc cs Nil
+linesAcc cs cur = case cs (Nil -> Cons (reverse cur) Nil) (Cons c r -> linesC c r cur)
+linesC c r cur = if (c == '\n') (Cons (reverse cur) (linesAcc r Nil)) (linesAcc r (Cons c cur))
+
+words cs = case cs (Nil -> Nil) (Cons c r -> wordsC c r cs)
+wordsC c r cs = if (isWhite c) (words r) (Cons (untilWhite cs) (words (afterWhite cs)))
+untilWhite cs = case cs (Nil -> Nil) (Cons c r -> untilWhiteC c r)
+untilWhiteC c r = if (isWhite c) Nil (Cons c (untilWhite r))
+afterWhite cs = case cs (Nil -> Nil) (Cons c r -> if (isWhite c) cs (afterWhite r))
+
+digits cs = digitsAcc cs 0
+digitsAcc cs !acc = case cs (Nil -> acc) (Cons c r -> digitsC c r acc)
+digitsC c r !acc = if ((c >= '0') /\ (c <= '9')) (digitsAcc r (acc * 10 + (c - '0'))) (error (strappend "generate: not a number: " (strappend (list2str (Cons c r)) "\n")))
+
+// words with a space in between
+withSpaces ws = case ws (Nil -> Nil) (Cons w r -> withSpacesC w r)
+withSpacesC w r = case r (Nil -> w) (Cons x s -> append w (Cons ' ' (withSpaces r)))
+
+joinLines ls = case ls (Nil -> Nil) (Cons l r -> append l (Cons '\n' (joinLines r)))
+
+// cs padded with spaces to width n
+pad !n cs = append cs (spaces (n - length cs))
+spaces !n = if (n <= 0) Nil (Cons ' ' (spaces (n - 1)))
+
+// --- reading the table ------------------------------------------------------------
+
+readTable cs = makeTab (allSome (map parseLine (lines cs))) Nil Nil
+
+allSome ms = case ms (Nil -> Nil) (Cons m r -> allSomeC m r)
+allSomeC m r = case m (None -> allSome r) (Some x -> Cons x (allSome r))
+
+parseLine cs = parseWords (words cs)
+parseWords ws = case ws (Nil -> None) (Cons w r -> parseW w r)
+parseW w r =
+  if (startsWith (t "#") w) None
+  (if (same w (t "op")) (Some (parseOp r))
+  (if (same w (t "aux")) (Some (parseAux r))
+  (error (strappend "generate: unknown line starting with " (strappend (list2str w) "\n")))))
+
+// op <nr> <ENUM> <c-label> <name> [operands] [-- explanation]
+parseOp ws = case ws (Nil -> tooShort) (Cons nr r -> parseOp1 nr r)
+parseOp1 nr ws = case ws (Nil -> tooShort) (Cons e r -> parseOp2 nr e r)
+parseOp2 nr e ws = case ws (Nil -> tooShort) (Cons l r -> parseOp3 nr e l r)
+parseOp3 nr e l ws = case ws (Nil -> tooShort) (Cons n r -> checkFlags e (untilDash r) <#> Op (digits nr) e l n (withoutFlags (untilDash r)) (hasFlag (t "@own") (untilDash r)) (hasFlag (t "@notext") (untilDash r)) (withSpaces (afterDash r)))
+
+// aux <nr> <Enum> <name> [operands] [-- explanation]
+parseAux ws = case ws (Nil -> tooShort) (Cons nr r -> parseAux1 nr r)
+parseAux1 nr ws = case ws (Nil -> tooShort) (Cons e r -> parseAux2 nr e r)
+parseAux2 nr e ws = case ws (Nil -> tooShort) (Cons n r -> checkFlags e (untilDash r) <#> Aux (digits nr) e n (withoutFlags (untilDash r)) (hasFlag (t "@own") (untilDash r)) (hasFlag (t "@notext") (untilDash r)) (withSpaces (afterDash r)))
+
+tooShort = error "generate: line too short\n"
+
+// flags (@...) are among the operands but do not count
+withoutFlags ws = case ws (Nil -> Nil) (Cons w r -> if (startsWith (t "@") w) (withoutFlags r) (Cons w (withoutFlags r)))
+hasFlag v ws = case ws (Nil -> False) (Cons w r -> if (same v w) True (hasFlag v r))
+checkFlags e ws = case ws (Nil -> 0) (Cons w r -> if (startsWith (t "@") w) (if (memberOf w (map t (Cons "@own" (Cons "@notext" Nil)))) (checkFlags e r) (err e (append (t "unknown flag ") w))) (checkFlags e r))
+
+untilDash ws = case ws (Nil -> Nil) (Cons w r -> if (same w (t "--")) Nil (Cons w (untilDash r)))
+afterDash ws = case ws (Nil -> Nil) (Cons w r -> if (same w (t "--")) r (afterDash r))
+
+makeTab is ops auxs = case is (Nil -> Tab (reverse ops) (reverse auxs)) (Cons i r -> makeTabC i r ops auxs)
+makeTabC i r ops auxs = case i (Op nr e l n os ow nt u -> makeTab r (Cons i ops) auxs) (Aux nr e n os ow nt u -> makeTab r ops (Cons i auxs))
+
+// --- checks -------------------------------------------------------------------------
+
+checkTab tab = case tab (Tab ops auxs -> checkNrs ops 0 <#> checkNrs auxs 0 <#> checkAll ops <#> checkAll auxs <#> checkCounts ops <#> checkCounts auxs <#> tab)
+
+checkNrs is !k = case is (Nil -> 0) (Cons i r -> checkNr i r k)
+checkNr i r !k =
+  if (insNr i == k) (checkNrs r (k + 1))
+  (error (strappend "generate: numbers not ascending without a gap, expected " (strappend (list2str (itoa k)) (strappend " at " (strappend (list2str (insEnum i)) "\n")))))
+
+checkAll is = case is (Nil -> 0) (Cons i r -> checkOps (insEnum i) (insOps i) False False <#> checkAll r)
+
+// hasN: an `n` comes before; hasOp: an operand comes before
+checkOps e os hasN hasOp = case os (Nil -> 0) (Cons o r -> checkOp e o r hasN hasOp)
+checkOp e o r hasN hasOp =
+  if (same o (t "rel*n")) (if hasN (checkOps e r hasN True) (err e (t "rel*n without an n before it")))
+  (if (startsWith (t "float?") o) (if hasOp (checkOps e r hasN True) (err e (t "float?k without an operand before it")))
+  (if (same o (t "n")) (checkOps e r True True)
+  (if (isKind o) (checkOps e r hasN True)
+  (err e (append (t "unknown kind of operand ") o)))))
+
+isKind o = memberOf o (map t (Cons "int" (Cons "char" (Cons "rel" (Cons "code" (Cons "func" (Cons "str" (Cons "caf" (Cons "type" Nil)))))))))
+memberOf x ys = case ys (Nil -> False) (Cons y r -> if (same x y) True (memberOf x r))
+
+err e msg = error (list2str (append (t "generate: ") (append e (append (t ": ") (append msg (t "\n"))))))
+
+insNr i = case i (Op nr e l n os ow nt u -> nr) (Aux nr e n os ow nt u -> nr)
+insEnum i = case i (Op nr e l n os ow nt u -> e) (Aux nr e n os ow nt u -> e)
+insName i = case i (Op nr e l n os ow nt u -> n) (Aux nr e n os ow nt u -> n)
+insOps i = case i (Op nr e l n os ow nt u -> os) (Aux nr e n os ow nt u -> os)
+insExpl i = case i (Op nr e l n os ow nt u -> u) (Aux nr e n os ow nt u -> u)
+insOwn i = case i (Op nr e l n os ow nt u -> ow) (Aux nr e n os ow nt u -> ow)
+insNoText i = case i (Op nr e l n os ow nt u -> nt) (Aux nr e n os ow nt u -> nt)
+
+// --- C: common --------------------------------------------------------------------
+
+headerC = joinLines (map t (Cons "// GENERATED by vm/generate.cfp from vm/instructions.tab: do not edit" (Cons "// by hand; change the table and run `bash vm/generate.sh`." Nil)))
+
+// --- opcodes.h ----------------------------------------------------------------------
+
+genOpcodesH tab = case tab (Tab ops auxs -> genOpcodesH2 ops auxs)
+genOpcodesH2 ops auxs =
+  append headerC (append (t "#ifndef JMVM_GEN_OPCODES_H\n#define JMVM_GEN_OPCODES_H\n\nenum InstructionType {\n")
+  (append (joinLines (map enumLine ops))
+  (append (t "    EOP = ") (append (itoa (length ops)) (append (t "    // end of the table\n};\n\nenum _Aux {\n")
+  (append (joinLines (map enumLine auxs))
+  (append (t "};\n\n#define JMVM_NUM_OPCODES ") (append (itoa (length ops))
+  (append (t "\n#define JMVM_NUM_AUX ") (append (itoa (length auxs)) (t "\n\n#endif\n")))))))))))
+
+enumLine i = enumLineU (append (t "    ") (append (insEnum i) (append (t " = ") (append (itoa (insNr i)) (t ","))))) (insExpl i)
+enumLineU core u = if (empty u) core (append (pad 32 core) (append (t "  // ") u))
+
+// --- lengths.inc --------------------------------------------------------------------
+
+genLength tab = case tab (Tab ops auxs -> genLength2 ops auxs)
+genLength2 ops auxs =
+  append headerC (append (t "\n// The length in words (with the opcode) of the instruction at p[i]; -1 for an\n// unknown opcode or subcode.\nstatic inline long jmvmInstrLen(const CodeWord* p, long i) {\n    switch (p[i]) {\n")
+  (append (joinLines (map (lenCase 1 (t "        ")) (filter hasLength (filter isNotAux ops))))
+  (append (t "        case _AUX:\n            switch (p[i + 1]) {\n")
+  (append (joinLines (map (lenCase 2 (t "                ")) auxs))
+  (append (t "                default: return -1;\n            }\n        default: return -1;\n    }\n}\n\n// The operand that makeCode turns from a relative into an absolute code address\n// (a pointer) (kind `code`), as a position after the opcode; 0: none.\nstatic inline int jmvmCodeOperand(CodeWord op) {\n    switch (op) {\n")
+  (append (joinLines (map codeCase (filter hasCode ops)))
+  (t "        default: return 0;\n    }\n}\n")))))))
+
+isNotAux i = if (same (insEnum i) (t "_AUX")) False True
+
+// A retired opcode (c-label `-`, 18 October 2026): the number and the enum
+// stay (the ABI of .jvb), but there is no body and no length, so makeCode,
+// the linker and gen1's assembler no longer know it.
+isRetired i = case i (Op nr e l n os ow nt u -> same l (t "-")) (Aux nr e n os ow nt u -> False)
+notRetired i = if (isRetired i) False True
+
+// A superinstruction (c-label `fu_...`, 1 November 2026, vm/instr/super.c):
+// makeCode puts it in at load time; it does not exist in a file. It has
+// a body, but for the length and the text form it counts as retired.
+isSuper i = case i (Op nr e l n os ow nt u -> startsWith (t "fu_") l) (Aux nr e n os ow nt u -> False)
+hasLength i = if (isRetired i) False (if (isSuper i) False True)
+
+lenCase !b ind i = append ind (append (t "case ") (append (insEnum i) (append (t ": return ") (append (lenC b (insOps i)) (t ";")))))
+
+// The length as a C expression: the fixed part plus one term per variable part.
+// pos: the position of the next operand; prev: that of the previous operand;
+// npos: that of the last `n`.
+lenC !b os = lenCW os b (0 - 1) (0 - 1) Nil
+lenCW os !pos !prev !npos terms = case os (Nil -> append (itoa pos) terms) (Cons o r -> lenCO o r pos prev npos terms)
+lenCO o r !pos !prev !npos terms =
+  if (same o (t "rel*n")) (lenCW r pos prev npos (append terms (append (t " + p[i + ") (append (itoa npos) (t "]")))))
+  (if (startsWith (t "float?") o) (lenCW r pos prev npos (append terms (append (t " + (p[i + ") (append (itoa prev) (append (t "] == ") (append (drop 6 o) (t " ? 1 : 0)")))))))
+  (if (same o (t "n")) (lenCW r (pos + 1) pos pos terms)
+  (lenCW r (pos + 1) pos npos terms)))
+
+hasCode i = if (codePos (insOps i) 1 > 0) True False
+codePos os !pos = case os (Nil -> 0) (Cons o r -> if (same o (t "code")) pos (codePos r (pos + 1)))
+codeCase i = append (t "        case ") (append (insEnum i) (append (t ": return ") (append (itoa (codePos (insOps i) 1)) (t ";"))))
+
+// --- names.inc ----------------------------------------------------------------------
+
+genNames tab = case tab (Tab ops auxs -> genNames2 ops auxs)
+genNames2 ops auxs =
+  append headerC (append (t "\n// The names of the opcodes and of the subcodes of _AUX, as in a trace and\n// (where it exists) in the text form .jmvm.\nstatic const char* const jmvm_op_names[JMVM_NUM_OPCODES] = {\n")
+  (append (joinLines (map nameLine ops))
+  (append (t "};\n\nstatic const char* const jmvm_aux_names[JMVM_NUM_AUX] = {\n")
+  (append (joinLines (map nameLine auxs)) (t "};\n")))))
+
+nameLine i = append (t "    \"") (append (nameOf i) (t "\","))
+nameOf i = if (same (insName i) (t "-")) (t "aux") (insName i)
+
+// --- operands.inc -------------------------------------------------------------------
+
+genOperands tab = case tab (Tab ops auxs -> genOperands2 ops auxs)
+genOperands2 ops auxs =
+  append headerC (append (t "\n// The kinds of operands per instruction (see the head of vm/instructions.tab),\n// for code that walks the words of an instruction: resolving labels, relocating.\n// floatIf: with JS_FLOAT the float word is only there if the operand before it\n// has this value.\nenum JmvmKind { JS_INT, JS_CHAR, JS_REL, JS_CODE, JS_FUNC, JS_STR, JS_CAF, JS_N, JS_RELN, JS_FLOAT, JS_TYPE };\nstruct JmvmOperands { signed char count; signed char kind[4]; signed char floatIf; };\n\nstatic const JmvmOperands jmvm_op_operands[JMVM_NUM_OPCODES] = {\n")
+  (append (joinLines (map operandLine ops))
+  (append (t "};\n\nstatic const JmvmOperands jmvm_aux_operands[JMVM_NUM_AUX] = {\n")
+  (append (joinLines (map operandLine auxs)) (t "};\n")))))
+
+operandLine i =
+  append (pad 28 (append (t "    /* ") (append (insEnum i) (t " */"))))
+  (append (t "{") (append (itoa (length (insOps i))) (append (t ", {") (append (kindsC (insOps i)) (append (t "}, ") (append (floatIf (insOps i)) (t "},")))))))
+
+kindsC os = case os (Nil -> Nil) (Cons o r -> kindsCC o r)
+kindsCC o r = case r (Nil -> kindC o) (Cons x s -> append (kindC o) (append (t ", ") (kindsC r)))
+
+kindC o =
+  if (same o (t "int")) (t "JS_INT")
+  (if (same o (t "char")) (t "JS_CHAR")
+  (if (same o (t "rel")) (t "JS_REL")
+  (if (same o (t "code")) (t "JS_CODE")
+  (if (same o (t "func")) (t "JS_FUNC")
+  (if (same o (t "str")) (t "JS_STR")
+  (if (same o (t "caf")) (t "JS_CAF")
+  (if (same o (t "type")) (t "JS_TYPE")
+  (if (same o (t "n")) (t "JS_N")
+  (if (same o (t "rel*n")) (t "JS_RELN")
+  (if (startsWith (t "float?") o) (t "JS_FLOAT")
+  (error (strappend "generate: kind without a C name: " (strappend (list2str o) "\n")))))))))))))
+
+floatIf os = case os (Nil -> t "0") (Cons o r -> if (startsWith (t "float?") o) (drop 6 o) (floatIf r))
+
+checkCount i = if (length (insOps i) > 4) (err (insEnum i) (t "more than 4 operands (JmvmOperands.kind)")) 0
+checkCounts is = case is (Nil -> 0) (Cons i r -> checkCount i <#> checkCounts r)
+
+// --- Sapl: blocks in the files that use the table -----------------------------------
+// The generator writes Sapl code directly into laadformaat/link.cfp (and
+// sapl_compiler/jvb_asm.cfp, lib/codehash.spp), between a BEGIN and an EINDE
+// line, with that file's prefix. No shared file to import: link.cfp is a
+// module without imports in the REPL, and jvb_asm.cfp is part of gen1.
+
+beginMarker = t "// === BEGIN GEGENEREERD door vm/generate.cfp uit vm/instructions.tab: niet met de hand bewerken (bash vm/generate.sh) ==="
+endMarker = t "// === EINDE GEGENEREERD ==="
+
+// Replace the block between the markers in the lines of a file.
+replaceBlock ls new = case ls (Nil -> error "generate: no line '// === BEGIN GEGENEREERD' in the file\n") (Cons l r -> replaceBlockC l r new)
+replaceBlockC l r new = if (startsWith (t "// === BEGIN GEGENEREERD") l) (Cons beginMarker (append new (Cons endMarker (afterEnd r)))) (Cons l (replaceBlock r new))
+afterEnd ls = case ls (Nil -> error "generate: no line '// === EINDE GEGENEREERD' in the file\n") (Cons l r -> if (startsWith (t "// === EINDE GEGENEREERD") l) r (afterEnd r))
+
+// lines joined again, with exactly the line ends that were there
+withNewlines ls = case ls (Nil -> Nil) (Cons l r -> withNewlinesC l r)
+withNewlinesC l r = case r (Nil -> l) (Cons x s -> append l (Cons '\n' (withNewlines r)))
+
+// The length as a Sapl expression, with `w` the word access (e.g. "lkjWord j"):
+// the fixed part, the counts (rel*n) and possibly one float word. With a
+// float: if (...) (L+1) L.
+::LenInfo = LenInfo !fixed nps fl
+::Fl = Fl !pos k
+
+lenInfo !b os = lenInfoW os b (0 - 1) (0 - 1) Nil None
+lenInfoW os !pos !prev !npos nps fl = case os (Nil -> LenInfo pos (reverse nps) fl) (Cons o r -> lenInfoO o r pos prev npos nps fl)
+lenInfoO o r !pos !prev !npos nps fl =
+  if (same o (t "rel*n")) (lenInfoW r pos prev npos (Cons npos nps) fl)
+  (if (startsWith (t "float?") o) (lenInfoW r pos prev npos nps (Some (Fl prev (drop 6 o))))
+  (if (same o (t "n")) (lenInfoW r (pos + 1) pos pos nps fl)
+  (lenInfoW r (pos + 1) pos npos nps fl)))
+
+saplLen w li = case li (LenInfo fixed nps fl -> saplLenF w fixed nps fl)
+saplLenF w !fixed nps fl = case fl (None -> saplSum w fixed nps) (Some f -> saplLenFl w fixed nps f)
+saplLenFl w !fixed nps f = case f (Fl p k -> append (t "(if (") (append (wordAt w p) (append (t " == ") (append k (append (t ") ") (append (saplSum w (fixed + 1) nps) (append (t " ") (append (saplSum w fixed nps) (t ")")))))))))
+saplSum w !fixed nps = case nps (Nil -> itoa fixed) (Cons p r -> append (t "(") (append (itoa fixed) (append (saplTerms w nps) (t ")"))))
+saplTerms w nps = case nps (Nil -> Nil) (Cons p r -> append (t " + ") (append (wordAt w p) (saplTerms w r)))
+wordAt w !p = append w (append (t " (i + ") (append (itoa p) (t ")")))
+
+// A search tree over the numbers: consecutive numbers with the same expression
+// become one range, and the tree splits in the middle (`v`: the variable).
+::Rng = Rng !lo !hi e
+rngLo r = case r (Rng lo hi e -> lo)
+rngE r = case r (Rng lo hi e -> e)
+firstOf xs = case xs (Nil -> error "generate: empty list\n") (Cons x r -> x)
+
+merge rs = case rs (Nil -> Nil) (Cons r rest -> mergeC r rest)
+mergeC r rest = case rest (Nil -> Cons r Nil) (Cons s more -> mergeRS r s more)
+mergeRS r s more = if (same (rngE r) (rngE s)) (mergeC (Rng (rngLo r) (rngHi s) (rngE r)) more) (Cons r (mergeC s more))
+rngHi r = case r (Rng lo hi e -> hi)
+
+tree v rs = treeN v rs (length rs)
+treeN v rs !n = if (n == 1) (rngE (firstOf rs)) (treeSplit v rs (n / 2))
+treeSplit v rs !k =
+  let left = take k rs, right = drop k rs in
+  append (t "(if (") (append v (append (t " < ") (append (itoa (rngLo (firstOf right))) (append (t ") ") (append (treeN v left k) (append (t " ") (append (treeN v right (length right)) (t ")"))))))))
+
+// the length of one instruction as a range (for _AUX: to the subcodes)
+lenRng pre w !b i =
+  if (hasLength i) (lenRngB pre w b i) (Rng (insNr i) (insNr i) (append (t "(") (append pre (t "GOnbekend 0)"))))
+
+lenRngB pre w !b i =
+  if (same (insEnum i) (t "_AUX")) (Rng (insNr i) (insNr i) (append (t "(") (append pre (append (t "GLenAux j i (") (append (wordAt w 1) (t "))"))))))
+  (Rng (insNr i) (insNr i) (saplLen w (lenInfo b (insOps i))))
+
+// The position (from the opcode) of the operand of one of these kinds, or 0.
+// Only before a variable part (then the position is fixed); at most one.
+kindPos e os kinds !pos = case os (Nil -> 0) (Cons o r -> kindPosC e o r kinds pos)
+kindPosC e o r kinds !pos =
+  if (memberOf o kinds) (if (kindPos e r kinds (pos + 1) > 0) (err e (t "two operands of a kind the linker adjusts")) pos)
+  (if (same o (t "rel*n")) (if (kindPos e r kinds pos > 0) (err e (t "an operand to adjust after a variable part")) 0)
+  (if (startsWith (t "float?") o) (kindPos e r kinds pos)
+  (kindPos e r kinds (pos + 1))))
+
+posChain v is kinds !b = case is (Nil -> t "0") (Cons i r -> posChainC v i r kinds b (kindPos (insEnum i) (insOps i) kinds b))
+posChainC v i r kinds !b !p =
+  if (p == 0) (posChain v r kinds b)
+  (append (t "(if (") (append v (append (t " == ") (append (itoa (insNr i)) (append (t ") ") (append (itoa p) (append (t " ") (append (posChain v r kinds b) (t ")")))))))))
+
+// <pre>G<name>Pos !op sub = if (op == 50) (<pre>G<name>PosAux sub) <chain over ops>
+// <pre>G<name>PosAux !sub = <chain over the subcodes>
+posFunctions pre name ops auxs kinds =
+  Cons (posHead pre name (t "Pos !op sub = if (op == 50) (") (append (posName pre name (t "PosAux sub) ")) (posChain (t "op") ops kinds 1)))
+  (Cons (posHead pre name (t "PosAux !sub = ") (posChain (t "sub") auxs kinds 2)) Nil)
+
+posName pre name rest = append pre (append (t "G") (append name rest))
+posHead pre name middle rest = append (posName pre name middle) rest
+
+constLine pre kindName i = append pre (append kindName (append (t "_") (append (insEnum i) (append (t " = ") (itoa (insNr i))))))
+
+// The block for link.cfp (prefix lk, words via lkjWord j).
+linkBlock tab = case tab (Tab ops auxs -> linkBlock2 (t "lk") (t "lkjWord j") ops auxs)
+linkBlock2 pre w ops auxs =
+  concatAll (Cons (map t (Cons "// The opcodes and the subcodes of _AUX." Nil))
+  (Cons (map (constLine pre (t "Op")) ops)
+  (Cons (map (constLine pre (t "Aux")) auxs)
+  (Cons (map t (Cons "" (Cons "// The length of the instruction at i (opcode op); an unknown opcode or subcode is an error." Nil)))
+  (Cons (lenFunctions pre w ops auxs)
+  (Cons (map t (Cons "" (Cons "// The position (from the opcode) of the operand the linker adjusts, or 0: an" (Cons "// address (code/func), a string (str), a type id (type), a CAF (caf)." Nil))))
+  (Cons (posFunctions pre (t "Adres") ops auxs (map t (Cons "code" (Cons "func" Nil))))
+  (Cons (posFunctions pre (t "Str") ops auxs (map t (Cons "str" Nil)))
+  (Cons (posFunctions pre (t "Type") ops auxs (map t (Cons "type" Nil)))
+  (Cons (posFunctions pre (t "Caf") ops auxs (map t (Cons "caf" Nil))) Nil))))))))))
+
+// The block for lib/codehash.spp (prefix ch, words via chW j): the
+// opcodes, the length, and the position of an address, string, type id, CAF and
+// jump (rel, or the first of rel*n) per instruction (28 October 2026).
+chBlock tab = case tab (Tab ops auxs -> chBlock2 (t "ch") (t "chW j") ops auxs)
+chBlock2 pre w ops auxs =
+  concatAll (Cons (map t (Cons "// The opcodes and the subcodes of _AUX." Nil))
+  (Cons (map (constLine pre (t "Op")) ops)
+  (Cons (map (constLine pre (t "Aux")) auxs)
+  (Cons (map t (Cons "" (Cons "// The length of the instruction at i (opcode op); an unknown opcode or subcode is an error." Nil)))
+  (Cons (lenFunctions pre w ops auxs)
+  (Cons (map t (Cons "" (Cons "// The position (from the opcode) of an operand of this kind, or 0: an address" (Cons "// (code/func), a string, a type id, a CAF, a jump (rel, or the first of rel*n)." Nil))))
+  (Cons (posFunctions pre (t "Adres") ops auxs (map t (Cons "code" (Cons "func" Nil))))
+  (Cons (posFunctions pre (t "Str") ops auxs (map t (Cons "str" Nil)))
+  (Cons (posFunctions pre (t "Type") ops auxs (map t (Cons "type" Nil)))
+  (Cons (posFunctions pre (t "Caf") ops auxs (map t (Cons "caf" Nil)))
+  (Cons (posFunctions pre (t "Rel") ops auxs (map t (Cons "rel" (Cons "rel*n" Nil)))) Nil)))))))))))
+
+concatAll xss = case xss (Nil -> Nil) (Cons xs r -> append xs (concatAll r))
+
+lenFunctions pre w ops auxs =
+  Cons (lenFunction pre (t "GLen j !i !op") (t "op") 0 (length ops - 1) (tree (t "op") (merge (map (lenRng pre w 1) ops))))
+  (Cons (lenFunction pre (t "GLenAux j !i !sub") (t "sub") 1 (length auxs - 1) (tree (t "sub") (merge (map (lenRng pre w 2) auxs))))
+  (Cons (append pre (t "GOnbekend !k = if (k == 0) (error \"loadcode: onbekende opcode\") (error \"loadcode: onbekende subcode van _AUX\")")) Nil))
+
+// head = if (v < 0) (unknown) (if (v > max) (unknown) tree)
+lenFunction pre hd v !k !max bm =
+  let unk = append (t "(") (append pre (append (t "GOnbekend ") (append (itoa k) (t ")")))) in
+  append pre (append hd (append (t " = if (") (append v (append (t " < 0) ") (append unk (append (t " (if (") (append v (append (t " > ") (append (itoa max) (append (t ") ") (append unk (append (t " ") (append bm (t ")"))))))))))))))
+
+// --- the block for sapl_compiler/jvb_asm.cfp ----------------------------------------
+// gen1 gives an instruction as short text ("tailcall 0" plus target name); jvb_asm
+// looks the mnemonic up by its hash (h = h * 131 + char, mod 1000000007,
+// like jaHash) and makes the words. Here: a search tree over the hashes of all
+// instructions with a text name, and per leaf the words per kind of operand. A
+// text form of its own (@own) goes to the hand-written jaEigen_<ENUM>, an
+// unknown hash to jaEncodeAnders (the aliases ccreatet, strop, ...).
+
+hashOf cs = hashAcc cs 0
+hashAcc cs !h = case cs (Nil -> h) (Cons c r -> hashAcc r ((h * 131 + (c - 0)) % 1000000007))
+
+::He = He !h name enc
+heH x = case x (He h n e -> h)
+heName x = case x (He h n e -> n)
+heEnc x = case x (He h n e -> e)
+
+sortHe xs = case xs (Nil -> Nil) (Cons x r -> insertHe x (sortHe r))
+insertHe x xs = case xs (Nil -> Cons x Nil) (Cons y r -> if (heH x < heH y) (Cons x xs) (Cons y (insertHe x r)))
+
+checkHashes xs = case xs (Nil -> 0) (Cons x r -> checkHashesC x r)
+checkHashesC x r = case r (Nil -> 0) (Cons y s -> if (heH x == heH y) (err (heName x) (append (t "the same hash as ") (heName y))) (checkHashes r))
+
+withText i = if (same (insName i) (t "-")) False (if (insNoText i) False (hasLength i))
+
+heOf i = He (hashOf (insName i)) (insName i) (encOf i)
+
+encOf i =
+  if (insOwn i) (append (t "(jaEigen_") (append (insEnum i) (t " ops rest tg tgs)")))
+  (if (isAuxIns i) (append (t "(Cons (JaW 50) (Cons (JaW ") (append (itoa (insNr i)) (append (t ") ") (append (encOps (insEnum i) (insOps i) 0) (t "))")))))
+  (append (t "(Cons (JaW ") (append (itoa (insNr i)) (append (t ") ") (append (encOps (insEnum i) (insOps i) 0) (t ")"))))))
+
+isAuxIns i = case i (Op nr e l n os ow nt u -> False) (Aux nr e n os ow nt u -> True)
+
+// The operands as a JaItem list. k: which number from the text.
+encOps e os !k = case os (Nil -> t "Nil") (Cons o r -> encOp e o r k)
+encOp e o r !k =
+  if (same o (t "rel")) (consItem (t "JaRel (jaTg tg)") (encOps e r k))
+  (if (memberOf o (map t (Cons "code" (Cons "func" Nil)))) (consItem (t "JaAbs (jaTg tg)") (encOps e r k))
+  (if (same o (t "rel*n")) (if (empty r) (t "(jaRels tgs)") (err e (t "rel*n must be the last operand")))
+  (if (memberOf o (map t (Cons "int" (Cons "char" (Cons "type" (Cons "caf" (Cons "n" Nil))))))) (consItem (append (t "JaW (jaArg ") (append (itoa k) (t " ops)"))) (encOps e r (k + 1)))
+  (err e (append (t "kind without a fixed text form, set @own: ") o)))))
+consItem item rest = append (t "(Cons (") (append item (append (t ") ") (append rest (t ")"))))
+
+hashTree hs = hashTreeN hs (length hs)
+hashTreeN hs !n = if (n == 1) (hashLeaf (firstOf hs)) (hashSplit hs (n / 2))
+hashLeaf x = append (t "(if (hv == ") (append (itoa (heH x)) (append (t ") ") (append (heEnc x) (t " (jaEncodeAnders hv ops rest tg tgs))"))))
+hashSplit hs !k =
+  let left = take k hs, right = drop k hs in
+  append (t "(if (hv < ") (append (itoa (heH (firstOf right))) (append (t ") ") (append (hashTreeN left k) (append (t " ") (append (hashTreeN right (length right)) (t ")"))))))
+
+jvbBlock tab = case tab (Tab ops auxs -> jvbBlock2 (sortHe (map heOf (filter withText (append ops auxs)))) ops auxs)
+jvbBlock2 hs ops auxs =
+  checkHashes hs <#>
+  concatAll (Cons (map t (Cons "// De opcodes en de subcodes van _AUX (voor de handgeschreven vormen)." Nil))
+  (Cons (map (constLine (t "ja") (t "Op")) ops)
+  (Cons (map (constLine (t "ja") (t "Aux")) auxs)
+  (Cons (map t (Cons "" (Cons "// Een instructie uit de tekst: de mnemonic via zijn hash (een zoekboom), de" (Cons "// woorden per soort operand. Eigen tekstvorm: jaEigen_<ENUM>; onbekend: jaEncodeAnders." Nil))))
+  (Cons (Cons (append (t "jaGEncode !hv ops rest tg tgs = ") (hashTree hs)) Nil) Nil)))))
+
+// --- the dispatch loop: vm/instr/*.c -> dispatch_table_*.inc, dispatch_goto.inc, dispatch_switch.inc
+// The bodies are plain C in vm/instr/ (order in vm/instr/order.txt),
+// each after a header line `//@ <c-label>` or `//@ aux <Enum> [<Enum> ...]` (a
+// shared body). The generator puts the label before it (goto: `label:`, switch:
+// `case ENUM:`), makes the frame of _aux around the aux bodies, and a `#line`
+// per body so that the compiler and the debugger point to vm/instr/.
+
+::Body = BodyOp name file !line lns | BodyAux names file !line lns
+
+insLab i = case i (Op nr e l n os ow nt u -> l) (Aux nr e n os ow nt u -> t "-")
+
+readBodies files = concatAll (map readOne files)
+
+readOne f = bodiesOf f (lines (str2list (readFile (list2str (append (t "vm/instr/") f))))) 1
+
+// lines before the first //@ (the head of the file) do not count
+bodiesOf f ls !k = case ls (Nil -> Nil) (Cons l r -> bodiesOfC f l r k)
+bodiesOfC f l r !k = if (startsWith (t "//@ ") l) (bodyFrom f (words (drop 4 l)) r (k + 1)) (bodiesOf f r (k + 1))
+
+// the body runs until the next //@ or the end of the file
+bodyFrom f ws ls !k = bodyFrom2 f ws (untilMarker ls) (afterMarker ls) k
+bodyFrom2 f ws body rest !k = Cons (makeBody f ws body k) (bodiesFromMarker f rest (k + length body))
+bodiesFromMarker f ls !k = case ls (Nil -> Nil) (Cons l r -> bodyFrom f (words (drop 4 l)) r (k + 1))
+untilMarker ls = case ls (Nil -> Nil) (Cons l r -> if (startsWith (t "//@ ") l) Nil (Cons l (untilMarker r)))
+afterMarker ls = case ls (Nil -> Nil) (Cons l r -> if (startsWith (t "//@ ") l) ls (afterMarker r))
+
+makeBody f ws body !k = case ws (Nil -> error (list2str (append (t "generate: empty //@ line in vm/instr/") (append f (t "\n"))))) (Cons w r -> makeBodyC f w r body k)
+makeBodyC f w r body !k = if (same w (t "aux")) (BodyAux r f k (dropTrailingEmpty body)) (BodyOp w f k (dropTrailingEmpty body))
+
+dropTrailingEmpty ls = reverse (dropEmpty (reverse ls))
+dropEmpty ls = case ls (Nil -> Nil) (Cons l r -> if (empty (words l)) (dropEmpty r) ls)
+
+isAuxBody b = case b (BodyOp n f k ls -> False) (BodyAux ns f k ls -> True)
+bodyNames b = case b (BodyOp n f k ls -> Cons n Nil) (BodyAux ns f k ls -> ns)
+
+// --- checks: every opcode (except _AUX) and every subcode exactly one body
+checkBodies tab bs = case tab (Tab ops auxs -> checkBodies2 ops auxs bs)
+checkBodies2 ops auxs bs =
+  let opNames = concatAll (map bodyNames (filter isOpBody bs)),
+      auxNames = concatAll (map bodyNames (filter isAuxBody bs)) in
+  exactly (t "body for opcode") (map insLab (filter notRetired (filter isNotAux ops))) opNames <#>
+  exactly (t "body for subcode") (map insEnum auxs) auxNames <#>
+  auxContiguous bs False False
+
+isOpBody b = if (isAuxBody b) False True
+
+// every name from `must` exactly once in `has`, and nothing else
+exactly what must has = exactlyM what must has <#> exactlyH what must has
+exactlyM what must has = case must (Nil -> 0) (Cons m r -> exactlyMC what m r has (countIn m has))
+exactlyMC what m r has !n = if (n == 1) (exactlyM what r has) (err m (append what (if1 (n == 0) (t " missing in vm/instr/") (t " is there more than once"))))
+exactlyH what must has = case has (Nil -> 0) (Cons h r -> if (memberOf h must) (exactlyH what must r) (err h (append what (t ": no instruction in the table"))))
+countIn x ys = case ys (Nil -> 0) (Cons y r -> if (same x y) (1 + countIn x r) (countIn x r))
+if1 c a b = if c a b
+
+// the aux bodies are contiguous (one frame)
+auxContiguous bs seen done = case bs (Nil -> 0) (Cons b r -> auxContiguousC b r seen done)
+auxContiguousC b r seen done =
+  if (isAuxBody b) (if done (error "generate: the _AUX bodies in vm/instr/ are not contiguous\n") (auxContiguous r True False))
+  (auxContiguous r seen seen)
+
+// --- dispatch_table_goto.inc / _switch.inc: tmp[] (the address or the opcode of
+// box, see _boxvalue in vm/instr/eval.c) and the jump table, in opcode order.
+// The switch build has no jump table (makeCode leaves the opcodes alone).
+genTable tab goto = case tab (Tab ops auxs -> if1 goto (genTableGoto ops) (genTableSwitch ops))
+genTableGoto ops = append headerC (append (t "    CodeWord tmp[] = {(CodeWord)(&&") (append (labOfEnum ops (t "BOX")) (append (t ")};\n    static void* dispatch_table[] = {\n") (append (joinLines (tableLines ops)) (t "    };\n")))))
+genTableSwitch ops = append headerC (t "    CodeWord tmp[] = {BOX};\n    void* dispatch_table[] = {};\n")
+labOfEnum ops e = case ops (Nil -> err e (t "no opcode with this name")) (Cons i r -> if (same (insEnum i) e) (insLab i) (labOfEnum r e))
+tableLines ops = case ops (Nil -> Nil) (Cons i r -> Cons (tableLine i r) (tableLines r))
+tableLine i r = append (t "        &&") (append (if1 (isRetired i) (t "retired") (insLab i)) (if1 (empty r) Nil (t ",")))
+
+// --- dispatch_goto.inc / dispatch_switch.inc
+// goto: first jump to the first instruction; switch: the loop with the switch,
+// VM_HOOK_INSTR per instruction (vm/variant/*.h) and a default for an
+// unknown opcode.
+genDispatch tab bs goto = case tab (Tab ops auxs -> append headerC (joinLines (append (loopBegin goto) (append (dispLines ops bs goto False) (loopEnd goto)))))
+loopBegin goto = if goto (map t (Cons "    next;" Nil)) (map t (Cons "    while(1) {" (Cons "    dispatch:   // `next` in the switch build (vm/dispatch_switch.h)" (Cons "      VM_HOOK_INSTR" (Cons "      switch(*pc) {" Nil)))))
+// goto: the target of a retired opcode in the jump table (makeCode does not let
+// such an opcode through, so it is a safety net); switch: the default.
+loopEnd goto = if goto (map t (Cons "   retired:" (Cons "     printf(\"retired opcode\\n\");" (Cons "     return;" Nil)))) (map t (Cons "   default:" (Cons "     printf(\"something wrong %ld\\n\",*pc);" (Cons "    } // switch" (Cons "  } // while" Nil)))))
+
+dispLines ops bs goto inAux = case bs (Nil -> closeAux inAux) (Cons b r -> dispB ops b r goto inAux)
+dispB ops b r goto inAux = case b (BodyOp n f k ls -> dispOp ops n f k ls r goto inAux) (BodyAux ns f k ls -> dispAux ops ns f k ls r goto inAux)
+dispOp ops n f !k ls r goto inAux = append (closeAux inAux) (append (opHead ops n goto) (append (lineLine f k) (append ls (dispLines ops r goto False))))
+dispAux ops ns f !k ls r goto inAux = append (openAux inAux goto) (Cons (auxHead ns) (append (lineLine f k) (append ls (dispLines ops r goto True))))
+
+closeAux inAux = if inAux (map t (Cons "\t\t default:" (Cons "\t\t\tprintf(\"unknown sub instr %ld\\n\",pc[1]);" (Cons "\t\t\tpc += 2;" (Cons "\t   }" (Cons "     next;" Nil)))))) Nil
+openAux inAux goto = if inAux Nil (Cons (if1 goto (t "   _aux:") (t "   case _AUX:")) (Cons (t "\t   switch(pc[1]) {") Nil))
+
+opHead ops n goto = Cons (if1 goto (append (t "   ") (append n (t ":"))) (append (t "   case ") (append (enumOfLab ops n) (t ":")))) Nil
+enumOfLab ops n = case ops (Nil -> err n (t "no opcode with this label")) (Cons i r -> if (same (insLab i) n) (insEnum i) (enumOfLab r n))
+
+auxHead ns = append (t "\t\t") (concatAll (map auxCase ns))
+auxCase n = append (t " case ") (append n (t ":"))
+
+lineLine f !k = Cons (append (t "#line ") (append (itoa k) (append (t " \"vm/instr/") (append f (t "\""))))) Nil
+
+// Update a file: read it from the repo, replace the block, write it to root/path.
+// A file that is not there (the public repository has only lib/codehash.spp)
+// is skipped.
+updateFile root path block = updateFileC root path (str2list (readFile path)) block
+updateFileC root path cs block = if (empty cs) 0 (writeFile (strappend root (strappend "/" path)) (list2str (withNewlines (replaceBlock (lines cs) block))))
+
+// --- dispatch_*_musttail.inc: tail-call direct threading ----------------------------
+genPreMt tab bs = case tab (Tab ops auxs -> append headerC (joinLines (preMtLines ops bs)))
+preMtLines ops bs =
+  Cons (t "VM_MUSTTAIL_HEAD")
+  (append (map mtDecl (filter notRetired ops))
+  (Cons (t "VM_OP_DECL(retired)")
+  (Cons (append (t "static CodeWord tmp[] = {(CodeWord)(&op_") (append (labOfEnum ops (t "BOX")) (t ")};")))
+  (Cons (t "static void* dispatch_table[] = {")
+  (append (tableMtLines ops)
+  (Cons (t "};")
+  (Cons (t "VM_MUSTTAIL_AFTER_TABLE")
+  (append (dispMtLines ops bs False)
+  (map t (Cons "VM_OP_BEGIN(retired)" (Cons "     printf(\"retired opcode\\n\");" (Cons "     return;" (Cons "}" Nil)))))))))))))
+
+mtDecl i = append (t "VM_OP_DECL(") (append (insLab i) (t ")"))
+tableMtLines ops = case ops (Nil -> Nil) (Cons i r -> Cons (tableMtLine i r) (tableMtLines r))
+tableMtLine i r = append (t "    (void*)&op_") (append (if1 (isRetired i) (t "retired") (insLab i)) (if1 (empty r) Nil (t ",")))
+
+dispMtLines ops bs inAux = case bs (Nil -> closeMtAux inAux) (Cons b r -> dispMtB ops b r inAux)
+dispMtB ops b r inAux = case b (BodyOp n f k ls -> dispMtOp ops n f k ls r inAux) (BodyAux ns f k ls -> dispMtAux ops ns f k ls r inAux)
+dispMtOp ops n f !k ls r inAux = append (closeMtAux inAux) (Cons (append (t "VM_OP_BEGIN(") (append n (t ")"))) (append (lineLine f k) (append ls (append (opMtClose n) (dispMtLines ops r False)))))
+dispMtAux ops ns f !k ls r inAux = append (openMtAux inAux) (Cons (auxHead ns) (append (lineLine f k) (append ls (dispMtLines ops r True))))
+
+openMtAux inAux = if inAux Nil (Cons (t "VM_OP_BEGIN(_aux)") (Cons (t "\t   switch(pc[1]) {") Nil))
+closeMtAux inAux = if inAux (append (closeAux True) (Cons (t "}") Nil)) Nil
+opMtClose n =
+  if (same n (t "pushfuncnr")) (Cons (t "     VM_AFTER_PUSHFUNCNR") (Cons (t "}") Nil))
+  (if (memberOf n (Cons (t "force") (Cons (t "evalap") Nil))) (Cons (t "   eval_closure: VM_TO_EVAL_CLOSURE") (Cons (t "}") Nil))
+  (Cons (t "}") Nil))
+
+genTableMt = append headerC (t "    top.n = 0;\n")
+genDispatchMt = append headerC (t "    VM_START_MUSTTAIL\n")
+
+// --- writing ------------------------------------------------------------------------
+
+notEmpty l = if (empty (words l)) False True
+notComment l = if (startsWith (t "#") l) False True
+
+writeOut out name cs = writeFile (strappend out name) (list2str cs)
+
+start = generate readLine readLine
+
+// out: the directory for vm/gen; root: where the updated files with a
+// generated block go ("." for the repo itself, a temporary directory for --check)
+generate !out root =
+  let tab = checkTab (readTable (str2list (readFile "vm/instructions.tab"))),
+      bodies = readBodies (filter notComment (filter notEmpty (lines (str2list (readFile "vm/instr/order.txt"))))) in
+  checkBodies tab bodies <#>
+  writeOut out "/opcodes.h" (genOpcodesH tab) <#>
+  writeOut out "/lengths.inc" (genLength tab) <#>
+  writeOut out "/names.inc" (genNames tab) <#>
+  writeOut out "/operands.inc" (genOperands tab) <#>
+  updateFile root "laadformaat/link.cfp" (linkBlock tab) <#>
+  updateFile root "sapl_compiler/jvb_asm.cfp" (jvbBlock tab) <#>
+  updateFile root "lib/codehash.spp" (chBlock tab) <#>
+  writeOut out "/dispatch_table_goto.inc" (genTable tab True) <#>
+  writeOut out "/dispatch_table_switch.inc" (genTable tab False) <#>
+  writeOut out "/dispatch_goto.inc" (genDispatch tab bodies True) <#>
+  writeOut out "/dispatch_switch.inc" (genDispatch tab bodies False) <#>
+  writeOut out "/dispatch_pre_musttail.inc" (genPreMt tab bodies) <#>
+  writeOut out "/dispatch_table_musttail.inc" genTableMt <#>
+  writeOut out "/dispatch_musttail.inc" genDispatchMt <#>
+  printString "generate: wrote vm/gen/ (including the dispatch loop) and the blocks in link.cfp, jvb_asm.cfp and codehash.spp\n" <#> 0

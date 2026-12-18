@@ -1,0 +1,806 @@
+// Unified VM bytecode generator for Toolchain v2 (whole-program and chunk).
+// Unifies sapl_compiler/stage5_codegen.cfp and chunk_codegen.cfp over VmInstr
+// using O(log N) CharsMap environments and adds sysArg (syscall 10) plus
+// start (print 5) / main (print 6) entrypoint support.
+module TcVmCodegen
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/vm_tables.spp" as VT
+import "toolchain/compiler/vm_ir.spp" as VI
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+// == Scope & lookup tables ===================================================
+
+// O(log N) lexical variable environment via reverse-indexed slots:
+//   actual_slot(v) = depth - 1 - revSlot(v)
+::VarEnv = VarEnv !depth !revMap !strictMap
+
+emptyEnv =: VarEnv 0 C.cmEmpty C.cmEmpty
+
+envDepth (VarEnv d _ _) = d
+
+extendEnvRev !i !total rm sm Nil = (rm, sm)
+extendEnvRev !i !total rm sm (Cons (R.Param n s) rest) =
+  let !rev = total - 1 - i in
+  extendEnvRev (i + 1) total (C.cmPut n rev rm) (C.cmPut n s sm) rest
+
+extendEnv (VarEnv d rm sm) params =
+  let !k = C.length params,
+      !d2 = d + k,
+      !(rm2, sm2) = extendEnvRev 0 d2 rm sm params in
+  VarEnv d2 rm2 sm2
+
+slotOf v (VarEnv d rm _) =
+  case (C.cmGet v rm)
+    (C.Some rev -> d - 1 - rev)
+    (C.None     -> error (T.charsToStr (C.append ['vm_codegen: unknown local variable '] v)))
+
+isStrictVar v (VarEnv _ _ sm) = C.optOr False (C.cmGet v sm)
+
+evalIfLazy v env = if (isStrictVar v env) Nil (Cons (VI.ViOp0 VT.op_EVAL) Nil)
+
+// Function lookup info: arity, strict booleans, lazy-entry flag.
+::FnInfo = FnInfo !name !arity !stricts !hasStrict
+
+fnInfoName (FnInfo n _ _ _) = n
+fnInfoArity (FnInfo _ a _ _) = a
+fnInfoStricts (FnInfo _ _ s _) = s
+fnInfoHasStrict (FnInfo _ _ _ h) = h
+
+anyTrue Nil = False
+anyTrue (Cons b rest) = if b True (anyTrue rest)
+
+buildFuncMap funcs =
+  C.foldl (\m (R.Func n ps _) ->
+    let ss = C.map R.paramStrict ps in
+    C.cmPut n (FnInfo n (C.length ps) ss (anyTrue ss)) m) C.cmEmpty funcs
+
+// Constructor info: type_id (>= 5), tag (0-based), field strictness list.
+::ConInfo = ConInfo !typeId !tag !stricts
+
+buildConMap adts adtIdMap =
+  C.foldl (\m (R.Adt an cs) ->
+    let !tid = VI.adtTypeId an adtIdMap in
+    addConInfos tid 0 cs m) C.cmEmpty adts
+
+addConInfos _ _ Nil m = m
+addConInfos !tid !tag (Cons (R.AdtCon cn ss) rest) m =
+  addConInfos tid (tag + 1) rest (C.cmPut cn (ConInfo tid tag ss) m)
+
+conInfo n conMap =
+  C.optOr (error (T.charsToStr (C.append ['vm_codegen: unknown constructor '] n))) (C.cmGet n conMap)
+
+conTag n conMap = case (conInfo n conMap) (ConInfo _ tag _ -> tag)
+conTypeId n conMap = case (conInfo n conMap) (ConInfo tid _ _ -> tid)
+conFields n conMap = case (conInfo n conMap) (ConInfo _ _ ss -> ss)
+
+adtArity con adts conMap =
+  let !tid = conTypeId con conMap in
+  findAdtLen tid 5 adts
+
+findAdtLen !tid !cur (Cons (R.Adt _ cs) rest) =
+  if (eqnum cur tid) (C.length cs) (findAdtLen tid (cur + 1) rest)
+findAdtLen !tid _ Nil = error "vm_codegen: constructor ADT not found\n"
+
+// == Builtin primitive dispatch table ========================================
+
+::BuiltinKind
+  = BkArith !op
+  | BkPrint !kind
+  | BkPredef !arity !predefIdx
+  | BkFloatOp !arity !flIdx
+  | BkSyscall !arity !scIdx
+  | BkStrcreate
+  | BkError
+  | BkRefl !arity !auxSub !needsForce
+
+builtinMap =:
+  C.cmFromList
+    (Cons (['print'],      BkPrint 0)
+    (Cons (['printC'],     BkPrint 2)
+    (Cons (['printS'],     BkPrint 3)
+    (Cons (['error'],      BkError)
+    (Cons (['strcreate'],  BkStrcreate)
+    (Cons (['strappend'],  BkPredef 2 0)
+    (Cons (['strslice'],   BkPredef 3 1)
+    (Cons (['strlen'],     BkPredef 1 2)
+    (Cons (['update'],     BkPredef 3 3)
+    (Cons (['strat'],      BkPredef 2 4)
+    (Cons (['strcpy'],     BkPredef 1 5)
+    (Cons (['get'],        BkPredef 2 6)
+    (Cons (['readFile'],   BkSyscall 1 VT.sc_ReadFile)
+    (Cons (['writeFile'],  BkSyscall 2 VT.sc_WriteFile)
+    (Cons (['readLine'],   BkSyscall 0 VT.sc_ReadLine)
+    (Cons (['printString'],BkSyscall 1 VT.sc_PrintString)
+    (Cons (['openFile'],   BkSyscall 2 VT.sc_OpenFile)
+    (Cons (['closeFile'],  BkSyscall 1 VT.sc_CloseFile)
+    (Cons (['readChar'],   BkSyscall 1 VT.sc_ReadChar)
+    (Cons (['writeChar'],  BkSyscall 2 VT.sc_WriteChar)
+    (Cons (['sysClock'],   BkSyscall 1 VT.sc_SysClock)
+    (Cons (['sysArg'],     BkSyscall 1 VT.sc_SysArg)
+    (Cons (['sin'],        BkFloatOp 1 VT.fl_Sin)
+    (Cons (['cos'],        BkFloatOp 1 VT.fl_Cos)
+    (Cons (['tan'],        BkFloatOp 1 VT.fl_Tan)
+    (Cons (['asin'],       BkFloatOp 1 VT.fl_Asin)
+    (Cons (['acos'],       BkFloatOp 1 VT.fl_Acos)
+    (Cons (['atan'],       BkFloatOp 1 VT.fl_Atan)
+    (Cons (['log'],        BkFloatOp 1 VT.fl_Log)
+    (Cons (['log10'],      BkFloatOp 1 VT.fl_Log10)
+    (Cons (['exp'],        BkFloatOp 1 VT.fl_Exp)
+    (Cons (['sqrt'],       BkFloatOp 1 VT.fl_Sqrt)
+    (Cons (['floor'],      BkFloatOp 1 VT.fl_Floor)
+    (Cons (['ceil'],       BkFloatOp 1 VT.fl_Ceil)
+    (Cons (['round'],      BkFloatOp 1 VT.fl_Round)
+    (Cons (['fabs'],       BkFloatOp 1 VT.fl_Fabs)
+    (Cons (['abs'],        BkFloatOp 1 VT.fl_Fabs)
+    (Cons (['itof'],       BkFloatOp 1 VT.fl_Itof)
+    (Cons (['ftoi'],       BkFloatOp 1 VT.fl_Ftoi)
+    (Cons (['atof'],       BkFloatOp 1 VT.fl_Atof)
+    (Cons (['ftoa'],       BkFloatOp 1 VT.fl_Ftoa)
+    (Cons (['atan2'],      BkFloatOp 2 VT.fl_Atan2)
+    (Cons (['typeId'],        BkRefl 1 VT.aux_GetTypeId False)
+    (Cons (['constrName'],    BkRefl 1 VT.aux_GetConstrName False)
+    (Cons (['getField'],      BkRefl 2 VT.aux_GetField True)
+    (Cons (['setField'],      BkRefl 3 VT.aux_SetField False)
+    (Cons (['makeConstr'],    BkRefl (0 - 1) VT.aux_MakeConstr False)
+    (Cons (['funcName'],      BkRefl 1 VT.aux_GetFuncName False)
+    (Cons (['funcArity'],     BkRefl 1 VT.aux_GetFuncArity False)
+    (Cons (['funcRemaining'], BkRefl 1 VT.aux_GetFuncRemaining False)
+    (Cons (['applyDynamic'],  BkRefl 2 VT.aux_ApplyDynamic False)
+    (Cons (['lookup'],        BkRefl 1 VT.aux_Lookup False)
+    (Cons (['ord'],           BkRefl 1 VT.aux_Ord False)
+    (Cons (['chr'],           BkRefl 1 VT.aux_Chr False)
+    (Cons (['funcAddr'],      BkRefl 1 VT.aux_FuncAddr False)
+    (Cons (['fieldIsValue'],  BkRefl 2 VT.aux_FieldIsValue False)
+    (Cons (['pack'],          BkRefl 1 VT.aux_Pack False)
+    (Cons (['packMax'],       BkRefl 2 VT.aux_PackMax False)
+    (Cons (['unpack'],        BkRefl 1 VT.aux_Unpack True)
+    (Cons (['newMArray'],     BkRefl 2 VT.aux_MArrNew False)
+    (Cons (['readMArray'],    BkRefl 2 VT.aux_MArrRead True)
+    (Cons (['writeMArray'],   BkRefl 3 VT.aux_MArrWrite False)
+    (Cons (['sizeMArray'],    BkRefl 1 VT.aux_MArrSize False)
+    (Cons (['strcmp'],        BkRefl 2 VT.aux_StrCmp False)
+      Nil))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+predefInstr !idx
+  | eqnum idx 0 = VI.ViAux0 VT.aux_ArrAppend
+  | eqnum idx 1 = VI.ViAux0 VT.aux_ArrSlice
+  | eqnum idx 2 = VI.ViOp0 VT.op_ARRAY_SIZE
+  | eqnum idx 3 = VI.ViOp0 VT.op_ARRAY_SET
+  | eqnum idx 4 = VI.ViOp0 VT.op_ARRAY_GET
+  | eqnum idx 5 = VI.ViAux0 VT.aux_ArrCopy
+  | eqnum idx 6 = VI.ViOp0 VT.op_ARRAY_GET
+  | otherwise   = error "vm_codegen: unknown predef index\n"
+
+primArithOp op
+  | T.charsEq op ['+'] = VT.op_IADD
+  | T.charsEq op ['-'] = VT.op_ISUB
+  | T.charsEq op ['*'] = VT.op_IMULT
+  | T.charsEq op ['/'] = VT.op_IDIV
+  | T.charsEq op ['%'] = VT.op_IMOD
+  | otherwise = error (T.charsToStr (C.append ['vm_codegen: unsupported prim op '] op))
+
+isComparisonOp op =
+  T.charsEq op ['=='] \/ T.charsEq op ['!='] \/ T.charsEq op ['<'] \/
+  T.charsEq op ['<='] \/ T.charsEq op ['>'] \/ T.charsEq op ['>=']
+
+// == Context bundling function/constructor metadata =========================
+
+::CgCtx = CgCtx !funcMap !adts !conMap
+
+// == Value position (E-mode) =================================================
+
+genCallArgs ctx env as = C.concatMap (genValue ctx env) (C.reverse as)
+
+genValue ctx env (R.ENum n) = Cons (VI.ViOp1 VT.op_BIPUSH n) Nil
+genValue ctx env (R.EFloat s) = Cons (VI.ViPushFloat s) Nil
+genValue ctx env (R.EStr s) = Cons (VI.ViPushStr 1 s) Nil
+genValue ctx env (R.EVar v) = Cons (VI.ViOp1 VT.op_LOAD (slotOf v env)) Nil
+genValue ctx env (R.EApp n as) = genValueApp ctx env n as
+genValue ctx env (R.EPrim op as) = genValuePrim ctx env op as
+genValue ctx env (R.ECt n as) = genValueCt ctx env n as
+genValue ctx env (R.EThunk inner) = genCreateApp ctx env inner 3
+genValue ctx env (R.EClosure inner) = genCreateApp ctx env inner 7
+genValue ctx env (R.EEval inner) = genEval ctx env inner
+genValue _ _ (R.ECase _ _) = error "genValue: ECase not expected in value position\n"
+genValue _ _ (R.ELet _ _) = error "genValue: ELet only allowed as whole function body\n"
+genValue _ _ R.ENoMatch = error "genValue: ENoMatch not expected in value position\n"
+genValue _ _ (R.ELazy _) = error "genValue: ELazy should not reach codegen\n"
+genValue _ _ (R.ETry _ _) = error "genValue: ETry not expected in value position\n"
+genValue _ _ (R.EThrow _ _) = error "genValue: EThrow not expected in value position\n"
+genValue ctx env (R.ESeq a b) =
+  C.append (genValue ctx env a) (C.append (seqPop a) (genValue ctx env b))
+
+genValueBuiltin ctx env n as (BkPrint k) =
+  case as
+    (Cons a Nil -> C.append (genValue ctx env a) (Cons (VI.ViOp1 VT.op_PRINT k) Nil))
+    (_ -> error "vm_codegen: print expects 1 argument\n")
+genValueBuiltin ctx env n as (BkPredef ar idx) =
+  if (eqnum (C.length as) ar)
+    (C.append (genCallArgs ctx env as) (Cons (predefInstr idx) Nil))
+    (error (T.charsToStr (C.append ['vm_codegen: predef arity mismatch on '] n)))
+genValueBuiltin ctx env n as (BkFloatOp ar flIdx) =
+  if (eqnum (C.length as) ar)
+    (C.append (genCallArgs ctx env as) (Cons (VI.ViFloatOp flIdx) Nil))
+    (error (T.charsToStr (C.append ['vm_codegen: floatop arity mismatch on '] n)))
+genValueBuiltin ctx env n as (BkSyscall ar scIdx) =
+  if (eqnum (C.length as) ar)
+    (C.append (genCallArgs ctx env as) (Cons (VI.ViAux1 VT.aux_SysCall scIdx) Nil))
+    (error (T.charsToStr (C.append ['vm_codegen: syscall arity mismatch on '] n)))
+genValueBuiltin ctx env n as BkStrcreate =
+  case as
+    (Cons a Nil -> C.append (genValue ctx env a) (Cons (VI.ViOp1 VT.op_ARRAY_CREATE_DYNAMIC 1) Nil))
+    (_ -> error "vm_codegen: strcreate expects 1 argument\n")
+genValueBuiltin ctx env n as BkError =
+  case as
+    (Cons a Nil -> C.append (genValue ctx env a) (Cons (VI.ViAux1 VT.aux_SysCall VT.sc_Error) Nil))
+    (_ -> error "vm_codegen: error expects 1 argument\n")
+genValueBuiltin ctx env n as (BkRefl ar sub needForce) =
+  if (ar >= 0 /\ C.length as > ar)
+    (error (T.charsToStr (C.concat [['vm_codegen: '], n, [' gets '], T.intToChars (C.length as),
+      [' arguments, expects '], T.intToChars ar, [' (bind the result to a name first and apply that)']])))
+    (let tail = if needForce (Cons (VI.ViAux0 sub) (Cons (VI.ViOp0 VT.op_FORCE) Nil)) (Cons (VI.ViAux0 sub) Nil) in
+     C.append (C.concatMap (genValue ctx env) as) tail)
+genValueBuiltin _ _ n _ (BkArith _) = error (T.charsToStr (C.append ['vm_codegen: unexpected builtin '] n))
+
+genValueApp ctx env n as =
+  case (C.cmGet n builtinMap)
+    (C.Some bk -> genValueBuiltin ctx env n as bk)
+    (C.None -> C.append (genCallArgs ctx env as) (Cons (VI.ViCall n) Nil))
+
+genValuePrim ctx env op as =
+  C.append (C.concatMap (genValue ctx env) as) (Cons (VI.ViOp0 (primArithOp op)) Nil)
+
+genValueCt ctx env n as =
+  if (T.charsEq n ['__Char'])
+    (case as
+      (Cons (R.ENum code) _ -> Cons (VI.ViOp1 VT.op_PUSHC code) Nil)
+      (_ -> error "vm_codegen: __Char expects numeric code\n"))
+    (case ctx
+      (CgCtx _ _ conMap ->
+        let !tid = conTypeId n conMap,
+            !tag = conTag n conMap in
+        C.append (genCallArgs ctx env as) (Cons (VI.ViCCreate (C.length as) 11 tid tag) Nil)))
+
+// Function reference item (`pushfunc arity label` for known, `load slot` for local).
+funcRefLabel (FnInfo n _ _ hasSt) = if hasSt (C.append n ['_lazy']) n
+
+pushFuncRef ctx env n =
+  case ctx
+    (CgCtx fmap _ _ ->
+      case (C.cmGet n fmap)
+        (C.Some fi -> VI.ViPushFunc (fnInfoArity fi) (funcRefLabel fi))
+        (C.None -> VI.ViOp1 VT.op_LOAD (slotOf n env)))
+
+isEvaluatedExpr env (R.ENum _) = True
+isEvaluatedExpr env (R.EFloat _) = True
+isEvaluatedExpr env (R.EStr _) = True
+isEvaluatedExpr env (R.EVar v) = isStrictVar v env
+isEvaluatedExpr env (R.EPrim _ _) = True
+isEvaluatedExpr env (R.ECt _ _) = True
+isEvaluatedExpr env (R.EEval _) = True
+isEvaluatedExpr _ _ = False
+
+thunkArgsReady _ Nil Nil = True
+thunkArgsReady env (Cons s ss) (Cons a as) =
+  if s (if (isEvaluatedExpr env a) (thunkArgsReady env ss as) False) (thunkArgsReady env ss as)
+thunkArgsReady _ _ _ = False
+
+thunkFuncRef ctx env n as !tag =
+  if (eqnum tag 3)
+    (case ctx
+      (CgCtx fmap _ _ ->
+        case (C.cmGet n fmap)
+          (C.Some (FnInfo _ ar ss hasSt) ->
+            if (eqnum ar (C.length as) /\ thunkArgsReady env ss as)
+              (VI.ViPushFunc ar n)
+              (VI.ViPushFunc ar (if hasSt (C.append n ['_lazy']) n)))
+          (C.None -> pushFuncRef ctx env n)))
+    (pushFuncRef ctx env n)
+
+genCreateApp ctx env (R.EApp n as) !tag =
+  C.append (genCallArgs ctx env as)
+           (Cons (thunkFuncRef ctx env n as tag) (Cons (VI.ViOp2 VT.op_CREATE (C.length as + 1) tag) Nil))
+genCreateApp _ _ _ _ = error "genCreateApp: thunk/closure must wrap EApp\n"
+
+// Evaluation (EEval)
+genEval ctx env (R.EApp n as) =
+  case ctx
+    (CgCtx fmap _ _ ->
+      case (C.cmGet n fmap)
+        (C.Some (FnInfo _ ar _ _) ->
+          let !nargs = C.length as,
+              post = if (nargs > ar) (VI.ViOp1 VT.op_EVALAP (nargs - ar)) (VI.ViOp0 VT.op_FORCE) in
+          C.append (genCallArgs ctx env as) (Cons (VI.ViCall n) (Cons post Nil)))
+        (C.None ->
+          case as
+            (Nil -> Cons (VI.ViOp1 VT.op_LOAD (slotOf n env)) (Cons (VI.ViOp0 VT.op_EVAL) Nil))
+            (_ -> C.append (genCallArgs ctx env as)
+                    (Cons (pushFuncRef ctx env n) (Cons (VI.ViOp1 VT.op_EVALAP (C.length as)) Nil)))))
+genEval ctx env (R.ENum n) = Cons (VI.ViOp1 VT.op_BIPUSH n) (Cons (VI.ViOp0 VT.op_FORCE) Nil)
+genEval ctx env (R.EFloat s) = Cons (VI.ViPushFloat s) (Cons (VI.ViOp0 VT.op_FORCE) Nil)
+genEval ctx env (R.EStr s) = Cons (VI.ViPushStr 1 s) (Cons (VI.ViOp0 VT.op_FORCE) Nil)
+genEval ctx env (R.EVar v) = Cons (VI.ViOp1 VT.op_LOAD (slotOf v env)) (Cons (VI.ViOp0 VT.op_FORCE) Nil)
+genEval _ _ _ = error "genEval: unsupported expression inside eval\n"
+
+// == Conditional branching (jump-if-FALSE) ====================================
+
+isZeroLit (R.ENum 0) = True
+isZeroLit _ = False
+
+genCond ctx env (R.EPrim op (Cons a (Cons b Nil))) elseLabel
+  | T.charsEq op ['=='] =
+    if (isZeroLit b)
+      (C.append (genValue ctx env a) (Cons (VI.ViRel VT.op_IFNEQ elseLabel) Nil))
+      (C.append (genValue ctx env a) (C.append (genValue ctx env b) (Cons (VI.ViOp0 VT.op_ISUB) (Cons (VI.ViRel VT.op_IFNEQ elseLabel) Nil))))
+  | T.charsEq op ['!='] =
+    if (isZeroLit b)
+      (C.append (genValue ctx env a) (Cons (VI.ViRel VT.op_IFEQ elseLabel) Nil))
+      (C.append (genValue ctx env a) (C.append (genValue ctx env b) (Cons (VI.ViRel VT.op_IFCMP elseLabel) Nil)))
+  | T.charsEq op ['<'] =
+    C.append (genValue ctx env b) (C.append (genValue ctx env a) (Cons (VI.ViOp0 VT.op_ISUB) (Cons (VI.ViRel VT.op_IFLE elseLabel) Nil)))
+  | T.charsEq op ['<='] =
+    C.append (genValue ctx env b) (C.append (genValue ctx env a) (Cons (VI.ViOp0 VT.op_ISUB) (Cons (VI.ViRel VT.op_IFLT elseLabel) Nil)))
+  | T.charsEq op ['>'] =
+    C.append (genValue ctx env a) (C.append (genValue ctx env b) (Cons (VI.ViOp0 VT.op_ISUB) (Cons (VI.ViRel VT.op_IFLE elseLabel) Nil)))
+  | T.charsEq op ['>='] =
+    C.append (genValue ctx env a) (C.append (genValue ctx env b) (Cons (VI.ViOp0 VT.op_ISUB) (Cons (VI.ViRel VT.op_IFLT elseLabel) Nil)))
+  | otherwise = error "genCond: unsupported comparison operator\n"
+genCond ctx env e elseLabel =
+  C.append (genValue ctx env e) (Cons (VI.ViRel VT.op_IFEQ elseLabel) Nil)
+
+// == Tail position (T-mode) ==================================================
+
+::GenCode = GenCode !instrs !blocks
+
+gcInstrs (GenCode is _) = is
+gcBlocks (GenCode _ bs) = bs
+
+seqLast (Cons a Nil) = a
+seqLast (Cons _ rest) = seqLast rest
+seqLast Nil = R.ENum 0
+
+notPrintName n =
+  boolNot (T.charsEq n ['print'] \/ T.charsEq n ['printC'] \/ T.charsEq n ['printS'])
+
+seqLeavesValue (R.EApp n _) = notPrintName n
+seqLeavesValue (R.ESeq _ b) = seqLeavesValue b
+seqLeavesValue _ = True
+
+seqPop a = if (seqLeavesValue a) (Cons (VI.ViAux0 VT.aux_Pop) Nil) Nil
+
+isIfltlvCond env (R.EPrim op (Cons (R.EVar v) (Cons (R.ENum k) Nil))) =
+  T.charsEq op ['<'] /\ isStrictVar v env
+isIfltlvCond _ _ = False
+
+ifltlvInfo env (R.EPrim _ (Cons (R.EVar v) (Cons (R.ENum k) Nil))) = (slotOf v env, k)
+ifltlvInfo _ _ = error "ifltlvInfo: invalid shape\n"
+
+getCatchNr (R.EClosure inner) = getCatchNr inner
+getCatchNr (R.ELazy inner) = getCatchNr inner
+getCatchNr (R.EThunk inner) = getCatchNr inner
+getCatchNr (R.ENum n) = n
+getCatchNr (R.EApp _ (Cons (R.ENum n) Nil)) = n
+getCatchNr _ = 0
+
+genTail ctx fname env (R.EIf cond t e) =
+  if (isIfltlvCond env cond)
+    (let !(slot, k) = ifltlvInfo env cond,
+         thenLbl = C.append fname ['_then'],
+         thenPart = genTail ctx thenLbl env t,
+         elsePart = genTail ctx (C.append fname ['_else']) env e in
+     GenCode (Cons (VI.ViIfltlv slot k thenLbl) (gcInstrs elsePart))
+             (C.append (gcBlocks elsePart) (Cons (VI.VmBlock thenLbl (gcInstrs thenPart)) (gcBlocks thenPart))))
+    (let elseLbl = C.append fname ['_else'],
+         condInstrs = genCond ctx env cond elseLbl,
+         thenPart = genTail ctx (C.append fname ['_then']) env t,
+         elsePart = genTail ctx elseLbl env e in
+     GenCode (C.append condInstrs (gcInstrs thenPart))
+             (C.append (gcBlocks thenPart) (Cons (VI.VmBlock elseLbl (gcInstrs elsePart)) (gcBlocks elsePart))))
+genTail ctx fname env (R.EApp n as) =
+  let !na = envDepth env in
+  case (C.cmGet n builtinMap)
+    (C.Some bk -> GenCode (C.append (genValueBuiltin ctx env n as bk) (Cons (VI.ViOp1 VT.op_IRETURN na) Nil)) Nil)
+    (C.None -> GenCode (C.append (genCallArgs ctx env as) (Cons (VI.ViTailCall na n) Nil)) Nil)
+genTail ctx fname env (R.EVar v) =
+  GenCode (C.append (genValue ctx env (R.EVar v))
+            (C.append (evalIfLazy v env) (Cons (VI.ViOp1 VT.op_IRETURN (envDepth env)) Nil))) Nil
+genTail ctx fname env (R.EPrim op as) =
+  if (isComparisonOp op)
+    (let falseLbl = C.append fname ['_false'],
+         !na = envDepth env,
+         condInstrs = genCond ctx env (R.EPrim op as) falseLbl in
+     GenCode (C.append condInstrs (Cons (VI.ViOp1 VT.op_BIPUSH 1) (Cons (VI.ViOp1 VT.op_IRETURN na) Nil)))
+             (Cons (VI.VmBlock falseLbl (Cons (VI.ViOp1 VT.op_BIPUSH 0) (Cons (VI.ViOp1 VT.op_IRETURN na) Nil))) Nil))
+    (GenCode (C.append (genValue ctx env (R.EPrim op as)) (Cons (VI.ViOp1 VT.op_IRETURN (envDepth env)) Nil)) Nil)
+genTail ctx fname env (R.ESeq l r) =
+  let rightTail = genTail ctx fname env r in
+  GenCode (C.append (genValue ctx env l) (C.append (seqPop l) (gcInstrs rightTail))) (gcBlocks rightTail)
+genTail ctx fname env (R.ECase scrut branches) =
+  case ctx
+    (CgCtx _ adts conMap ->
+      let scrutInstrs = genValue ctx env scrut,
+          firstCon = case branches (Cons b _ -> R.branchCon b) (Nil -> error "genCase: empty branches\n"),
+          !arity = adtArity firstCon adts conMap,
+          branchLabels = C.map (\cb -> C.append fname (C.append ['_'] (R.branchCon cb))) branches in
+      GenCode (C.append scrutInstrs (Cons (VI.ViJmpt branchLabels) Nil))
+              (genCaseBranches ctx fname env conMap branches))
+genTail _ fname env R.ENoMatch =
+  GenCode (Cons (VI.ViPushStr 1 fname) (Cons (VI.ViOp1 VT.op_DEBUG 2) (Cons (VI.ViOp1 VT.op_IRETURN (envDepth env)) Nil))) Nil
+genTail ctx _ env (R.EThrow nr p) =
+  GenCode (C.append (genValue ctx env nr) (C.append (genValue ctx env p) (Cons (VI.ViAux0 VT.aux_GoJMP) Nil))) Nil
+genTail ctx fname env (R.ETry b h) =
+  let catchLbl = C.append fname ['_catch'],
+      !cnr = getCatchNr h,
+      !na = envDepth env,
+      normalInstrs = C.append (genValue ctx env b) (Cons (VI.ViAux0 VT.aux_PopJMP) (Cons (VI.ViOp1 VT.op_IRETURN na) Nil)),
+      catchInstrs = C.append (genValue ctx env h) (Cons (VI.ViOp0 VT.op_EVAL) (Cons (VI.ViOp1 VT.op_IRETURN na) Nil)) in
+  GenCode (Cons (VI.ViAux1Rel VT.aux_SetJMP cnr catchLbl) normalInstrs)
+          (Cons (VI.VmBlock catchLbl catchInstrs) Nil)
+genTail _ _ _ (R.ELet _ _) = error "genTail: ELet only allowed as whole function body\n"
+genTail _ _ _ (R.ELazy _) = error "genTail: ELazy should not reach codegen\n"
+genTail ctx fname env (R.EEval inner) =
+  let evalCode = case inner
+                   (R.EApp n as ->
+                     case ctx
+                       (CgCtx fmap _ _ ->
+                         if (C.cmHas n fmap)
+                           (genEval ctx env inner)
+                           (C.append (genCallArgs ctx env as) (Cons (pushFuncRef ctx env n) (Cons (VI.ViOp0 VT.op_EVAL) Nil)))))
+                   (_ -> genEval ctx env inner) in
+  GenCode (C.append evalCode (Cons (VI.ViOp1 VT.op_IRETURN (envDepth env)) Nil)) Nil
+genTail ctx fname env e =
+  GenCode (C.append (genValue ctx env e) (Cons (VI.ViOp1 VT.op_IRETURN (envDepth env)) Nil)) Nil
+
+mkCaseParams Nil Nil = Nil
+mkCaseParams (Cons v vs) (Cons f fs) = Cons (R.Param v f) (mkCaseParams vs fs)
+mkCaseParams _ _ = error "mkCaseParams: mismatched branch arity\n"
+
+genCaseBranches _ _ _ _ Nil = Nil
+genCaseBranches ctx fname env conMap (Cons (R.CaseBranch con vars body) rest) =
+  let brLbl = C.append fname (C.append ['_'] con),
+      extEnv = extendEnv env (mkCaseParams vars (conFields con conMap)),
+      bodyCode = genTail ctx brLbl extEnv body in
+  C.append (Cons (VI.VmBlock brLbl (gcInstrs bodyCode)) (gcBlocks bodyCode))
+           (genCaseBranches ctx fname env conMap rest)
+
+// == Let sorting & cyclic patching ===========================================
+
+letCollectVars (R.EVar v) acc = Cons v acc
+letCollectVars (R.EIf c t e) acc = letCollectVars c (letCollectVars t (letCollectVars e acc))
+letCollectVars (R.EApp n as) acc = Cons n (letCollectList as acc)
+letCollectVars (R.EPrim _ as) acc = letCollectList as acc
+letCollectVars (R.ECt _ as) acc = letCollectList as acc
+letCollectVars (R.ECase sc brs) acc = letCollectVars sc (letCollectBranches brs acc)
+letCollectVars (R.ELazy x) acc = letCollectVars x acc
+letCollectVars (R.EThunk x) acc = letCollectVars x acc
+letCollectVars (R.EClosure x) acc = letCollectVars x acc
+letCollectVars (R.EEval x) acc = letCollectVars x acc
+letCollectVars (R.ETry b h) acc = letCollectVars b (letCollectVars h acc)
+letCollectVars (R.EThrow nr p) acc = letCollectVars nr (letCollectVars p acc)
+letCollectVars (R.ESeq a b) acc = letCollectVars a (letCollectVars b acc)
+letCollectVars (R.ELet _ _) _ = error "letCollectVars: nested ELet not expected\n"
+letCollectVars _ acc = acc
+
+letCollectList Nil acc = acc
+letCollectList (Cons e rest) acc = letCollectList rest (letCollectVars e acc)
+
+letCollectBranches Nil acc = acc
+letCollectBranches (Cons (R.CaseBranch _ _ b) rest) acc = letCollectBranches rest (letCollectVars b acc)
+
+sortInts xs = sortIntsN xs (C.length xs)
+sortIntsN xs !n =
+  if (n <= 1) xs (let !m = n / 2 in mergeInts (sortIntsN (C.take m xs) m) (sortIntsN (C.drop m xs) (n - m)))
+
+mergeInts Nil ys = ys
+mergeInts xs Nil = xs
+mergeInts (Cons x xr) (Cons y yr) =
+  if (x <= y) (Cons x (mergeInts xr (Cons y yr))) (Cons y (mergeInts (Cons x xr) yr))
+
+dedupSortedInts Nil = Nil
+dedupSortedInts (Cons x Nil) = Cons x Nil
+dedupSortedInts (Cons x (Cons y rest)) =
+  if (eqnum x y) (dedupSortedInts (Cons y rest)) (Cons x (dedupSortedInts (Cons y rest)))
+
+kahnLevelSort binds varLists skipSet =
+  let !n = C.length binds,
+      !(posMap, bindArr) = buildPosStructures 0 binds C.cmEmpty C.imEmpty,
+      depsList = C.map (\vs ->
+        dedupSortedInts (sortInts (collectPos vs posMap skipSet))) varLists,
+      !(cntMap, depMap, initZeroRev) = initKahnArrays 0 depsList C.imEmpty C.imEmpty Nil,
+      orderIdxs = kahnRounds (C.reverse initZeroRev) cntMap depMap Nil,
+      doneSet = C.foldl (\s p -> C.imPut p True s) C.imEmpty orderIdxs,
+      resolved = C.map (\p -> C.optOr (error "kahn: missing") (C.imGet p bindArr)) orderIdxs,
+      residual = collectResidual 0 n doneSet bindArr Nil in
+  (resolved, residual)
+
+buildPosStructures _ Nil pm bm = (pm, bm)
+buildPosStructures !i (Cons lb rest) pm bm =
+  buildPosStructures (i + 1) rest (C.cmPut (R.bindName lb) i pm) (C.imPut i lb bm)
+
+collectPos Nil _ _ = Nil
+collectPos (Cons v rest) posMap skipSet =
+  if (C.cmHas v skipSet)
+    (collectPos rest posMap skipSet)
+    (case (C.cmGet v posMap)
+      (C.Some p -> Cons p (collectPos rest posMap skipSet))
+      (C.None   -> collectPos rest posMap skipSet))
+
+initKahnArrays _ Nil cm dm zeros = (cm, dm, zeros)
+initKahnArrays !i (Cons ds rest) cm dm zeros =
+  let !k = C.length ds,
+      cm1 = C.imPut i k cm,
+      dm1 = addWaiters i ds dm,
+      z1 = if (eqnum k 0) (Cons i zeros) zeros in
+  initKahnArrays (i + 1) rest cm1 dm1 z1
+
+addWaiters _ Nil dm = dm
+addWaiters !waiter (Cons dep rest) dm =
+  let cur = C.optOr Nil (C.imGet dep dm) in
+  addWaiters waiter rest (C.imPut dep (Cons waiter cur) dm)
+
+kahnRounds Nil _ _ accRev = C.reverse accRev
+kahnRounds frontier cntMap depMap accRev =
+  let !(cnt2, nextRaw, acc2) = releaseFrontier frontier cntMap depMap Nil accRev,
+      nextSorted = sortInts nextRaw in
+  kahnRounds nextSorted cnt2 depMap acc2
+
+releaseFrontier Nil cntMap _ nextRaw accRev = (cntMap, nextRaw, accRev)
+releaseFrontier (Cons f rest) cntMap depMap nextRaw accRev =
+  let waiters = C.optOr Nil (C.imGet f depMap),
+      !(cnt2, next2) = decWaiters waiters cntMap nextRaw in
+  releaseFrontier rest cnt2 depMap next2 (Cons f accRev)
+
+decWaiters Nil cntMap nextRaw = (cntMap, nextRaw)
+decWaiters (Cons w rest) cntMap nextRaw =
+  let !c = C.optOr 0 (C.imGet w cntMap),
+      !c2 = c - 1,
+      cnt2 = C.imPut w c2 cntMap,
+      next2 = if (eqnum c2 0) (Cons w nextRaw) nextRaw in
+  decWaiters rest cnt2 next2
+
+collectResidual !i !n doneSet bindArr accRev =
+  if (i >= n)
+    (C.reverse accRev)
+    (if (C.imHas i doneSet)
+      (collectResidual (i + 1) n doneSet bindArr accRev)
+      (collectResidual (i + 1) n doneSet bindArr (Cons (C.optOr (error "kahn") (C.imGet i bindArr)) accRev)))
+
+directVarSet (R.ECt _ as) = collectDirectVars as C.cmEmpty
+directVarSet (R.EThunk (R.EApp _ as)) = collectDirectVars as C.cmEmpty
+directVarSet (R.EClosure (R.EApp _ as)) = collectDirectVars as C.cmEmpty
+directVarSet _ = C.cmEmpty
+
+collectDirectVars Nil s = s
+collectDirectVars (Cons (R.EVar v) rest) s = collectDirectVars rest (C.cmPut v True s)
+collectDirectVars (Cons _ rest) s = collectDirectVars rest s
+
+// Phase B patch records
+::LetPatch = LetPatch !targetSlot !fieldIdx !sourceVar
+
+genPatchedRhs ctx env isAvail slot (R.ECt n as) =
+  if (T.charsEq n ['__Char'])
+    (error "genLet: __Char not allowed in cyclic binding\n")
+    (case ctx
+      (CgCtx _ _ conMap ->
+        let !tid = conTypeId n conMap,
+            !tag = conTag n conMap,
+            argsCode = genArgsDummies ctx env isAvail (C.reverse as),
+            patches = collectPatches slot isAvail 0 0 as in
+        (C.append argsCode (Cons (VI.ViCCreate (C.length as) 11 tid tag) Nil), patches)))
+genPatchedRhs ctx env isAvail slot (R.EThunk (R.EApp n as)) =
+  genPatchedCreate ctx env isAvail slot n as 3
+genPatchedRhs ctx env isAvail slot (R.EClosure (R.EApp n as)) =
+  genPatchedCreate ctx env isAvail slot n as 7
+genPatchedRhs _ _ _ _ _ =
+  error "genLet: cyclic binding rhs must be Ct, Thunk(App), or Closure(App)\n"
+
+genPatchedCreate ctx env isAvail slot n as !tag =
+  let argsCode = genArgsDummies ctx env isAvail (C.reverse as),
+      fnInstr = thunkFuncRef ctx env n as tag,
+      patches = collectPatches slot isAvail 0 1 as in
+  (C.append argsCode (Cons fnInstr (Cons (VI.ViOp2 VT.op_CREATE (C.length as + 1) tag) Nil)), patches)
+
+genArgsDummies _ _ _ Nil = Nil
+genArgsDummies ctx env isAvail (Cons e rest) =
+  let code = case e
+               (R.EVar v -> if (isAvail v) (genValue ctx env (R.EVar v)) (Cons (VI.ViOp1 VT.op_BIPUSH 666) Nil))
+               (_ -> genValue ctx env e) in
+  C.append code (genArgsDummies ctx env isAvail rest)
+
+collectPatches _ _ _ _ Nil = Nil
+collectPatches !slot isAvail !p !offset (Cons e rest) =
+  case e
+    (R.EVar v ->
+      if (isAvail v)
+        (collectPatches slot isAvail (p + 1) offset rest)
+        (Cons (LetPatch slot (p + offset) v) (collectPatches slot isAvail (p + 1) offset rest)))
+    (_ -> collectPatches slot isAvail (p + 1) offset rest)
+
+genPhaseBAll _ _ _ _ _ Nil = (Nil, Nil)
+genPhaseBAll ctx env availSet phaseBIdx !cur (Cons (R.LetBind n _ rhs) rest) =
+  let !slot = slotOf n env,
+      isAvail = \v -> C.cmHas v availSet \/
+                      (case (C.cmGet v phaseBIdx) (C.Some p -> p < cur) (C.None -> True)),
+      !(code, patches) = genPatchedRhs ctx env isAvail slot rhs,
+      !(restCode, restPatches) = genPhaseBAll ctx env availSet phaseBIdx (cur + 1) rest in
+  (C.append code (Cons (VI.ViOp1 VT.op_STORE slot) restCode), C.append patches restPatches)
+
+genLet ctx fname env ls body =
+  let extParams = C.map (\(R.LetBind n s _) -> R.Param n s) ls,
+      extEnv = extendEnv env extParams,
+      skip0 = C.cmEmpty,
+      !(phaseAOrder, residual) = kahnLevelSort ls (C.map (\lb -> letCollectVars (R.bindRhs lb) Nil) ls) skip0,
+      availSet = C.cmSetAll (C.map R.bindName phaseAOrder) skip0,
+      hasStrictRes = C.any R.bindStrict residual in
+  if (hasStrictRes /\ boolNot (C.isNil residual))
+    (error "genLet: strict binding cannot be part of cyclic group\n")
+    (let !(phaseBOrder, stuck) = kahnLevelSort residual
+           (C.map (\lb ->
+             let dvs = directVarSet (R.bindRhs lb) in
+             C.filter (\v -> boolNot (C.cmHas v dvs)) (letCollectVars (R.bindRhs lb) Nil)) residual)
+           availSet in
+     if (boolNot (C.isNil stuck))
+       (error "genLet: cyclic let has unsupported nested reference cycle\n")
+       (let phaseACode = C.concatMap (\(R.LetBind n _ rhs) ->
+              C.append (genValue ctx extEnv rhs) (Cons (VI.ViOp1 VT.op_STORE (slotOf n extEnv)) Nil)) phaseAOrder,
+            phaseBIdx = C.foldl (\m (idx, lb) -> C.cmPut (R.bindName lb) idx m) C.cmEmpty (C.zipIdx phaseBOrder),
+            !(phaseBCode, patches) = genPhaseBAll ctx extEnv availSet phaseBIdx 0 phaseBOrder,
+            patchCode = C.concatMap (\(LetPatch tSlot fIdx sVar) ->
+              Cons (VI.ViOp1 VT.op_LOAD tSlot)
+                (Cons (VI.ViOp1 VT.op_BIPUSH fIdx)
+                  (Cons (VI.ViOp1 VT.op_LOAD (slotOf sVar extEnv))
+                    (Cons (VI.ViOp0 VT.op_UPDATE) Nil)))) patches,
+            bodyCode = genTail ctx fname extEnv body,
+            allInstrs = Cons (VI.ViOp1 VT.op_UPDSP (C.length ls))
+                          (C.append phaseACode (C.append phaseBCode (C.append patchCode (gcInstrs bodyCode)))) in
+        GenCode allInstrs (gcBlocks bodyCode)))
+
+// == Function blocks, peephole optimization, and CAF rewrite =================
+
+evalSlotInstrs !i =
+  Cons (VI.ViOp1 VT.op_LOAD i) (Cons (VI.ViOp0 VT.op_EVAL) (Cons (VI.ViOp1 VT.op_STORE i) Nil))
+
+genLazyEntry _ Nil = Nil
+genLazyEntry !i (Cons (R.Param _ s) rest) =
+  if s (C.append (evalSlotInstrs i) (genLazyEntry (i + 1) rest)) (genLazyEntry (i + 1) rest)
+
+genFunc ctx (R.Func name params body) =
+  let env = extendEnv emptyEnv params,
+      bodyCode = case body
+                   (R.ELet ls b -> genLet ctx name env ls b)
+                   (_ -> genTail ctx name env body),
+      mainBlock = VI.VmBlock name (gcInstrs bodyCode),
+      lazyInstrs = genLazyEntry 0 params,
+      lazyLbl = C.append name ['_lazy'],
+      lazyBlock = case lazyInstrs
+                    (Nil -> VI.VmBlock lazyLbl (Cons (VI.ViRel VT.op_JMP name) Nil))
+                    (_   -> VI.VmBlock lazyLbl lazyInstrs) in
+  Cons lazyBlock (Cons mainBlock (gcBlocks bodyCode))
+
+// Typed peephole optimization on VmInstr
+optimizeInstrs Nil = Nil
+optimizeInstrs (Cons i1 Nil) = Cons i1 Nil
+optimizeInstrs (Cons (VI.ViOp1 op1 k1) (Cons (VI.ViOp1 op2 n) (Cons (VI.ViOp0 op3) rest)))
+  | eqnum op1 VT.op_LOAD /\ eqnum op2 VT.op_BIPUSH /\ eqnum op3 VT.op_IADD =
+    Cons (VI.ViOp2 VT.op_LOADADD k1 n) (optimizeInstrs rest)
+  | eqnum op1 VT.op_LOAD /\ eqnum op2 VT.op_BIPUSH /\ eqnum op3 VT.op_ISUB =
+    Cons (VI.ViOp2 VT.op_LOADADD k1 (0 - n)) (optimizeInstrs rest)
+optimizeInstrs (Cons (VI.ViOp1 op1 k1) (Cons (VI.ViOp1 op2 k2) rest))
+  | eqnum op1 VT.op_LOAD /\ eqnum op2 VT.op_LOAD /\ eqnum k1 k2 =
+    Cons (VI.ViOp1 VT.op_LOAD k1) (Cons (VI.ViOp0 VT.op_DUP) (optimizeInstrs rest))
+  | eqnum op1 VT.op_STORE /\ eqnum op2 VT.op_LOAD /\ eqnum k1 k2 =
+    Cons (VI.ViOp0 VT.op_DUP) (optimizeInstrs (Cons (VI.ViOp1 VT.op_STORE k1) rest))
+  | eqnum op1 VT.op_LOAD /\ eqnum op2 VT.op_STORE /\ eqnum k1 k2 =
+    optimizeInstrs rest
+  | eqnum op1 VT.op_BIPUSH /\ eqnum op2 VT.op_IRETURN =
+    Cons (VI.ViOp2 VT.op_IRETURN_CONST k2 k1) (optimizeInstrs rest)
+optimizeInstrs (Cons (VI.ViOp1 op1 1) (Cons (VI.ViOp0 op2) rest))
+  | eqnum op1 VT.op_BIPUSH /\ eqnum op2 VT.op_IADD =
+    Cons (VI.ViOp0 VT.op_INC) (optimizeInstrs rest)
+  | eqnum op1 VT.op_BIPUSH /\ eqnum op2 VT.op_ISUB =
+    Cons (VI.ViOp0 VT.op_DEC) (optimizeInstrs rest)
+optimizeInstrs (Cons i1 rest) = Cons i1 (optimizeInstrs rest)
+
+// Typed CAF post-pass
+rewriteCafInstrs _ Nil = Nil
+rewriteCafInstrs cafMap (Cons (VI.ViCall target) rest) =
+  case (C.cmGet target cafMap)
+    (C.Some k -> Cons (VI.ViAux1 VT.aux_PushCaf k) (Cons (VI.ViOp0 VT.op_FORCE) (rewriteCafInstrs cafMap rest)))
+    (C.None   -> Cons (VI.ViCall target) (rewriteCafInstrs cafMap rest))
+rewriteCafInstrs cafMap (Cons (VI.ViTailCall n target) rest) =
+  case (C.cmGet target cafMap)
+    (C.Some k -> Cons (VI.ViAux1 VT.aux_PushCaf k) (Cons (VI.ViOp0 VT.op_FORCE) (Cons (VI.ViOp1 VT.op_IRETURN n) (rewriteCafInstrs cafMap rest))))
+    (C.None   -> Cons (VI.ViTailCall n target) (rewriteCafInstrs cafMap rest))
+rewriteCafInstrs cafMap (Cons (VI.ViPushFunc 0 target) (Cons (VI.ViOp2 opC 1 3) rest)) =
+  if (eqnum opC VT.op_CREATE)
+    (case (C.cmGet target cafMap)
+      (C.Some k -> Cons (VI.ViAux1 VT.aux_PushCaf k) (rewriteCafInstrs cafMap rest))
+      (C.None   -> Cons (VI.ViPushFunc 0 target) (rewriteCafInstrs cafMap (Cons (VI.ViOp2 opC 1 3) rest))))
+    (Cons (VI.ViPushFunc 0 target) (rewriteCafInstrs cafMap (Cons (VI.ViOp2 opC 1 3) rest)))
+rewriteCafInstrs cafMap (Cons i rest) = Cons i (rewriteCafInstrs cafMap rest)
+
+cafPrologue !k Nil = Nil
+cafPrologue !k (Cons c rest) =
+  Cons (VI.ViPushFunc 0 c)
+    (Cons (VI.ViOp2 VT.op_CREATE 1 3)
+      (Cons (VI.ViAux1 VT.aux_SetCaf k) (cafPrologue (k + 1) rest)))
+
+strictStr Nil = ['0']
+strictStr ps = C.map (\(R.Param _ s) -> if s '1' '0') ps
+
+mkFuncMeta (R.Func n ps _) =
+  VI.VmFuncMeta n (C.length ps) (strictStr ps) n (C.append n ['_lazy'])
+
+entryPrologue mode funcMap =
+  case mode
+    (VI.EntryAuto ->
+      if (C.cmHas ['main'] funcMap)
+        (Cons (VI.ViCall ['main']) (Cons (VI.ViOp1 VT.op_PRINT 6) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+        (if (C.cmHas ['start'] funcMap)
+          (Cons (VI.ViCall ['start']) (Cons (VI.ViOp1 VT.op_PRINT 5) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+          (error "vm_codegen: neither 'main' nor 'start' defined\n")))
+    (VI.EntryStart ->
+      if (C.cmHas ['start'] funcMap)
+        (Cons (VI.ViCall ['start']) (Cons (VI.ViOp1 VT.op_PRINT 5) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+        (error "vm_codegen: 'start' not defined\n"))
+    (VI.EntryMain ->
+      if (C.cmHas ['main'] funcMap)
+        (Cons (VI.ViCall ['main']) (Cons (VI.ViOp1 VT.op_PRINT 6) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+        (error "vm_codegen: 'main' not defined\n"))
+    (VI.EntryLegacy ->
+      if (C.cmHas ['start'] funcMap)
+        (Cons (VI.ViCall ['start']) (Cons (VI.ViOp1 VT.op_PRINT 4) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+        (error "vm_codegen: 'start' not defined\n"))
+    (VI.EntryChunk ->
+      if (C.cmHas ['start'] funcMap)
+        (Cons (VI.ViCall ['start']) (Cons (VI.ViOp1 VT.op_PRINT 4) (Cons (VI.ViOp0 VT.op_STOP) Nil)))
+        (Cons (VI.ViOp0 VT.op_STOP) Nil))
+
+// == Public entrypoints ======================================================
+
+compileToVm entryMode (R.RetagProg funcs adts cafs _ _) =
+  let funcMap = buildFuncMap funcs,
+      adtIdMap = VI.buildAdtIdMap adts,
+      conMap = buildConMap adts adtIdMap,
+      ctx = CgCtx funcMap adts conMap,
+      cafMap = C.foldl (\m (k, c) -> C.cmPut c k m) C.cmEmpty (C.zipIdx cafs),
+      hasCafs = boolNot (C.isNil cafs),
+      rawBlocks = C.concatMap (\f -> C.map (\(VI.VmBlock bn is) -> VI.VmBlock bn (optimizeInstrs is)) (genFunc ctx f)) funcs,
+      blocks = if hasCafs
+                 (C.map (\(VI.VmBlock bn is) -> VI.VmBlock bn (rewriteCafInstrs cafMap is)) rawBlocks)
+                 rawBlocks,
+      pre = C.append (cafPrologue 0 cafs) (entryPrologue entryMode funcMap),
+      fms = C.map mkFuncMeta funcs in
+  VI.VmProgram pre blocks Nil fms adts adts
+
+compileChunkToVm (R.RetagProg ownFuncs ownAdts ownCafs _ _) extFuncs extAdts extCafs =
+  let allFuncs = C.append ownFuncs extFuncs,
+      allAdts = C.append ownAdts extAdts,
+      ownCafSet = C.cmSetAll ownCafs C.cmEmpty,
+      extraCafs = C.filter (\c -> boolNot (C.cmHas c ownCafSet)) extCafs,
+      allCafs = C.append ownCafs extraCafs,
+      funcMap = buildFuncMap allFuncs,
+      adtIdMap = VI.buildAdtIdMap allAdts,
+      conMap = buildConMap allAdts adtIdMap,
+      ctx = CgCtx funcMap allAdts conMap,
+      cafMap = C.foldl (\m (k, c) -> C.cmPut c k m) C.cmEmpty (C.zipIdx allCafs),
+      hasCafs = boolNot (C.isNil allCafs),
+      rawBlocks = C.concatMap (\f -> C.map (\(VI.VmBlock bn is) -> VI.VmBlock bn (optimizeInstrs is)) (genFunc ctx f)) ownFuncs,
+      blocks = if hasCafs
+                 (C.map (\(VI.VmBlock bn is) -> VI.VmBlock bn (rewriteCafInstrs cafMap is)) rawBlocks)
+                 rawBlocks,
+      ownSet = C.cmSetAll (C.map R.funcName ownFuncs) C.cmEmpty,
+      extNames = C.concatMap (\(R.Func n _ _) ->
+                   if (C.cmHas n ownSet) Nil (Cons n (Cons (C.append n ['_lazy']) Nil))) extFuncs,
+      pre = C.append (cafPrologue 0 allCafs) (entryPrologue VI.EntryChunk funcMap),
+      fms = C.map mkFuncMeta ownFuncs in
+  VI.VmProgram pre blocks extNames fms ownAdts allAdts

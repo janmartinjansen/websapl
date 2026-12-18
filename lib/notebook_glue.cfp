@@ -1,0 +1,545 @@
+// lib/notebook_glue.cfp -- the output of notebook cells (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 3.
+//
+// Not imported by the user: the notebook page (websapl/notebook.html) makes
+// one Sapl+ program of a notebook with this header
+//
+//   #import "repl/stddyn.cfp"
+//   #import "lib/notebook_glue.cfp"
+//   import "lib/display.spp" as D
+//   import "grafisch/graphics.cfp" as G
+//
+// then the definition cells, a `__cellN = <expression>` per expression cell,
+// and `start = nbCell 1 __cell1 <#> nbCell 2 __cell2 <#> ... 0`.
+//
+// Protocol on stdout, per expression cell:
+//   @@begin N
+//   @@<kind>             (value, text, markdown, table, graphics or form)
+//   <content>
+//   @@end N
+// When a cell stops with `error`, its @@end is missing: the page marks that
+// cell and the cells after it as not run. A table: headers and cells
+// separated by a tab, one row per line.
+//
+// The alias `D` (and the constructor names `Display__...`, from `module
+// Display`) are thus a fixed agreement with notebook.js.
+
+nbCell n v = nbMark "@@begin " n <#> nbRender v <#> nbMark "@@end " n
+
+// Display by type (notebook plan phase 3, 5 October 2026): notebook_core.js
+// types every expression cell; when the type contains `Bool`, the cell
+// becomes `nbCellT n "<type>" v` (a bool is just 1/0 in the VM). The same
+// limits as nbShow: lists cut off after 100 elements, 40 levels deep.
+nbCellT n ty v = nbMark "@@begin " n <#> nbValueT ty v <#> nbMark "@@end " n
+
+nbValueT ty v = printString "@@value" <#> nbNl <#> printString (nbShowT 40 ty v) <#> nbNl
+
+// Since 10 October 2026 the REPL calls this, with `tbl` (per import the
+// module prefix and the alias, "list L text T"), `cur` (the current
+// addresses of the session's functions, for "(old version)") and the type of
+// the cell (or ""). A function: `<fn:L.map/2> :: <type>` (prelude: showValX);
+// a type with Bool: as nbCellT; the rest as nbCell.
+nbCellX tbl cur n ty v = nbMark "@@begin " n <#> nbValueX tbl cur ty v <#> nbMark "@@end " n
+
+nbValueX tbl cur ty v =
+  if (typeId v == TYPE_FUNC) (printString "@@value" <#> nbNl <#> printString (showValX tbl cur ty v) <#> nbNl)
+  (if (tyHasBool ty) (nbValueT ty v) (nbRender v))
+
+nbShowT d ty v =
+  if (d == 0) "..."
+  (if (strEqual ty "Bool") (showBoolVal v)
+  (if (isListTy ty) (strcat "[" (strcat (nbItemsT (d - 1) (listElemTy ty) 100 v) "]")) (nbShowD d v)))
+
+nbItemsT d ty k xs =
+  case xs
+    (Nil -> "")
+    (Cons x rest -> if (k == 0) "..." (strcat (nbShowT d ty x) (nbMoreT d ty (k - 1) rest)))
+
+nbMoreT d ty k xs =
+  case xs
+    (Nil -> "")
+    (Cons x rest -> strcat ", " (nbItemsT d ty k xs))
+
+nbMark s n = printString s <#> printString (list2str (itoa n)) <#> writeChar 1 10
+
+nbNl = writeChar 1 10
+
+nbTab = writeChar 1 9
+
+// A Display value is recognized by its name: a `case` on a value of another
+// type would silently match on the tag number (tags are per ADT).
+nbRender v =
+  if (typeId v > TYPE_FUNC) (nbRenderAdt v (constrName v)) (nbValue v)
+
+nbRenderAdt v name =
+  if (nbIsDisplayName name) (nbDisplay v) (nbRenderHook v (lookup (strcat "render_" name)))
+
+nbRenderHook v h =
+  if (typeId h == TYPE_FUNC) (nbRenderChecked v (applyDynamic h (Cons v Nil))) (nbValue v)
+
+// A render_ hook that does not return a Display: then just showVal after all.
+nbRenderChecked v d =
+  if (typeId d > TYPE_FUNC) (nbRenderCheckedName v d (constrName d)) (nbValue v)
+
+nbRenderCheckedName v d name = if (nbIsDisplayName name) (nbDisplay d) (nbValue v)
+
+nbIsDisplayName name = (strlen name > 9) /\ strEqualAt 0 "Display__" name
+
+nbDisplay d =
+  case d
+    (D.DText s -> printString "@@text" <#> nbNl <#> printString s <#> nbNl)
+    (D.DMarkdown s -> printString "@@markdown" <#> nbNl <#> printString s <#> nbNl)
+    (D.DTable hs rows -> printString "@@table" <#> nbNl <#> nbRow hs <#> nbRows 500 rows)
+    (D.DGraphics gs -> printString "@@graphics" <#> nbNl <#> printString (D.graphicsText gs) <#> nbNl)
+    (D.DForm v -> printString "@@form" <#> nbNl <#> nbForm v)
+    (D.DSlider lo hi v -> printString "@@form" <#> nbNl <#> nbLine (Cons "slider" (Cons (nbKind v) (Cons (nbPlain v) (Cons (nbPlain lo) (Cons (nbPlain hi) Nil))))))
+    (D.DChoice opts v -> printString "@@form" <#> nbNl <#> nbLine (Cons "choice" (Cons v opts)))
+    (D.DRecords xs -> nbRecords xs)
+    (D.DUi s -> printString "@@ui" <#> nbNl <#> printString s <#> nbNl)
+    (D.DFields con rows -> printString "@@form" <#> nbNl <#> nbLine (Cons "record" (Cons con Nil)) <#> nbFieldRows rows)
+    (D.DInteractive ms m u vw -> nbRender (vw m))
+    (D.DColumn ds -> nbColumn ds)
+    (D.DConnected url m u vw -> nbRender (vw m))
+
+nbFieldRows rows = case rows (Nil -> 0) (Cons r rest -> nbLine (Cons "field" r) <#> nbFieldRows rest)
+
+// D.column: every part with its own @@ header (the page shows them one below
+// the other).
+nbColumn ds = case ds (Nil -> 0) (Cons d rest -> nbRender d <#> nbColumn rest)
+
+// == Interactive cells (D.interactive, D.animated; phase E) ===================
+// The REPL calls nbCellI per expression cell, with a key `tok` that the
+// session hands out (repl_sapl/mini_repl.spp, nbBatchSrc). An ordinary cell
+// returns Nil, an interactive one [tok, stepper]. The stepper is a function
+// of an event as text (fields separated by a tab, escaped as for the forms:
+// "click\t0.25\t-0.5", "key\ta", "tick\t120"): it computes `update` and
+// `view`, draws the cell again and returns the next stepper. The REPL keeps
+// it (`:nbmsg tok event`).
+// Protocol for the page:
+//   @@begin n
+//   @@interactive
+//   <tok> <ms>
+//   (the display of `view model`, as for an ordinary cell)
+//   @@end n
+// An error in update or view: @@begin n with the message (without @@end), and
+// the model stays what it was.
+// The type checker (with the session's header in front) reports three things
+// here on purpose: an "infinite type" for nbStepNext/nbStepFail (a stepper
+// returns a stepper: not expressible without a wrapper type), for
+// nbInterFirst a list with a string and a function (the boundary to the
+// REPL, which only reads Cons/Nil of it), and for nbCellIV `Str with Display`
+// (`v` is any value, a Display only when it is interactive; until 24 October
+// 2026 hidden because nbInterStart itself did not type).
+// First @@begin, only then compute the value (like nbCellX): an error in the
+// cell belongs inside the cell (the page points at it with a trap).
+// Keeping the model (phase F, docs/2026-10-23_waarden_bewaren_plan.md §11):
+// `mp` the file ("" = do not keep), `nm` the name (`@m<hash of the cell
+// text>`), `mh` the hash of the cell with everything it depends on, `mr` 1
+// when the REPL may restore the kept model (a fresh session: the cell had no
+// stepper yet; running it again does start at model0).
+nbCellI tbl cur n tok ty mp nm mh mr v = nbMark "@@begin " n <#> nbCellIV tbl cur n tok ty mp nm mh mr v
+
+nbCellIV tbl cur n tok ty mp nm mh mr v = if (nbIsInteractive v) (nbInterStart n tok mp nm mh mr v) (nbValueX tbl cur ty v <#> nbMark "@@end " n <#> Nil)
+
+// Compute the cells of a run in order (every cell prints) and collect the
+// interactive ones; the whole list is computed as soon as there is a first
+// cell (nbCollectKeep is strict in the rest).
+nbCollect cs = case cs (Nil -> Nil) (Cons c r -> nbCollectOne c r)
+
+nbCollectOne !c r = nbCollectKeep c (nbCollect r)
+
+nbCollectKeep c !rest = case c (Nil -> rest) (Cons t x -> Cons c rest)
+
+nbIsInteractive v = if (typeId v > TYPE_FUNC) (strEqual (constrName v) "Display__DInteractive" \/ strEqual (constrName v) "Display__DConnected") False
+
+// `ms`: what follows the key on the line of @@interactive: the ms of the
+// clock, and for a connected cell (D.connected) "0 <url>". A connected cell
+// gets D.connStep as update: it writes the messages of update as
+// `@@send <tok> <message>` (escaped), for the page, which sends them to the
+// WebSocket.
+nbInterStart n tok mp nm mh mr v =
+  case v
+    (D.DInteractive ms m u vw -> nbInterBegin n tok (list2str (itoa ms)) u vw (MS mp nm mh (nbModelFirst mp nm mh)) (nbModelStart mp nm mh mr m))
+    (D.DConnected url m u vw -> nbInterBegin n tok (strcat "0 " url) (D.connStep (nbSends tok) u) vw (MS mp nm mh (nbModelFirst mp nm mh)) (nbModelStart mp nm mh mr m))
+
+nbSends tok msgs = case msgs (Nil -> 0) (Cons x r -> printString "@@send " <#> printString tok <#> printString " " <#> printString (nbEsc x) <#> nbNl <#> nbSends tok r)
+
+// The first picture; keep the start model right away (model0 too: otherwise
+// a fresh session brought back the old model after "run again").
+nbInterBegin n tok ms u vw sv !m = nbInterBody tok ms m vw <#> nbMark "@@end " n <#> nbInterFirst n tok ms m u vw (nbModelSave sv m)
+
+// `!sv2`: keep right away (otherwise only at the next event).
+nbInterFirst n tok ms m u vw !sv2 = Cons tok (Cons (nbStepper n tok ms m u vw sv2) Nil)
+
+nbInterShow n tok ms m vw = nbMark "@@begin " n <#> nbInterBody tok ms m vw <#> nbMark "@@end " n
+
+nbInterBody tok ms m vw = printString "@@interactive" <#> nbNl <#> printString tok <#> printString " " <#> printString ms <#> nbNl <#> nbRender (vw m)
+
+nbStepper n tok ms m u vw sv ev = try (nbStepOk n tok ms u vw sv (u (nbEvent ev) m)) (nbStepFail n tok ms m u vw sv)
+
+// `!m2`: compute the new model right away (inside the try), so a long series
+// of events does not build up a chain of delays.
+nbStepOk n tok ms u vw sv !m2 = nbInterShow n tok ms m2 vw <#> nbStepNext n tok ms m2 u vw (nbModelSave sv m2)
+
+nbStepNext n tok ms m u vw !sv2 = nbStepper n tok ms m u vw sv2
+
+nbStepFail n tok ms m u vw sv msg = nbMark "@@begin " n <#> printString msg <#> nbNl <#> nbStepper n tok ms m u vw sv
+
+// -- Keeping the model --------------------------------------------------------
+// A file `<dir>/<nm>.<mh>.val` with a header line `jmvm-waarde <nm> <mh>` and
+// the text of packMax (like a `=:` value, so the engines keep and move it the
+// same way). After every successful step, only when the text changed
+// (compared with the previous one, in memory); written with a line
+// `@@saved <nm> <mh> <path>`. MS: path, name, hash, the last kept text
+// ("" = nothing yet; "-" = too large).
+::MS = MS mp nm mh last
+
+nbModelMax = 1000000
+
+nbModelHdr nm mh = strcat "jmvm-waarde " (strcat nm (strcat " " (strcat mh "\n")))
+
+nbModelSave sv m = case sv (MS mp nm mh last -> if (strlen mp == 0) sv (nbModelSaveT mp nm mh last (try (packMax nbModelMax m) nbModelPackErr)))
+
+nbModelPackErr msg = ""
+
+nbModelSaveT mp nm mh last t =
+  if (strlen t == 0) (nbModelBig mp nm mh last)
+  (if (strEqual t last) (MS mp nm mh last)
+  (writeFile mp (strcat (nbModelHdr nm mh) t) <#> printString (strcat "@@saved " (strcat nm (strcat " " (strcat mh (strcat " " (strcat mp "\n")))))) <#> MS mp nm mh t))
+
+nbModelBig mp nm mh last = if (strEqual last "-") (MS mp nm mh last) (printString (strcat "@@savefailed " (strcat nm " too large\n")) <#> MS mp nm mh "-")
+
+// What is in the file already (without the header line), so the start model
+// is not written again when it was restored or did not change.
+nbModelFirst mp nm mh = if (strlen mp == 0) "" (nbModelBody (nbModelHdr nm mh) (readFile mp))
+
+nbModelBody hdr content = if (nbStarts hdr content) (strslice content (strlen hdr) (strlen content)) ""
+
+nbStarts hdr s = (strlen s >= strlen hdr) /\ strEqual (strslice s 0 (strlen hdr)) hdr
+
+// The start model: the kept one when there is one and that is allowed,
+// otherwise model0. A kept model that cannot be read back (a function that
+// no longer exists): `@@restorefailed`, and then model0.
+nbModelStart mp nm mh mr m = if ((mr == 0) \/ (strlen mp == 0)) m (nbModelFrom nm m (nbModelBody (nbModelHdr nm mh) (readFile mp)))
+
+nbModelFrom nm m t = if (strlen t == 0) m (try (nbModelRestored nm (unpack t)) (nbModelRestoreErr nm m))
+
+nbModelRestored nm !m2 = printString (strcat "@@restored " (strcat nm "\n")) <#> m2
+
+nbModelRestoreErr nm m msg = printString (strcat "@@restorefailed " (strcat nm (strcat " " (strcat (nbEsc msg) "\n")))) <#> m
+
+nbEvent ev = nbEventF (nbTabFields ev)
+
+nbEventF fs = case fs (Nil -> error "empty event") (Cons k r -> nbEventK k r)
+
+nbEventK k r =
+  if (strEqual k "click") (D.Click (atof (nbNth 0 r)) (atof (nbNth 1 r)))
+  (if (strEqual k "key") (D.Key (nbNth 0 r))
+  (if (strEqual k "tick") (D.Tick (nbInt (nbNth 0 r)))
+  (if (strEqual k "input") (D.Input (nbNth 0 r) (nbNth 1 r))
+  (if (strEqual k "message") (D.Message (nbNth 0 r))
+  (if (strEqual k "connected") D.Connected
+  (if (strEqual k "disconnected") D.Disconnected
+  (error (strcat "unknown event: " k))))))))
+
+nbNth !i fs = case fs (Nil -> "") (Cons f r -> if (i == 0) f (nbNth (i - 1) r))
+
+nbInt s = if (strlen s == 0) 0 (if (strat 0 s == '-') (0 - nbDigits s 1 (strlen s) 0) (nbDigits s 0 (strlen s) 0))
+
+nbDigits s !i !n !acc = if (i >= n) acc (nbDigits s (i + 1) n (acc * 10 + (strat i s - '0')))
+
+// Fields separated by a tab, with \t, \n and \\ (like nbEsc).
+nbTabFields s = nbTabFrom s 0 (strlen s) Nil
+
+nbTabFrom s !i !n acc =
+  if (i >= n) (Cons (list2str (nbRev acc Nil)) Nil)
+  (if (strat i s == 9) (Cons (list2str (nbRev acc Nil)) (nbTabFrom s (i + 1) n Nil))
+  (if ((strat i s == 92) /\ (i + 1 < n)) (nbTabFrom s (i + 2) n (Cons (nbUnesc (strat (i + 1) s)) acc))
+  (nbTabFrom s (i + 1) n (Cons (strat i s) acc))))
+
+nbUnesc c = if (c == 't') 9 (if (c == 'n') 10 c)
+
+// (the REPL's prelude has no reverse)
+nbRev xs acc = case xs (Nil -> acc) (Cons x r -> nbRev r (Cons x acc))
+
+// == Forms (D.form, D.slider, D.choice; lib/display.spp) =====================
+// Protocol after `@@form`: one line per part, fields separated by a tab
+// (\t, \n and \\ escaped in a value; websapl/js/notebook_core.js
+// parseForm):
+//   record <Constructor>
+//   sum <Constructor> <Type>           a value of a sum type (see below)
+//   alt <Constructor> (<name> <kind> <options> <default>)*
+//   field <name> <kind> <value> <options>
+//                                      kind: int float str bool char con other
+//   value <kind> <value>               a single value (not a record)
+//   slider <kind> <value> <lo> <hi>
+//   choice <value> <option> <option> ...
+// A record is recognized by __fields_<Name> (preprocess/records.cfp): the
+// field types are there as text, because a Bool has no tag of its own.
+// Kind `con`: a field of an enumeration type (only constructors without
+// fields, ::Colour = Red | Green); <options> are then the constructors,
+// separated by a space, otherwise empty.
+nbForm v = if (typeId v > TYPE_FUNC) (nbFormAdt v (constrName v) (lookup (nbFieldsName (constrName v)))) (nbFormValue v)
+
+nbFormAdt v name h =
+  if (typeId h == TYPE_FUNC) (nbLine (Cons "record" (Cons (displayConName name) Nil)) <#> nbFormFields v 0 (applyDynamic h Nil))
+  (nbFormSum v name (nbTypeInfo (list2str (itoa (typeId v)))))
+
+nbFormValue v = nbLine (Cons "value" (Cons (nbKind v) (Cons (nbPlain v) Nil)))
+
+nbFormFields v !i fs = case fs (Nil -> 0) (Cons p rest -> nbFormField v i p <#> nbFormFields v (i + 1) rest)
+
+nbFormField v !i p = case p (Cons n r -> case r (Cons ty r2 -> nbLine (Cons "field" (Cons n (Cons (nbFieldKind ty) (Cons (nbRecCell v i ty) (Cons (nbEnumOpts ty) Nil)))))))
+
+// == Sum types (23 October 2026) =============================================
+// A value of a sum type as a form: first a choice of the constructor, then
+// the fields of the chosen constructor. Possible for an enumeration type
+// (::Colour = Red | Green) and for an ADT with typed fields (phase D2,
+// ::Shape = Circle { !r : Float } | Empty); the field types are in
+// __alts_<Type> (preprocess/records.cfp, "Circle,r,Float;Empty"). A type
+// from a module (Mod__Colour) or another sum type: only the value.
+// The VM gives the constructors of a type: lookup "@meta:type:<id or name>"
+// is "Name\tCon\tarity\t..." (vm/meta.h), or "" when the type does not exist.
+nbTypeInfo key = nbTabFields (lookup (strcat "@meta:type:" key))
+
+nbInfoName info = case info (Nil -> "") (Cons n r -> n)
+
+nbInfoCons info = case info (Nil -> Nil) (Cons n r -> nbConPairs r)
+
+nbConPairs xs = case xs (Nil -> Nil) (Cons c r -> case r (Nil -> Nil) (Cons a r2 -> Cons (Cons c (Cons a Nil)) (nbConPairs r2)))
+
+nbPairFst p = case p (Cons a r -> a)
+
+nbPairSnd p = case p (Cons a r -> case r (Cons b r2 -> b))
+
+nbAllNullary cs = case cs (Nil -> True) (Cons p rest -> if (strEqual (nbPairSnd p) "0") (nbAllNullary rest) False)
+
+nbHasModule name = nbHasModuleFrom name 0 (strlen name)
+
+nbHasModuleFrom name !i !n = if (i + 1 >= n) False (if ((strat i name == '_') /\ (strat (i + 1) name == '_')) True (nbHasModuleFrom name (i + 1) n))
+
+// An own type (not a module) with at least one constructor.
+nbOwnType info = (strlen (nbInfoName info) > 0) /\ (nbHasModule (nbInfoName info) == False) /\ nbNotEmpty (nbInfoCons info)
+
+nbNotEmpty xs = case xs (Nil -> False) (_ -> True)
+
+nbIsEnum info = nbOwnType info /\ nbAllNullary (nbInfoCons info)
+
+nbFormSum v con info = nbFormSumA v con info (lookup (strcat "__alts_" (nbInfoName info)))
+
+nbFormSumA v con info h =
+  if (nbOwnType info == False) (nbFormValue v)
+  (if (typeId h == TYPE_FUNC) (nbFormSumAlts v con (nbInfoName info) (nbParseAlts (applyDynamic h Nil)))
+  (if (nbAllNullary (nbInfoCons info)) (nbFormSumAlts v con (nbInfoName info) (nbEnumAlts (nbInfoCons info))) (nbFormValue v)))
+
+// Alternatives: per constructor the name and the fields [[field, type], ...].
+::NbAlt = NbAlt !con fields
+
+nbAltCon a = case a (NbAlt c fs -> c)
+
+nbAltFs a = case a (NbAlt c fs -> fs)
+
+nbEnumAlts cs = case cs (Nil -> Nil) (Cons p rest -> Cons (NbAlt (nbPairFst p) Nil) (nbEnumAlts rest))
+
+nbParseAlts s = nbParseAltList (nbSplit ';' s)
+
+nbParseAltList xs = case xs (Nil -> Nil) (Cons a rest -> Cons (nbParseAlt (nbSplit ',' a)) (nbParseAltList rest))
+
+nbParseAlt ws = case ws (Nil -> NbAlt "" Nil) (Cons c r -> NbAlt c (nbConPairs r))
+
+nbFormSumAlts v con tname alts =
+  nbLine (Cons "sum" (Cons con (Cons tname Nil))) <#> nbAltLines alts <#> nbFormFields v 0 (nbAltFields con alts)
+
+nbAltLines alts = case alts (Nil -> 0) (Cons a rest -> nbLine (Cons "alt" (Cons (nbAltCon a) (nbAltSpecs (nbAltFs a)))) <#> nbAltLines rest)
+
+nbAltSpecs fs = case fs (Nil -> Nil) (Cons p rest -> Cons (nbPairFst p) (Cons (nbFieldKind (nbPairSnd p)) (Cons (nbEnumOpts (nbPairSnd p)) (Cons (nbDefault (nbPairSnd p)) (nbAltSpecs rest)))))
+
+nbAltFields con alts = case alts (Nil -> Nil) (Cons a rest -> if (strEqual (nbAltCon a) con) (nbAltFs a) (nbAltFields con rest))
+
+// The kind of a field type: like nbKindOfTy, and `con` for an enumeration
+// type.
+nbFieldKind ty = nbFieldKindK ty (nbKindOfTy ty)
+
+nbFieldKindK ty k = if (strEqual k "other") (if (nbIsEnum (nbTypeInfoOf ty)) "con" k) k
+
+// Only a bare type name (not [Int], Tree a, a) can be an enumeration type.
+nbTypeInfoOf ty = if (nbPlainTypeName ty) (nbTypeInfo ty) Nil
+
+nbPlainTypeName ty = (strlen ty > 0) /\ (strat 0 ty >= 'A') /\ (strat 0 ty <= 'Z') /\ nbNoSpace ty 0 (strlen ty)
+
+nbNoSpace s !i !n = if (i >= n) True (if (strat i s == ' ') False (nbNoSpace s (i + 1) n))
+
+nbEnumOpts ty = nbEnumOptsI (nbTypeInfoOf ty)
+
+nbEnumOptsI info = if (nbIsEnum info) (nbJoinSp (nbInfoCons info)) ""
+
+nbJoinSp cs = case cs (Nil -> "") (Cons p rest -> case rest (Nil -> nbPairFst p) (_ -> strcat (nbPairFst p) (strcat " " (nbJoinSp rest))))
+
+// A default value (as Sapl text) for a field when switching constructor; ""
+// when there is none (a type variable, a list). An own sum type with a
+// constructor without fields (Tree a: Leaf) gets that one.
+nbDefault ty =
+  if (strEqual ty "Int") "0"
+  (if (strEqual ty "Float") "0.0"
+  (if (strEqual ty "String" \/ strEqual ty "Str") "\"\""
+  (if (strEqual ty "Bool") "False"
+  (if (strEqual ty "Char") "'a'"
+  (nbNullaryOf (nbTypeInfo (nbHeadWord ty)))))))
+
+nbHeadWord ty = list2str (nbHeadFrom ty 0 (strlen ty))
+
+nbHeadFrom s !i !n = if (i >= n) Nil (if (strat i s == ' ') Nil (Cons (strat i s) (nbHeadFrom s (i + 1) n)))
+
+nbNullaryOf info = if (nbOwnType info) (nbFirstNullary (nbInfoCons info)) ""
+
+nbFirstNullary cs = case cs (Nil -> "") (Cons p rest -> if (strEqual (nbPairSnd p) "0") (nbPairFst p) (nbFirstNullary rest))
+
+// s split on character c (without escapes).
+nbSplit c s = nbSplitFrom c s 0 0 (strlen s)
+
+nbSplitFrom c s !start !i !n =
+  if (i >= n) (Cons (strslice s start n) Nil)
+  (if (strat i s == c) (Cons (strslice s start i) (nbSplitFrom c s (i + 1) (i + 1) n)) (nbSplitFrom c s start (i + 1) n))
+
+nbKind v = nbKindTid (typeId v)
+
+nbKindTid tid = if (tid == TYPE_INT) "int" (if (tid == TYPE_FLOAT) "float" (if (tid == TYPE_STRING) "str" (if (tid == TYPE_CHAR) "char" "other")))
+
+nbKindOfTy ty =
+  if (strEqual ty "Int") "int"
+  (if (strEqual ty "Float") "float"
+  (if (strEqual ty "String" \/ strEqual ty "Str") "str"
+  (if (strEqual ty "Bool") "bool"
+  (if (strEqual ty "Char") "char" "other"))))
+
+// A value as text: a string as it is, a character as itself.
+nbPlain x = if (typeId x == TYPE_STRING) x (if (typeId x == TYPE_CHAR) (list2str (Cons x Nil)) (nbShow x))
+
+// Field i of a record as text; a Bool field as True/False. In a function of
+// its own, like nbFieldAt (getField + eval not in the middle of a strcat).
+nbRecCell !v !i ty = if (strEqual ty "Bool") (showBoolVal (getField v i)) (nbPlain (getField v i))
+
+nbLine xs = printString (nbTabbed xs) <#> nbNl
+
+nbTabbed xs = case xs (Nil -> "") (Cons x rest -> case rest (Nil -> nbEsc x) (Cons y r2 -> strcat (nbEsc x) (strcat "\t" (nbTabbed rest))))
+
+nbEsc s = list2str (nbEscFrom s 0 (strlen s))
+
+nbEscFrom s !i !n = if (i >= n) Nil (nbEscChar (strat i s) (nbEscFrom s (i + 1) n))
+
+nbEscChar c rest =
+  if (c == 92) (Cons 92 (Cons 92 rest))
+  (if (c == 9) (Cons 92 (Cons 't' rest))
+  (if (c == 10) (Cons 92 (Cons 'n' rest)) (Cons c rest)))
+
+// D.records xs: a table with the field names as the header.
+// __fields_<Name> of a record; for a record from a module the constructor is
+// called `Module__Name` and the function `module____fields_Name`
+// (preprocess/modules.cfp: functions get the module name with a lower-case
+// letter in front, constructors the module name itself). Until 25 October
+// 2026 only the first form was looked for, and D.records and D.form showed a
+// record from a module as an ordinary value.
+// The name, not the function itself: a function without arguments that
+// returns a function is computed right away there (then the list of fields
+// came back instead of the function).
+nbFieldsName name = if (typeId (lookup (strcat "__fields_" name)) == TYPE_FUNC) (strcat "__fields_" name) (nbFieldsMod name (nbLastSep name (strlen name - 2)))
+
+nbFieldsMod name !i = if (i <= 0) (strcat "__fields_" name) (strcat (nbLowerFirst (strslice name 0 i)) (strcat "____fields_" (strslice name (i + 2) (strlen name))))
+
+// The position of the last "__" in s (searching down from i), or -1.
+nbLastSep s !i = if (i < 1) (0 - 1) (if ((strat i s == '_') /\ (strat (i + 1) s == '_')) i (nbLastSep s (i - 1)))
+
+nbLowerFirst s = if (strlen s == 0) s (strcat (list2str (Cons (nbLowerC (strat 0 s)) Nil)) (strslice s 1 (strlen s)))
+
+nbLowerC c = if ((c >= 'A') /\ (c <= 'Z')) (c + 32) c
+
+nbRecords xs = case xs (Nil -> printString "@@text" <#> nbNl <#> printString "(no rows)" <#> nbNl) (Cons r rest -> nbRecordsH xs (lookup (nbFieldsName (constrName r))))
+
+nbRecordsH xs h = if (typeId h == TYPE_FUNC) (nbRecordsF xs (applyDynamic h Nil)) (nbValue xs)
+
+nbRecordsF xs fs = printString "@@table" <#> nbNl <#> nbRow (nbFieldNames fs) <#> nbRows 500 (nbRecRows fs xs)
+
+nbFieldNames fs = case fs (Nil -> Nil) (Cons p rest -> case p (Cons n r -> Cons n (nbFieldNames rest)))
+
+nbRecRows fs xs = case xs (Nil -> Nil) (Cons r rest -> Cons (nbRecRow fs r 0) (nbRecRows fs rest))
+
+nbRecRow fs r !i = case fs (Nil -> Nil) (Cons p rest -> case p (Cons n t -> case t (Cons ty t2 -> Cons (nbRecCell r i ty) (nbRecRow rest r (i + 1)))))
+
+nbRows k rows =
+  case rows
+    (Nil -> 0)
+    (Cons r rest -> if (k == 0) (printString "..." <#> nbNl) (nbRow r <#> nbRows (k - 1) rest))
+
+nbRow cells =
+  case cells
+    (Nil -> nbNl)
+    (Cons c rest -> printString (nbCellText c) <#> nbRowRest rest)
+
+nbRowRest cells =
+  case cells
+    (Nil -> nbNl)
+    (Cons c rest -> nbTab <#> printString (nbCellText c) <#> nbRowRest rest)
+
+nbCellText c = if (typeId c == TYPE_STRING) c (nbShow c)
+
+nbValue v = printString "@@value" <#> nbNl <#> printString (nbShow v) <#> nbNl
+
+// showVal, but with limits, so an infinite value does not make the page
+// hang: every list (at every level) cut off after 100 elements, and "..."
+// after 40 levels deep. Otherwise like showVal (repl/stddyn.cfp): show_
+// hooks, tuples as (a, b), module names without a prefix (displayConName).
+// (Until 27 September 2026 only the outer list; `[L.from 1]` hung.)
+nbShow v = nbShowD 40 v
+
+nbShowD d v = if (d == 0) "..." (nbShowTid d v (typeId v))
+
+nbShowTid d v tid = if (tid > TYPE_FUNC) (nbShowAdt d v (constrName v)) (showVal v)
+
+nbShowAdt d v name =
+  if (strEqual name "Cons") (strcat "[" (strcat (nbItems (d - 1) 100 v) "]"))
+  (if (strEqual name "Nil") "[]"
+  (nbShowHook d v name (lookup (strcat "show_" name))))
+
+nbShowHook d v name h = if (typeId h == TYPE_FUNC) (applyDynamic h (Cons v Nil)) (nbShowGeneric d v name (getConstrArity v))
+
+// A record (there is a __fields_<Name>, preprocess/records.cfp) as
+// `Name { field = value, ... }`, with a Bool field as True/False (15 October
+// 2026; in a cell the preprocessor makes no show_<Name>, because the cell
+// defines no showVal).
+nbShowGeneric d v name arity = nbShowRec d v name arity (lookup (nbFieldsName name))
+
+nbShowRec d v name arity h =
+  if (typeId h == TYPE_FUNC) (strcat (displayConName name) (strcat " { " (strcat (nbRecFields (d - 1) v 0 (applyDynamic h Nil)) " }")))
+  (nbShowPlain d v name arity)
+
+nbRecFields d v i fs =
+  case fs
+    (Nil -> "")
+    (Cons p rest -> case rest (Nil -> nbRecField d v i p) (_ -> strcat (nbRecField d v i p) (strcat ", " (nbRecFields d v (i + 1) rest))))
+
+nbRecField d v i p = case p (Cons n r -> case r (Cons ty r2 -> strcat n (strcat " = " (nbRecValue d v i ty))))
+
+nbRecValue d !v !i ty = if (strEqual ty "Bool") (showBoolVal (getField v i)) (nbFieldAt d v i)
+
+nbShowPlain d v name arity =
+  if (isTupleName name) (strcat "(" (strcat (nbFields (d - 1) v 0 arity) ")"))
+  (if (arity == 0) (displayConName name) (strcat (displayConName name) (strcat "(" (strcat (nbFields (d - 1) v 0 arity) ")"))))
+
+nbFields d v i n =
+  if (i >= n) ""
+  (if (i == n - 1) (nbFieldAt d v i) (strcat (nbFieldAt d v i) (strcat ", " (nbFields d v (i + 1) n))))
+
+// A field in a function of its own (11 October 2026, like showFieldAt in the
+// prelude): the getField + eval not with an argument of strcat already in
+// the frame, otherwise `eval` applies a partial application in the field.
+nbFieldAt d !v !i = nbShowD d (getField v i)
+
+nbItems d k xs =
+  case xs
+    (Nil -> "")
+    (Cons x rest -> if (k == 0) "..." (strcat (nbShowD d x) (nbMore d (k - 1) rest)))
+
+nbMore d k xs =
+  case xs
+    (Nil -> "")
+    (Cons x rest -> strcat ", " (nbItems d k xs))

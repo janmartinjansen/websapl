@@ -1,0 +1,531 @@
+// Unified #import expander and Sapl+ module resolver for Toolchain v2.
+module TcSppModules
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_lex.spp" as L
+import "toolchain/frontend/spp_parse.spp" as P
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+// == Textual #import expansion (with deduplication) ==========================
+
+expandImports inPath =
+  let !(txt, _) = expandFile C.cmEmpty (T.strToChars inPath) in
+  txt
+
+expandFile seen path =
+  if (C.cmHas path seen)
+    (Nil, seen)
+    (let raw = readFile (T.charsToStr path) in
+     if (eqnum (strlen raw) 0)
+       (error (T.charsToStr (C.append ['#import: file not found or empty: '] path)))
+       (let seen1 = C.cmPut path True seen in
+        expandLines seen1 (A.linesOf (L.expandMultilineStrings (T.strToChars raw)))))
+
+expandLines seen Nil = (Nil, seen)
+expandLines seen (Cons line rest) =
+  let trimmed = L.skipSpaces line in
+  if (T.charsStartsWith ['#import'] trimmed)
+    (let impPath = extractQuote (L.skipSpaces (C.drop 7 trimmed)),
+         !(impChars, seen1) = expandFile seen impPath,
+         !(restChars, seen2) = expandLines seen1 rest in
+     (C.append impChars (Cons 10 restChars), seen2))
+    (let !(restChars, seen1) = expandLines seen rest in
+     (case rest (Nil -> (line, seen1)) (_ -> (C.append line (Cons 10 restChars), seen1))))
+
+extractQuote (Cons 34 cs) = T.charsTakeUntil 34 cs
+extractQuote _ = error "#import: expected quoted path\n"
+
+// == Module & import directives ==============================================
+
+::Opens = OpenNone | OpenAll | OpenSome !names | OpenAllBut !hidden
+::ImportDir = ImportDir !path !alias !opens !ext
+::FileSplit = FileSplit !modName !dirs !text
+
+idPath (ImportDir p _ _ _) = p
+idAlias (ImportDir _ a _ _) = a
+idOpens (ImportDir _ _ o _) = o
+idExt (ImportDir _ _ _ x) = x
+
+splitDirectivesText text = splitDirLines (A.linesOf (L.expandMultilineStrings text)) Nil Nil Nil
+
+splitDirLines Nil modName dirsRev keptRev =
+  FileSplit modName (C.reverse dirsRev) (T.charsJoin (Cons 10 Nil) (C.reverse keptRev))
+splitDirLines (Cons l ls) modName dirsRev keptRev
+  | T.charsStartsWith ['import '] l =
+    splitDirLines ls modName (Cons (parseImportLine l) dirsRev) (Cons Nil keptRev)
+  | T.charsStartsWith ['module '] l =
+    splitDirLines ls (parseModuleLine l) dirsRev (Cons Nil keptRev)
+  | otherwise =
+    splitDirLines ls modName dirsRev (Cons l keptRev)
+
+parseModuleLine l =
+  let name = takeIdent (L.skipSpaces (C.drop 7 (L.stripComment l))) in
+  if (P.isUpperStart name)
+    name
+    (error (T.charsToStr (C.append ['module: expected uppercase module name in: '] (C.append l ['\n']))))
+
+takeIdent (Cons c cs) = if (T.isIdentChar c) (Cons c (takeIdent cs)) Nil
+takeIdent Nil = Nil
+
+dropIdent (Cons c cs) = if (T.isIdentChar c) (dropIdent cs) (Cons c cs)
+dropIdent Nil = Nil
+
+parseImportLine l =
+  let cs0 = L.skipSpaces (C.drop 7 (L.stripComment l)),
+      isExt = T.charsStartsWith ['extern '] cs0,
+      cs1 = if isExt (L.skipSpaces (C.drop 7 cs0)) cs0 in
+  case cs1
+    (Cons 34 cs2 ->
+      let path = T.charsTakeUntil 34 cs2,
+          cs3 = L.skipSpaces (T.charsDropUntil 34 cs2) in
+      if (T.charsStartsWith ['as '] cs3)
+        (let cs4 = L.skipSpaces (C.drop 3 cs3),
+             alias = takeIdent cs4,
+             cs5 = L.skipSpaces (dropIdent cs4) in
+         if (boolNot (P.isUpperStart alias))
+           (error (T.charsToStr (C.append ['import: alias must start uppercase in: '] (C.append l ['\n']))))
+           (ImportDir path alias (parseImportOpens cs5 l) isExt))
+        (error (T.charsToStr (C.append ['import: expected "as Alias" in: '] (C.append l ['\n'])))))
+    (_ -> error (T.charsToStr (C.append ['import: expected "path" in: '] (C.append l ['\n']))))
+
+parseImportOpens Nil _ = OpenNone
+parseImportOpens (Cons '(' cs) l =
+  if (T.charsHas ')' cs)
+    (let rawItems = T.charsTakeUntil ')' cs,
+         after = L.skipSpaces (T.charsDropUntil ')' cs),
+         opens = parseOpensItems (splitTrimComma rawItems),
+         hidden = parseHiding after l in
+     applyHiding opens hidden)
+    (error (T.charsToStr (C.append ['import: missing ) in: '] (C.append l ['\n']))))
+parseImportOpens _ l = error (T.charsToStr (C.append ['import: unexpected text after alias in: '] (C.append l ['\n'])))
+
+splitTrimComma cs = C.filter (\x -> boolNot (C.isNil x)) (C.map T.charsTrim (T.charsSplit ',' cs))
+
+parseOpensItems Nil = OpenNone
+parseOpensItems (Cons n Nil)
+  | T.charsEq n ['..'] = OpenAll
+  | otherwise          = OpenSome (Cons n Nil)
+parseOpensItems ns = OpenSome ns
+
+parseHiding cs l =
+  if (T.charsStartsWith ['hiding'] cs)
+    (let cs2 = L.skipSpaces (C.drop 6 cs) in
+     case cs2
+       (Cons '(' cs3 ->
+         if (T.charsHas ')' cs3)
+           (splitTrimComma (T.charsTakeUntil ')' cs3))
+           (error (T.charsToStr (C.append ['import: missing ) after hiding in: '] (C.append l ['\n'])))))
+       (_ -> error (T.charsToStr (C.append ['import: expected (names) after hiding in: '] (C.append l ['\n'])))))
+    Nil
+
+applyHiding opens Nil = opens
+applyHiding OpenNone _ = OpenNone
+applyHiding OpenAll hidden = OpenAllBut hidden
+applyHiding (OpenSome names) hidden =
+  let hset = C.cmSetAll hidden C.cmEmpty,
+      kept = C.filter (\n -> boolNot (C.cmHas n hset)) names in
+  if (C.isNil kept) OpenNone (OpenSome kept)
+applyHiding (OpenAllBut hs) hidden = OpenAllBut (C.append hidden hs)
+
+// == Module loading ==========================================================
+
+::ModInfo = ModInfo !path !canon !funs !cons !conSet !funSet !prog !dirs
+
+miPath (ModInfo p _ _ _ _ _ _ _) = p
+miCanon (ModInfo _ c _ _ _ _ _ _) = c
+miFuns (ModInfo _ _ f _ _ _ _ _) = f
+miCons (ModInfo _ _ _ cs _ _ _ _) = cs
+miConSet (ModInfo _ _ _ _ cset _ _ _) = cset
+miFunSet (ModInfo _ _ _ _ _ fset _ _) = fset
+miProg (ModInfo _ _ _ _ _ _ g _) = g
+miDirs (ModInfo _ _ _ _ _ _ _ ds) = ds
+
+isCoreCon c = T.charsEq c ['Cons'] \/ T.charsEq c ['Nil'] \/ T.charsStartsWith ['__Tuple'] c
+isCoreAdt n = T.charsEq n ['list'] \/ T.charsStartsWith ['__Tuple'] n
+
+baseName path = C.reverse (T.charsTakeUntil '/' (C.reverse path))
+
+upperFirst Nil = Nil
+upperFirst (Cons c cs) = Cons (if (T.isLower c) (c - 32) c) cs
+
+lowerFirst Nil = Nil
+lowerFirst (Cons c cs) = Cons (if (T.isUpper c) (c + 32) c) cs
+
+canonFor path Nil = upperFirst (T.charsTakeUntil '.' (baseName path))
+canonFor _ modName = modName
+
+consOfAdts adts =
+  C.concatMap (\(A.SAdt tn _ cs) -> if (isCoreAdt tn) Nil (C.map A.sadtConName cs)) adts
+
+checkNoHashImport _ Nil = True
+checkNoHashImport path (Cons l rest) =
+  if (T.charsStartsWith ['#import'] (L.skipSpaces l))
+    (error (T.charsToStr (C.append ['import: module cannot use #import: '] (C.append path ['\n']))))
+    (checkNoHashImport path rest)
+
+checkCanonFree _ _ Nil = True
+checkCanonFree canon path (Cons m rest) =
+  if (T.charsEq (miCanon m) canon)
+    (error (T.charsToStr (C.append ['import: duplicate module name '] (C.append canon ['\n']))))
+    (checkCanonFree canon path rest)
+
+loadedHasPath _ Nil = False
+loadedHasPath path (Cons m rest) =
+  if (T.charsEq (miPath m) path) True (loadedHasPath path rest)
+
+findByPath path Nil =
+  error (T.charsToStr (C.append ['import: internal error, missing module '] (C.append path ['\n'])))
+findByPath path (Cons m rest) =
+  if (T.charsEq (miPath m) path) m (findByPath path rest)
+
+loadAll Nil loaded = loaded
+loadAll (Cons d rest) loaded = loadAll rest (loadOne (idPath d) loaded)
+
+loadOne path loaded =
+  if (loadedHasPath path loaded)
+    loaded
+    (let rawStr = readFile (T.charsToStr path) in
+     if (eqnum (strlen rawStr) 0)
+       (error (T.charsToStr (C.append ['import: file not found or empty: '] (C.append path ['\n']))))
+       (let text = T.strToChars rawStr,
+            !chk1 = checkNoHashImport path (A.linesOf text),
+            fs = splitDirectivesText text,
+            canon = canonFor path (case fs (FileSplit mn _ _ -> mn)),
+            !chk2 = checkCanonFree canon path loaded,
+            isCfp = T.charsEndsWith ['.cfp'] path,
+            prog = if isCfp (P.parseProgramTextCfp (case fs (FileSplit _ _ t -> t)))
+                             (P.parseProgramText (case fs (FileSplit _ _ t -> t))),
+            funs = C.map A.sfgName (A.sprogFuncGroups prog),
+            fset = C.cmSetAll funs C.cmEmpty,
+            !chk3 = if (C.cmHas ['start'] fset)
+                      (error (T.charsToStr (C.append ['import: module '] (C.append canon [' cannot define start\n']))))
+                      True,
+            cons = consOfAdts (A.sprogAdts prog),
+            cset = C.cmSetAll cons C.cmEmpty,
+            dirs = case fs (FileSplit _ ds _ -> ds),
+            info = ModInfo path canon funs cons cset fset prog dirs in
+        loadAll dirs (C.append loaded (Cons info Nil))))
+
+// == Name mangling & resolution environment ==================================
+
+mangleCon canon c = if (isCoreCon c) c (C.append canon (C.append ['__'] c))
+
+isHookFor pfx name conSet =
+  T.charsStartsWith pfx name /\ C.cmHas (C.drop (C.length pfx) name) conSet
+
+mangleFun canon conSet name
+  | isHookFor ['show_'] name conSet   = C.append ['show_'] (mangleCon canon (C.drop 5 name))
+  | isHookFor ['render_'] name conSet = C.append ['render_'] (mangleCon canon (C.drop 7 name))
+  | otherwise = C.append (lowerFirst canon) (C.append ['__'] (opSafe name))
+
+opSafe name = if (isSymbolic name) (C.append ['op'] (opCodes name)) name
+isSymbolic (Cons c _) = boolNot (T.isIdentChar c)
+isSymbolic Nil = False
+opCodes Nil = Nil
+opCodes (Cons c rest) = Cons '_' (C.append (T.intToChars c) (opCodes rest))
+
+::Env = Env !own !ownFuns !ownCons !aliases !openFuns !openCons
+
+envOwn (Env o _ _ _ _ _) = o
+envOwnFuns (Env _ f _ _ _ _) = f
+envOwnCons (Env _ _ c _ _ _) = c
+envAliases (Env _ _ _ a _ _) = a
+envOpenFuns (Env _ _ _ _ fo _) = fo
+envOpenCons (Env _ _ _ _ _ co) = co
+
+extraKnownNames =:
+  Cons ['itoa'] (Cons ['list2str'] (Cons ['strcat'] (Cons ['str2list']
+  (Cons ['eqnum'] (Cons ['neqnum'] (Cons ['Cons'] (Cons ['Nil'] (Cons ['True'] (Cons ['False'] Nil)))))))))
+
+alwaysKnownSet =: C.cmSetAll extraKnownNames A.primNameSet
+
+isAlwaysKnown n = C.cmHas n alwaysKnownSet \/ isCoreCon n
+
+buildEnv own ownFuns ownCons dirs loaded =
+  let aliasMap = C.foldl (\m d -> C.cmPut (idAlias d) (findByPath (idPath d) loaded) m) C.cmEmpty dirs,
+      !(ofuns, ocons) = collectOpens dirs loaded C.cmEmpty C.cmEmpty in
+  Env own (C.cmSetAll ownFuns C.cmEmpty) (C.cmSetAll ownCons C.cmEmpty) aliasMap ofuns ocons
+
+collectOpens Nil _ fAcc cAcc = (fAcc, cAcc)
+collectOpens (Cons d rest) loaded fAcc cAcc =
+  let info = findByPath (idPath d) loaded,
+      ops = idOpens d,
+      fAcc2 = addOpenNames (checkOpens info ops) info (miFuns info) ops fAcc,
+      cAcc2 = addOpenNames True info (miCons info) ops cAcc in
+  collectOpens rest loaded fAcc2 cAcc2
+
+checkOpens info (OpenSome names) = checkOpenList info names
+checkOpens _ _ = True
+
+checkOpenList _ Nil = True
+checkOpenList info (Cons n rest) =
+  if (C.cmHas n (miFunSet info) \/ C.cmHas n (miConSet info))
+    (checkOpenList info rest)
+    (error (T.charsToStr (C.append ['import: '] (C.append n (C.append [' does not exist in module '] (C.append (miCanon info) ['\n']))))))
+
+addOpenNames _ _ _ OpenNone m = m
+addOpenNames _ info names OpenAll m = C.foldl (\acc n -> addOpenEntry acc n info) m names
+addOpenNames _ info _ (OpenSome picked) m =
+  let pset = C.cmSetAll picked C.cmEmpty in
+  C.foldl (\acc n -> if (C.cmHas n pset) (addOpenEntry acc n info) acc) m (C.append (miFuns info) Nil)
+addOpenNames _ info names (OpenAllBut hidden) m =
+  let hset = C.cmSetAll hidden C.cmEmpty in
+  C.foldl (\acc n -> if (C.cmHas n hset) acc (addOpenEntry acc n info)) m names
+
+// Fix for OpenSome constructors: collectOpens already separates miFuns and miCons cleanly:
+addOpenNamesFun info (OpenSome picked) m =
+  let pset = C.cmSetAll picked C.cmEmpty in
+  C.foldl (\acc n -> if (C.cmHas n pset /\ C.cmHas n (miFunSet info)) (addOpenEntry acc n info) acc) m picked
+addOpenNamesFun info ops m = addOpenNames True info (miFuns info) ops m
+
+addOpenNamesCon info (OpenSome picked) m =
+  let pset = C.cmSetAll picked C.cmEmpty in
+  C.foldl (\acc n -> if (C.cmHas n pset /\ C.cmHas n (miConSet info)) (addOpenEntry acc n info) acc) m picked
+addOpenNamesCon info ops m = addOpenNames True info (miCons info) ops m
+
+addOpenEntry m n info =
+  let prev = C.cmGetOr n Nil m in
+  if (C.any (\i -> T.charsEq (miCanon i) (miCanon info)) prev)
+    m
+    (C.cmPut n (Cons info prev) m)
+
+collectOpensClean Nil _ fAcc cAcc = (fAcc, cAcc)
+collectOpensClean (Cons d rest) loaded fAcc cAcc =
+  let info = findByPath (idPath d) loaded,
+      ops = idOpens d,
+      !chk = checkOpens info ops,
+      fAcc2 = addOpenNamesFun info ops fAcc,
+      cAcc2 = addOpenNamesCon info ops cAcc in
+  collectOpensClean rest loaded fAcc2 cAcc2
+
+buildEnvClean own ownFuns ownCons dirs loaded =
+  let aliasMap = C.foldl (\m d -> C.cmPut (idAlias d) (findByPath (idPath d) loaded) m) C.cmEmpty dirs,
+      !(ofuns, ocons) = collectOpensClean dirs loaded C.cmEmpty C.cmEmpty in
+  Env own (C.cmSetAll ownFuns C.cmEmpty) (C.cmSetAll ownCons C.cmEmpty) aliasMap ofuns ocons
+
+// == Name lookup & renaming ==================================================
+
+ownFunName env n =
+  if (C.isNil (envOwn env)) n (mangleFun (envOwn env) (envOwnCons env) n)
+
+ownConName env n =
+  if (C.isNil (envOwn env)) n (mangleCon (envOwn env) n)
+
+ownTypeName env n =
+  if (C.isNil (envOwn env)) n (C.append (envOwn env) (C.append ['__'] n))
+
+resolveFun env n =
+  if (C.cmHas n (envOwnFuns env))
+    (ownFunName env n)
+    (case (C.cmGetOr n Nil (envOpenFuns env))
+      (Nil -> unresolved env n)
+      (Cons i Nil -> mangleFun (miCanon i) (miConSet i) n)
+      (infos -> errAmbig n infos))
+
+resolveCon env n =
+  if (C.cmHas n (envOwnCons env))
+    (ownConName env n)
+    (case (C.cmGetOr n Nil (envOpenCons env))
+      (Nil -> unresolved env n)
+      (Cons i Nil -> mangleCon (miCanon i) n)
+      (infos -> errAmbig n infos))
+
+isOpenCon env n =
+  boolNot (C.cmHas n (envOwnCons env)) /\ boolNot (C.isNil (C.cmGetOr n Nil (envOpenCons env)))
+
+unresolved env n =
+  if (C.isNil (envOwn env))
+    n
+    (if (isAlwaysKnown n)
+      n
+      (error (T.charsToStr (C.append ['module '] (C.append (envOwn env) (C.append [' uses undefined name '] (C.append n ['\n'])))))))
+
+errAmbig n infos =
+  let cns = T.charsJoin [', '] (C.map miCanon infos) in
+  error (T.charsToStr (C.append ['ambiguous name '] (C.append n (C.append [': opened from '] (C.append cns ['; use Module.name\n'])))))
+
+findAlias env n =
+  let alias = T.charsTakeUntil '.' n in
+  case (C.cmGet alias (envAliases env))
+    (C.Some info -> (info, T.charsDropUntil '.' n))
+    (C.None -> error (T.charsToStr (C.append ['unknown module alias '] (C.append alias (C.append [' in '] (C.append n ['\n']))))))
+
+qualCon env n =
+  let !(info, x) = findAlias env n in
+  if (isCoreCon x)
+    x
+    (if (C.cmHas x (miConSet info))
+      (mangleCon (miCanon info) x)
+      (error (T.charsToStr (C.append n (C.append [' does not exist in module '] (C.append (miCanon info) ['\n']))))))
+
+qualFun env n =
+  let !(info, x) = findAlias env n in
+  if (C.cmHas x (miFunSet info))
+    (mangleFun (miCanon info) (miConSet info) x)
+    (error (T.charsToStr (C.append n (C.append [' does not exist in module '] (C.append (miCanon info) ['\n'])))))
+
+conName env n = if (T.charsHas '.' n) (qualCon env n) (resolveCon env n)
+
+// == AST renaming traversal ==================================================
+
+mdExpr env bound (A.SVar v) =
+  if (C.cmHas v bound)
+    (A.SVar v)
+    (let r = resolveFun env v in if (T.charsEq r v) (A.SVar v) (A.SApp r Nil))
+mdExpr env bound (A.SIf c t e) = A.SIf (mdExpr env bound c) (mdExpr env bound t) (mdExpr env bound e)
+mdExpr env bound (A.SApp n as) =
+  let as2 = C.map (mdExpr env bound) as in
+  if (C.cmHas n bound) (A.SApp n as2) (A.SApp (resolveFun env n) as2)
+mdExpr env bound (A.SPrim o as) = A.SPrim o (C.map (mdExpr env bound) as)
+mdExpr env bound (A.SEq nq eid a b) = A.SEq nq eid (mdExpr env bound a) (mdExpr env bound b)
+mdExpr env bound (A.SCt n as) =
+  let as2 = C.map (mdExpr env bound) as in
+  if (T.charsHas '.' n)
+    (let !(info, x) = findAlias env n in
+     if (P.isUpperStart x)
+       (A.SCt (if (isCoreCon x) x (qualCon env n)) as2)
+       (A.SApp (qualFun env n) as2))
+    (A.SCt (resolveCon env n) as2)
+mdExpr env bound (A.SCase sc bs) =
+  A.SCase (mdExpr env bound sc)
+    (C.map (\(A.SCaseBranch c vs b) ->
+      let c2 = if (T.charsEq c ['_']) c (conName env c) in
+      A.SCaseBranch c2 vs (mdExpr env (C.cmSetAll vs bound) b)) bs)
+mdExpr env bound (A.SLet lbs b) =
+  let b2 = C.cmSetAll (C.map A.slbName lbs) bound in
+  A.SLet (C.map (\(A.SLetBinding n s r) -> A.SLetBinding n s (mdExpr env b2 r)) lbs) (mdExpr env b2 b)
+mdExpr env bound (A.STry b h) = A.STry (mdExpr env bound b) (mdExpr env bound h)
+mdExpr env bound (A.SThrow nr p) = A.SThrow (mdExpr env bound nr) (mdExpr env bound p)
+mdExpr env bound (A.SLambda ps b) = A.SLambda ps (mdExpr env (C.cmSetAll ps bound) b)
+mdExpr env bound (A.SListComp hd qs) =
+  let !(qs2, b2) = mdQuals env bound qs in
+  A.SListComp (mdExpr env b2 hd) qs2
+mdExpr _ _ e = e
+
+mdQuals _ bound Nil = (Nil, bound)
+mdQuals env bound (Cons (A.SGen p e) rest) =
+  let p2 = mdPat env p,
+      e2 = mdExpr env bound e,
+      b2 = C.cmSetAll (A.patVars p2) bound,
+      !(r2, bf) = mdQuals env b2 rest in
+  (Cons (A.SGen p2 e2) r2, bf)
+mdQuals env bound (Cons (A.SFilter e) rest) =
+  let e2 = mdExpr env bound e,
+      !(r2, bf) = mdQuals env bound rest in
+  (Cons (A.SFilter e2) r2, bf)
+
+mdPat env (A.PVar n False) =
+  if (T.charsHas '.' n)
+    (A.PCon (qualCon env n) Nil)
+    (if (isOpenCon env n) (A.PCon (resolveCon env n) Nil) (A.PVar n False))
+mdPat env (A.PCon n args) = A.PCon (conName env n) (C.map (mdPat env) args)
+mdPat _ p = p
+
+mdRhs env bound (A.SPlain b) = A.SPlain (mdExpr env bound b)
+mdRhs env bound (A.SGuardedClosed gs eb) =
+  A.SGuardedClosed (C.map (\(A.SGuard c b) -> A.SGuard (mdExpr env bound c) (mdExpr env bound b)) gs) (mdExpr env bound eb)
+mdRhs env bound (A.SGuardedOpen gs) =
+  A.SGuardedOpen (C.map (\(A.SGuard c b) -> A.SGuard (mdExpr env bound c) (mdExpr env bound b)) gs)
+
+mdGroup env (A.SFuncGroup n cs isCfp) =
+  A.SFuncGroup (ownFunName env n)
+    (C.map (\(A.SClause cn ps rhs) ->
+      let ps2 = C.map (mdPat env) ps,
+          locs = C.cmSetAll (A.patVarsList ps2) C.cmEmpty in
+      A.SClause (ownFunName env cn) ps2 (mdRhs env locs rhs)) cs)
+    isCfp
+
+mdAdt env ownSet (A.SAdt n ps cs) =
+  if (isCoreAdt n)
+    (A.SAdt n ps cs)
+    (A.SAdt (ownTypeName env n) ps
+      (C.map (\(A.SAdtCon cn flags fields) ->
+        A.SAdtCon (ownConName env cn) flags
+          (C.map (\(A.SConField fn g st ty) ->
+            A.SConField fn (if (C.isNil g) Nil (ownFunName env g))
+              (if (C.isNil st) Nil (ownFunName env st))
+              (mdSTy env ownSet ty)) fields)) cs))
+
+mdSTy env ownSet (A.STyCon n args) =
+  A.STyCon (if (C.cmHas n ownSet) (ownTypeName env n) n) (C.map (mdSTy env ownSet) args)
+mdSTy env ownSet (A.STyList e) = A.STyList (mdSTy env ownSet e)
+mdSTy _ _ t = t
+
+mdProgram env (A.SProgram gs adts cafs) =
+  let ownSet = C.cmSetAll (C.map A.sadtName adts) C.cmEmpty in
+  A.SProgram (C.map (mdGroup env) gs) (C.map (mdAdt env ownSet) adts) (C.map (ownFunName env) cafs)
+
+// == ADT deduplication & program merging =====================================
+
+isListAdt (A.SAdt _ _ (Cons c1 (Cons c2 Nil))) =
+  let n1 = A.sadtConName c1, n2 = A.sadtConName c2 in
+  (T.charsEq n1 ['Nil'] /\ T.charsEq n2 ['Cons']) \/ (T.charsEq n1 ['Cons'] /\ T.charsEq n2 ['Nil'])
+isListAdt _ = False
+
+mergeAdts acc Nil = acc
+mergeAdts acc (Cons a rest) =
+  let coreDup = isCoreAdt (A.sadtName a) /\ C.any (\x -> T.charsEq (A.sadtName x) (A.sadtName a)) acc,
+      listDup = isListAdt a /\ C.any isListAdt acc in
+  mergeAdts (if (coreDup \/ listDup) acc (C.append acc (Cons a Nil))) rest
+
+mergeProgs main mods =
+  C.foldl (\(A.SProgram gs adts cafs) (A.SProgram gs2 adts2 cafs2) ->
+             A.SProgram (C.append gs gs2) (mergeAdts adts adts2) (C.append cafs cafs2))
+          main mods
+
+// == Public entry point & diagnostic unmangling ==============================
+
+::ModResult = ModResult !prog !canons !isMainCfp
+
+mrProg (ModResult p _ _) = p
+mrCanons (ModResult _ c _) = c
+mrIsMainCfp (ModResult _ _ b) = b
+
+emptyEnv =: Env Nil C.cmEmpty C.cmEmpty C.cmEmpty C.cmEmpty C.cmEmpty
+
+renameLoadedMod loaded info =
+  let mEnv = buildEnvClean (miCanon info) (miFuns info) (miCons info) (miDirs info) loaded in
+  mdProgram mEnv (miProg info)
+
+resolveSource !isMainCfp text =
+  let fs = splitDirectivesText text,
+      dirs = case fs (FileSplit _ d _ -> d),
+      body = case fs (FileSplit _ _ t -> t) in
+  if (C.isNil dirs)
+    (let p = if isMainCfp (P.parseProgramTextCfp body) (P.parseProgramText body) in
+     ModResult (mdProgram emptyEnv p) Nil isMainCfp)
+    (let loaded = loadAll dirs Nil,
+         p0 = if isMainCfp (P.parseProgramTextCfp body) (P.parseProgramText body),
+         mainFuns = C.map A.sfgName (A.sprogFuncGroups p0),
+         mainCons = consOfAdts (A.sprogAdts p0),
+         mainEnv = buildEnvClean Nil mainFuns mainCons dirs loaded,
+         mainProg = mdProgram mainEnv p0,
+         nonExtDirs = C.filter (\d -> boolNot (idExt d)) dirs,
+         needed = if (C.isNil nonExtDirs) Nil (loadAll nonExtDirs Nil),
+         modProgs = C.map (renameLoadedMod loaded) needed,
+         canons = C.map miCanon loaded in
+     ModResult (mergeProgs mainProg modProgs) canons isMainCfp)
+
+// Unmangle `canon__x` / `Canon__X` -> `Canon.x` / `Canon.X` in diagnostics.
+displayNames canons cs = displayFrom canons 0 cs
+
+displayFrom _ _ Nil = Nil
+displayFrom canons !prev (Cons c rest) =
+  if (T.isIdentChar prev)
+    (Cons c (displayFrom canons c rest))
+    (displayAt canons (Cons c rest) canons)
+
+displayAt all cs Nil =
+  case cs (Cons c rest -> Cons c (displayFrom all c rest)) (Nil -> Nil)
+displayAt all cs (Cons k rest) =
+  if (T.charsStartsWith (C.append (lowerFirst k) ['__']) cs \/ T.charsStartsWith (C.append k ['__']) cs)
+    (C.append k (Cons '.' (displayFrom all '.' (C.drop (C.length k + 2) cs))))
+    (displayAt all cs rest)

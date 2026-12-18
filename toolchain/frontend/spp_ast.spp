@@ -1,0 +1,294 @@
+// Canonical Sapl+ AST and shared helpers for Toolchain v2 frontend.
+module TcSppAst
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+// == Core Sapl+ AST ==========================================================
+
+::SExpr = SNum !val
+        | SFloatLit !s
+        | SStr !s
+        | SChar !code
+        | SBool !val
+        | SVar !name
+        | SIf !c !t !e
+        | SApp !name !args
+        | SPrim !op !args
+        | SEq !isNeq !eqId !lhs !rhs
+        | SCt !name !args
+        | SCase !scrut !branches
+        | SLet !bindings !body
+        | SNoMatch
+        | STry !body !handler
+        | SThrow !nr !payload
+        | SLambda !params !body
+        | SListComp !headExpr !quals
+
+::SCaseBranch = SCaseBranch !con !vars !body
+::SLetBinding = SLetBinding !name !strict !rhs
+::SQual = SGen !pat !expr | SFilter !expr
+::SPat = PVar !name !strict | PWild | PLit !n | PCon !name !args
+::SGuard = SGuard !cond !body
+::SGuardedRhs = SGuardedClosed !guards !elseBody | SGuardedOpen !guards | SPlain !body
+::SClause = SClause !name !pats !rhs
+::SFuncGroup = SFuncGroup !name !clauses !isCfp
+
+::STy = STyCon !name !args | STyVar !name | STyList !elem
+::SConField = SConField !name !getter !setter !ty
+::SAdtCon = SAdtCon !name !strictFlags !fields
+::SAdt = SAdt !name !params !cons
+
+::SRecordField = SRecordField !name !strict !typeHint
+::SRecordDecl = SRecordDecl !typeName !fields
+
+::SProgram = SProgram !funcGroups !adts !cafs
+
+// == Field accessors =========================================================
+
+scbCon (SCaseBranch c _ _) = c
+scbVars (SCaseBranch _ v _) = v
+scbBody (SCaseBranch _ _ b) = b
+
+slbName (SLetBinding n _ _) = n
+slbStrict (SLetBinding _ s _) = s
+slbRhs (SLetBinding _ _ r) = r
+
+spatName (PVar n _) = n
+spatStrict (PVar _ s) = s
+
+sguardCond (SGuard c _) = c
+sguardBody (SGuard _ b) = b
+
+sclauseName (SClause n _ _) = n
+sclausePats (SClause _ ps _) = ps
+sclauseRhs (SClause _ _ r) = r
+
+sfgName (SFuncGroup n _ _) = n
+sfgClauses (SFuncGroup _ cs _) = cs
+sfgIsCfp (SFuncGroup _ _ cfp) = cfp
+
+sadtConName (SAdtCon n _ _) = n
+sadtConFlags (SAdtCon _ fs _) = fs
+sadtConFields (SAdtCon _ _ tys) = tys
+
+scfName (SConField n _ _ _) = n
+scfGetter (SConField _ g _ _) = g
+scfSetter (SConField _ _ st _) = st
+scfTy (SConField _ _ _ t) = t
+
+sadtName (SAdt n _ _) = n
+sadtParams (SAdt _ ps _) = ps
+sadtCons (SAdt _ _ cs) = cs
+
+srecFieldName (SRecordField n _ _) = n
+srecFieldStrict (SRecordField _ s _) = s
+srecFieldType (SRecordField _ _ t) = t
+srecTypeName (SRecordDecl n _) = n
+srecFields (SRecordDecl _ fs) = fs
+
+sprogFuncGroups (SProgram fgs _ _) = fgs
+sprogAdts (SProgram _ adts _) = adts
+sprogCafs (SProgram _ _ cafs) = cafs
+
+// == Text & list helpers =====================================================
+
+linesOf cs = linesOfAcc Nil cs
+linesOfAcc acc Nil = Cons (C.reverse acc) Nil
+linesOfAcc acc (Cons c cs) =
+  if (eqnum c 10)
+    (Cons (C.reverse acc) (linesOfAcc Nil cs))
+    (linesOfAcc (Cons c acc) cs)
+
+memberName n names = C.elemBy T.charsEq n names
+
+nubNames xs = nubNamesAcc C.cmEmpty xs Nil
+nubNamesAcc _ Nil acc = C.reverse acc
+nubNamesAcc seen (Cons x xs) acc =
+  if (C.cmHas x seen)
+    (nubNamesAcc seen xs acc)
+    (nubNamesAcc (C.cmPut x True seen) xs (Cons x acc))
+
+// Render a written STy back into source form (e.g., for __fields_<Record>).
+styChars (STyCon n args) = C.append n (styArgsChars args)
+styChars (STyVar n) = n
+styChars (STyList e) = Cons '[' (C.append (styChars e) (Cons ']' Nil))
+
+styArgsChars Nil = Nil
+styArgsChars (Cons a rest) = Cons ' ' (C.append (styAtomChars a) (styArgsChars rest))
+
+styAtomChars (STyCon n Nil) = n
+styAtomChars (STyCon n args) = Cons '(' (C.append (styChars (STyCon n args)) (Cons ')' Nil))
+styAtomChars t = styChars t
+
+// == Pattern variables & builders ============================================
+
+patVars (PVar n _) = Cons n Nil
+patVars PWild = Nil
+patVars (PLit _) = Nil
+patVars (PCon _ args) = patVarsList args
+
+patVarsList Nil = Nil
+patVarsList (Cons p rest) = C.append (patVars p) (patVarsList rest)
+
+mkVarPat n = PVar n False
+mkVarPats names = C.map mkVarPat names
+mkVarExpr n = SVar n
+mkVarExprs names = C.map mkVarExpr names
+
+nilConName = ['Nil']
+consConName = ['Cons']
+eqOp = ['==']
+neqOp = ['!=']
+wildConTag = ['_']
+slashBackslash = Cons '/' (Cons 92 Nil)
+backslashSlash = Cons 92 (Cons '/' Nil)
+
+topNamesOf prog = C.map sfgName (sprogFuncGroups prog)
+
+// == Built-in VM primitive set ===============================================
+
+primNames =:
+  Cons ['sin'] (Cons ['cos'] (Cons ['tan'] (Cons ['asin'] (
+  Cons ['acos'] (Cons ['atan'] (Cons ['log'] (Cons ['log10'] (
+  Cons ['exp'] (Cons ['sqrt'] (Cons ['floor'] (Cons ['ceil'] (
+  Cons ['round'] (Cons ['fabs'] (Cons ['abs'] (Cons ['itof'] (
+  Cons ['ftoi'] (Cons ['atof'] (Cons ['ftoa'] (Cons ['fcmp'] (
+  Cons ['flt'] (Cons ['fle'] (Cons ['fgt'] (Cons ['fge'] (
+  Cons ['feq'] (Cons ['fneq'] (Cons ['atan2'] (Cons ['fadd'] (
+  Cons ['fsub'] (Cons ['fmult'] (Cons ['fdiv'] (Cons ['pow'] (
+  Cons ['print'] (Cons ['printC'] (Cons ['printS'] (Cons ['readFile'] (
+  Cons ['writeFile'] (Cons ['typeId'] (Cons ['constrName'] (Cons ['getField'] (Cons ['setField'] (
+  Cons ['makeConstr'] (Cons ['funcName'] (Cons ['funcArity'] (Cons ['funcRemaining'] (
+  Cons ['applyDynamic'] (Cons ['lookup'] (Cons ['readLine'] (Cons ['printString'] (
+  Cons ['openFile'] (Cons ['closeFile'] (Cons ['readChar'] (Cons ['writeChar'] (
+  Cons ['sysClock'] (Cons ['sysArg'] (
+  Cons ['strcreate'] (Cons ['error'] (Cons ['strlen'] (Cons ['strat'] (
+  Cons ['update'] (Cons ['get'] (Cons ['strappend'] (Cons ['strslice'] (
+  Cons ['strcpy'] (
+  Cons ['ord'] (Cons ['chr'] (Cons ['funcAddr'] (Cons ['fieldIsValue'] (
+  Cons ['pack'] (Cons ['packMax'] (Cons ['unpack'] (
+  Cons ['newMArray'] (Cons ['readMArray'] (Cons ['writeMArray'] (Cons ['sizeMArray'] (
+  Cons ['strcmp'] (
+  Nil))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+primNameSet =: C.cmSetAll primNames C.cmEmpty
+
+isPrimName n = C.cmHas n primNameSet
+
+// == Scope-aware free-variable analysis ======================================
+
+fvUseVar boundSet v =
+  if (C.cmHas v boundSet \/ C.cmHas v primNameSet) Nil (Cons v Nil)
+
+fvExpr boundSet (SVar v) = fvUseVar boundSet v
+fvExpr boundSet (SIf c t e) =
+  C.append (fvExpr boundSet c) (C.append (fvExpr boundSet t) (fvExpr boundSet e))
+fvExpr boundSet (SApp n as) =
+  C.append (fvUseVar boundSet n) (fvList boundSet as)
+fvExpr boundSet (SPrim _ as) = fvList boundSet as
+fvExpr boundSet (SEq _ _ a b) = C.append (fvExpr boundSet a) (fvExpr boundSet b)
+fvExpr boundSet (SCt _ as) = fvList boundSet as
+fvExpr boundSet (SCase sc bs) = C.append (fvExpr boundSet sc) (fvBranches boundSet bs)
+fvExpr boundSet (SLet lbs body) =
+  let b2 = C.cmSetAll (C.map slbName lbs) boundSet in
+  C.append (fvLetBinds b2 lbs) (fvExpr b2 body)
+fvExpr boundSet (STry b h) = C.append (fvExpr boundSet b) (fvExpr boundSet h)
+fvExpr boundSet (SThrow nr p) = C.append (fvExpr boundSet nr) (fvExpr boundSet p)
+fvExpr boundSet (SLambda ps body) = fvExpr (C.cmSetAll ps boundSet) body
+fvExpr boundSet (SListComp hd qs) = fvListComp boundSet hd qs
+fvExpr _ _ = Nil
+
+fvList _ Nil = Nil
+fvList boundSet (Cons e r) = C.append (fvExpr boundSet e) (fvList boundSet r)
+
+fvBranches _ Nil = Nil
+fvBranches boundSet (Cons (SCaseBranch _ vs body) r) =
+  C.append (fvExpr (C.cmSetAll vs boundSet) body) (fvBranches boundSet r)
+
+fvLetBinds _ Nil = Nil
+fvLetBinds boundSet (Cons (SLetBinding _ _ rhs) r) =
+  C.append (fvExpr boundSet rhs) (fvLetBinds boundSet r)
+
+fvListComp boundSet hd Nil = fvExpr boundSet hd
+fvListComp boundSet hd (Cons (SGen pat ex) r) =
+  C.append (fvExpr boundSet ex) (fvListComp (C.cmSetAll (patVars pat) boundSet) hd r)
+fvListComp boundSet hd (Cons (SFilter ex) r) =
+  C.append (fvExpr boundSet ex) (fvListComp boundSet hd r)
+
+freeVars boundList e = nubNames (fvExpr (C.cmSetAll boundList C.cmEmpty) e)
+
+freeVarsSet boundSet e = nubNames (fvExpr boundSet e)
+
+// Scope-aware local free-variable collection: any name in localScope that is not
+// locally shadowed is captured, even if it coincides with a built-in primitive.
+fvLocalUseVar localScope boundSet v =
+  if (C.cmHas v boundSet) Nil (if (C.cmHas v localScope) (Cons v Nil) Nil)
+
+fvLocalExpr localScope boundSet (SVar v) = fvLocalUseVar localScope boundSet v
+fvLocalExpr localScope boundSet (SIf c t e) =
+  C.append (fvLocalExpr localScope boundSet c)
+    (C.append (fvLocalExpr localScope boundSet t) (fvLocalExpr localScope boundSet e))
+fvLocalExpr localScope boundSet (SApp n as) =
+  C.append (fvLocalUseVar localScope boundSet n) (fvLocalList localScope boundSet as)
+fvLocalExpr localScope boundSet (SPrim _ as) = fvLocalList localScope boundSet as
+fvLocalExpr localScope boundSet (SEq _ _ a b) =
+  C.append (fvLocalExpr localScope boundSet a) (fvLocalExpr localScope boundSet b)
+fvLocalExpr localScope boundSet (SCt _ as) = fvLocalList localScope boundSet as
+fvLocalExpr localScope boundSet (SCase sc bs) =
+  C.append (fvLocalExpr localScope boundSet sc) (fvLocalBranches localScope boundSet bs)
+fvLocalExpr localScope boundSet (SLet lbs body) =
+  let b2 = C.cmSetAll (C.map slbName lbs) boundSet in
+  C.append (fvLocalLetBinds localScope b2 lbs) (fvLocalExpr localScope b2 body)
+fvLocalExpr localScope boundSet (STry b h) =
+  C.append (fvLocalExpr localScope boundSet b) (fvLocalExpr localScope boundSet h)
+fvLocalExpr localScope boundSet (SThrow nr p) =
+  C.append (fvLocalExpr localScope boundSet nr) (fvLocalExpr localScope boundSet p)
+fvLocalExpr localScope boundSet (SLambda ps body) =
+  fvLocalExpr localScope (C.cmSetAll ps boundSet) body
+fvLocalExpr localScope boundSet (SListComp hd qs) =
+  fvLocalListComp localScope boundSet hd qs
+fvLocalExpr _ _ _ = Nil
+
+fvLocalList _ _ Nil = Nil
+fvLocalList localScope boundSet (Cons e r) =
+  C.append (fvLocalExpr localScope boundSet e) (fvLocalList localScope boundSet r)
+
+fvLocalBranches _ _ Nil = Nil
+fvLocalBranches localScope boundSet (Cons (SCaseBranch _ vs body) r) =
+  C.append (fvLocalExpr localScope (C.cmSetAll vs boundSet) body) (fvLocalBranches localScope boundSet r)
+
+fvLocalLetBinds _ _ Nil = Nil
+fvLocalLetBinds localScope boundSet (Cons (SLetBinding _ _ rhs) r) =
+  C.append (fvLocalExpr localScope boundSet rhs) (fvLocalLetBinds localScope boundSet r)
+
+fvLocalListComp localScope boundSet hd Nil = fvLocalExpr localScope boundSet hd
+fvLocalListComp localScope boundSet hd (Cons (SGen pat ex) r) =
+  C.append (fvLocalExpr localScope boundSet ex)
+    (fvLocalListComp localScope (C.cmSetAll (patVars pat) boundSet) hd r)
+fvLocalListComp localScope boundSet hd (Cons (SFilter ex) r) =
+  C.append (fvLocalExpr localScope boundSet ex) (fvLocalListComp localScope boundSet hd r)
+
+freeLocalVars localScope e = nubNames (fvLocalExpr localScope C.cmEmpty e)
+
+fvRhs boundSet (SPlain b) = fvExpr boundSet b
+fvRhs boundSet (SGuardedClosed gs eb) = C.append (fvGuards boundSet gs) (fvExpr boundSet eb)
+fvRhs boundSet (SGuardedOpen gs) = fvGuards boundSet gs
+
+fvGuards _ Nil = Nil
+fvGuards boundSet (Cons (SGuard c b) r) =
+  C.append (fvExpr boundSet c) (C.append (fvExpr boundSet b) (fvGuards boundSet r))
+
+fvClause (SClause _ ps rhs) = fvRhs (C.cmSetAll (patVarsList ps) C.cmEmpty) rhs
+
+fvClauses Nil = Nil
+fvClauses (Cons c r) = C.append (fvClause c) (fvClauses r)
+
+topNamesUsedBySet topSet (SFuncGroup _ cs _) =
+  C.filter (\x -> C.cmHas x topSet) (nubNames (fvClauses cs))
+
+topNamesUsedBy topNames g = topNamesUsedBySet (C.cmSetAll topNames C.cmEmpty) g

@@ -1,0 +1,66 @@
+// Combined single-parse Sapl+ frontend CLI for Toolchain v2.
+//
+// CLI usage (via sysArg):
+//   <input> [-o <out.cfp>] [--mode=full|strict|notypecheck|check-only]
+//           [--no-typecheck] [--strict] [--check-only] [--tag=<t>] [--hints=<path>]
+// Fallback (when invoked with 0 arguments): reads 5 lines from stdin.
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/common/cli.spp" as Cli
+import "toolchain/frontend/spp_frontend_lib.spp" as FL
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+::FeArgs = FeArgs !faIn !faOut !faMode !faTag !faHints
+
+parseFeArgs Nil st = st
+parseFeArgs (Cons a rest) (FeArgs inP outP mode tag hintsP)
+  | T.strEq a "-o" \/ T.strEq a "--out" =
+      case rest
+        (Cons v rest2 -> parseFeArgs rest2 (FeArgs inP v mode tag hintsP))
+        (Nil -> error "spp_frontend: missing argument after -o/--out\n")
+  | otherwise = parseFeFlag a rest inP outP mode tag hintsP
+
+parseFeFlag a rest inP outP mode tag hintsP =
+  case (Cli.optValue "--in=" a)
+    (C.Some v -> parseFeArgs rest (FeArgs v outP mode tag hintsP))
+    (C.None -> case (Cli.optValue "--out=" a)
+      (C.Some v -> parseFeArgs rest (FeArgs inP v mode tag hintsP))
+      (C.None -> case (Cli.optValue "--mode=" a)
+        (C.Some v -> parseFeArgs rest (FeArgs inP outP v tag hintsP))
+        (C.None -> case (Cli.optValue "--tag=" a)
+          (C.Some v -> parseFeArgs rest (FeArgs inP outP mode v hintsP))
+          (C.None -> case (Cli.optValue "--hints=" a)
+            (C.Some v -> parseFeArgs rest (FeArgs inP outP mode tag v))
+            (C.None -> parseFeSimple a rest inP outP mode tag hintsP)))))
+
+parseFeSimple a rest inP outP mode tag hintsP
+  | T.strEq a "--no-typecheck" \/ T.strEq a "--notypecheck" =
+      parseFeArgs rest (FeArgs inP outP "notypecheck" tag hintsP)
+  | T.strEq a "--strict" =
+      parseFeArgs rest (FeArgs inP outP "strict" tag hintsP)
+  | T.strEq a "--check-only" =
+      parseFeArgs rest (FeArgs inP outP "check-only" tag hintsP)
+  | Cli.hasPrefix "-" a  = error (strappend "spp_frontend: unknown option " a)
+  | eqnum (strlen inP) 0 = parseFeArgs rest (FeArgs a outP mode tag hintsP)
+  | otherwise            = error (strappend "spp_frontend: unexpected positional argument " a)
+
+runCli argv =
+  case (parseFeArgs argv (FeArgs "" "" "full" "" ""))
+    (FeArgs inP outP mode tag hintsP ->
+      FL.runFrontend inP outP mode tag hintsP)
+
+main =
+  let argv = Cli.readArgv 0 in
+  if (C.isNil argv)
+    (let !inPath = readLine,
+         !outPath = readLine,
+         !mode = readLine,
+         !tag = readLine,
+         !hintsPath = readLine in
+     if (eqnum (strlen inPath) 0)
+       (error "spp_frontend: expected input path on line 1\n")
+       (FL.runFrontend inPath outPath mode tag hintsPath))
+    (runCli argv)

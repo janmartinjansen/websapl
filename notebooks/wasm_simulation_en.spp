@@ -1,0 +1,119 @@
+//%% [instellingen] engine=wasm
+//%% [markdown]
+// # Interactive 2D Simulation in WebAssembly (`?engine=r2w`)
+//
+// **Conway's Game of Life** on a 24×24 grid (576 cells per generation) using
+// `D.animated` and `G`. With **Engine: Wasm (r2w)** each generation renders
+// smoothly within a few milliseconds per frame. This notebook opens directly
+// on Wasm (`engine=wasm` in its settings); the JMVM is not loaded unless you
+// switch to it in the top bar.
+//
+// Controls (click once inside the canvas for keyboard focus):
+// - **Click** a cell: toggle it alive or dead
+// - **Space**: pause / resume
+// - **`n`**: advance one generation
+// - **`1` / `2` / `3`**: load preset (*Glider & Blinker*, *R-pentomino*, *Pulsar cross*)
+// - **`r`**: restart the current preset
+//%%
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+
+gridN = 24
+
+::Life = { !gen : Int, !running : Bool, !choice : Int, !cells : [Int] }
+
+isAlive !x !y xs =
+  if (x < 0 \/ x >= gridN \/ y < 0 \/ y >= gridN) 0
+  (isAliveAt (y * gridN + x) xs)
+
+isAliveAt !idx xs = case xs
+  (Nil -> 0)
+  (Cons c rest -> if (idx == 0) c (isAliveAt (idx - 1) rest))
+
+toggleCell !x !y !idx xs = case xs
+  (Nil -> Nil)
+  (Cons c rest ->
+    if (idx == 0) (Cons (if (c == 0) 1 0) rest)
+    (Cons c (toggleCell x y (idx - 1) rest)))
+
+neighbors !x !y xs =
+  isAlive (x - 1) (y - 1) xs + isAlive x (y - 1) xs + isAlive (x + 1) (y - 1) xs +
+  isAlive (x - 1) y xs + isAlive (x + 1) y xs +
+  isAlive (x - 1) (y + 1) xs + isAlive x (y + 1) xs + isAlive (x + 1) (y + 1) xs
+
+nextCell !x !y xs =
+  let a = isAlive x y xs,
+      b = neighbors x y xs in
+  if (a == 1) (if (b == 2 \/ b == 3) 1 0) (if (b == 3) 1 0)
+
+nextStep xs =
+  [ nextCell ix iy xs | iy <- L.range 0 (gridN - 1), ix <- L.range 0 (gridN - 1) ]
+
+hasPoint !ix !iy pts = case pts
+  (Nil -> False)
+  (Cons p rest ->
+    if (L.head p == ix /\ L.head (L.tail p) == iy) True (hasPoint ix iy rest))
+
+patternPoints !choice =
+  if (choice == 1)
+    [ [2, 1], [3, 2], [1, 3], [2, 3], [3, 3]
+    , [13, 10], [14, 10], [15, 10]
+    , [10, 14], [11, 14], [10, 15], [11, 15]
+    ]
+  (if (choice == 2)
+    [ [10, 8], [11, 8], [9, 9], [10, 9], [10, 10] ]
+    [ [8, 7], [9, 7], [10, 7], [8, 12], [9, 12], [10, 12]
+    , [6, 9], [6, 10], [12, 9], [12, 10]
+    ])
+
+makePattern !choice =
+  let pts = patternPoints choice in
+  [ if (hasPoint ix iy pts) 1 0 | iy <- L.range 0 (gridN - 1), ix <- L.range 0 (gridN - 1) ]
+
+lifeStart = Life 0 True 2 (makePattern 2)
+
+lifeReset !choice = Life 0 True choice (makePattern choice)
+
+clickToCell !coord !inverted =
+  let norm = if inverted ((0.85 - coord) / 1.7) ((coord + 0.85) / 1.7),
+      idx = ftoi (floor (norm * itof gridN)) in
+  if (idx < 0) 0 (if (idx >= gridN) (gridN - 1) idx)
+
+lifeStep ev m = case ev
+  (D.Tick t ->
+    if (running m) (Life (gen m + 1) True (choice m) (nextStep (cells m))) m)
+  (D.Click x y ->
+    let ix = clickToCell x False,
+        iy = clickToCell y True in
+    Life (gen m) (running m) (choice m) (toggleCell ix iy (iy * gridN + ix) (cells m)))
+  (D.Key k ->
+    if (k == " ") (Life (gen m) (running m == False) (choice m) (cells m))
+    (if (k == "n") (Life (gen m + 1) False (choice m) (nextStep (cells m)))
+    (if (k == "1") (lifeReset 1)
+    (if (k == "2") (lifeReset 2)
+    (if (k == "3") (lifeReset 3)
+    (if (k == "r") (lifeReset (choice m)) m))))))
+  (_ -> m)
+
+countAlive xs = case xs (Nil -> 0) (Cons c rest -> c + countAlive rest)
+
+drawCell !ix !iy !val =
+  let step = 1.7 / itof gridN,
+      x0 = (0.0 - 0.85) + itof ix * step,
+      y1 = 0.85 - itof iy * step,
+      col = if (val == 1) 10 8 in
+  G.GraphRectangle col (G.Pt (x0 + 0.005) (y1 - step + 0.005)) (G.Pt (x0 + step - 0.005) (y1 - 0.005))
+
+drawGrid !idx xs = case xs
+  (Nil -> Nil)
+  (Cons v rest ->
+    let ix = idx % gridN,
+        iy = idx / gridN in
+    Cons (drawCell ix iy v) (drawGrid (idx + 1) rest))
+
+lifeView m = D.column
+  [ D.text (T.concat ["Generation ", T.showInt (gen m), " · live cells: ", T.showInt (countAlive (cells m)), if (running m) " · running (Space = pause)" " · paused (Space = resume, n = step)"])
+  , D.picture (drawGrid 0 (cells m))
+  ]
+//%%
+D.animated 80 lifeStart lifeStep lifeView

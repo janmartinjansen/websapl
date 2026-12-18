@@ -1,0 +1,346 @@
+// Direct structured VmProgram -> .jvb binary encoder for Toolchain v2.
+// Eliminates string formatting and mnemonic parsing/hashing.
+// Uses strictly <=32-bit integer literals so compiled .jvb works on wasm32.
+module TcVmJvb
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/vm_tables.spp" as VT
+import "toolchain/compiler/vm_ir.spp" as VI
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+// 32-bit boundary constants computed without >32-bit source literals.
+two31 =: 65536 * 32768
+two32 =: 65536 * 65536
+sentinelLast =: 999999
+
+// Byte stream primitives written linearly into a strcreate-allocated buffer.
+::OutItem = OutU32 !v | OutU64 !v | OutBytes !cs | OutZero !n
+::SecRec = SecRec !id !items !size
+::FltRec = FltRec !pos !text
+
+// == Pass 1: Label word addresses ============================================
+
+assignAddrsPre !pc Nil m = (pc, m)
+assignAddrsPre !pc (Cons ins rest) m =
+  assignAddrsPre (pc + VI.instrWordSize ins) rest m
+
+assignAddrsInstrs !pc Nil = pc
+assignAddrsInstrs !pc (Cons ins rest) =
+  assignAddrsInstrs (pc + VI.instrWordSize ins) rest
+
+assignAddrsBlocks !pc Nil m = m
+assignAddrsBlocks !pc (Cons (VI.VmBlock n instrs) rest) m =
+  case instrs
+    (Nil -> assignAddrsBlocks pc rest m)
+    (_ ->
+      let m1 = C.cmPut n pc m,
+          !pc2 = assignAddrsInstrs pc instrs in
+      assignAddrsBlocks pc2 rest m1)
+
+assignExtTargets !k Nil m = m
+assignExtTargets !k (Cons n rest) m =
+  assignExtTargets (k + 1) rest (C.cmPut n (0 - k - 1) m)
+
+countNonEmptyBlocks Nil !n = n
+countNonEmptyBlocks (Cons (VI.VmBlock _ instrs) rest) !n =
+  case instrs
+    (Nil -> countNonEmptyBlocks rest n)
+    (_   -> countNonEmptyBlocks rest (n + 1))
+
+buildBlockIdxAll Nil !i m = m
+buildBlockIdxAll (Cons (VI.VmBlock n instrs) rest) !i m =
+  case instrs
+    (Nil -> buildBlockIdxAll rest i m)
+    (_   -> buildBlockIdxAll rest (i + 1) (C.cmPut n i m))
+
+// == Pass 2: Emit CODE words, STRS, and FLTS =================================
+
+::EmitSt = EmitSt !pc !wordsRev !strsRev !nstrs !fltsRev
+
+resolveTarget targetMap lbl =
+  C.optOr (error (T.charsToStr (C.append ['vm_jvb: unknown target label '] lbl))) (C.cmGet lbl targetMap)
+
+relOff targetMap !instrPc lbl = resolveTarget targetMap lbl - instrPc
+
+pushW !w (EmitSt pc ws ss ns fs) = EmitSt (pc + 1) (Cons w ws) ss ns fs
+pushW2 !w0 !w1 (EmitSt pc ws ss ns fs) = EmitSt (pc + 2) (Cons w1 (Cons w0 ws)) ss ns fs
+pushW3 !w0 !w1 !w2 (EmitSt pc ws ss ns fs) = EmitSt (pc + 3) (Cons w2 (Cons w1 (Cons w0 ws))) ss ns fs
+
+pushRels targetMap !instrPc Nil st = st
+pushRels targetMap !instrPc (Cons lbl rest) st =
+  pushRels targetMap instrPc rest (pushW (relOff targetMap instrPc lbl) st)
+
+emitOneInstr targetMap (VI.ViOp0 op) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 1) (Cons op ws) ss ns fs
+emitOneInstr targetMap (VI.ViOp1 op a) st = pushW2 op a st
+emitOneInstr targetMap (VI.ViOp2 op a b) st = pushW3 op a b st
+emitOneInstr targetMap (VI.ViRel op lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 2) (Cons (relOff targetMap pc lbl) (Cons op ws)) ss ns fs
+emitOneInstr targetMap (VI.ViIfltlv slot k lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 4) (Cons (relOff targetMap pc lbl) (Cons k (Cons slot (Cons VT.op_IFLTLV ws)))) ss ns fs
+emitOneInstr targetMap (VI.ViCall lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 2) (Cons (resolveTarget targetMap lbl) (Cons VT.op_CALL ws)) ss ns fs
+emitOneInstr targetMap (VI.ViTailCall nargs lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 3) (Cons (resolveTarget targetMap lbl) (Cons nargs (Cons VT.op_TAILCALL ws))) ss ns fs
+emitOneInstr targetMap (VI.ViPushFunc arity lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 3) (Cons (resolveTarget targetMap lbl) (Cons arity (Cons VT.op_PUSHFUNCNR ws))) ss ns fs
+emitOneInstr _ (VI.ViCCreate sz mtype tid tag) st =
+  pushW2 tid tag (pushW3 VT.op_CCREATE sz mtype st)
+emitOneInstr targetMap (VI.ViJmpt ls) (EmitSt pc ws ss ns fs) =
+  let st1 = EmitSt (pc + 2) (Cons (C.length ls) (Cons VT.op_JMPT ws)) ss ns fs in
+  pushRels targetMap pc ls st1
+emitOneInstr _ (VI.ViPushStr elemSz text) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 3) (Cons ns (Cons elemSz (Cons VT.op_ARRAY_CREATE_STATIC ws))) (Cons text ss) (ns + 1) fs
+emitOneInstr _ (VI.ViPushFloat text) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 3) (Cons 0 (Cons VT.fl_PushF (Cons VT.op_FLOATOP ws))) ss ns (Cons (FltRec (pc + 2) text) fs)
+emitOneInstr _ (VI.ViFloatOp sub) st =
+  pushW2 VT.op_FLOATOP sub st
+emitOneInstr _ (VI.ViAux0 sub) st =
+  pushW2 VT.op__AUX sub st
+emitOneInstr _ (VI.ViAux1 sub a) st =
+  pushW3 VT.op__AUX sub a st
+emitOneInstr _ (VI.ViAux2 sub a b) st =
+  pushW b (pushW3 VT.op__AUX sub a st)
+emitOneInstr targetMap (VI.ViAuxRel sub lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 3) (Cons (relOff targetMap pc lbl) (Cons sub (Cons VT.op__AUX ws))) ss ns fs
+emitOneInstr targetMap (VI.ViAux1Rel sub a lbl) (EmitSt pc ws ss ns fs) =
+  EmitSt (pc + 4) (Cons (relOff targetMap pc lbl) (Cons a (Cons sub (Cons VT.op__AUX ws)))) ss ns fs
+emitOneInstr targetMap (VI.ViAuxJmptable ls) (EmitSt pc ws ss ns fs) =
+  let st1 = EmitSt (pc + 3) (Cons (C.length ls) (Cons VT.aux_JMPTable (Cons VT.op__AUX ws))) ss ns fs in
+  pushRels targetMap pc ls st1
+
+emitInstrList _ Nil st = st
+emitInstrList targetMap (Cons ins rest) st =
+  emitInstrList targetMap rest (emitOneInstr targetMap ins st)
+
+emitAllBlocks _ Nil st = st
+emitAllBlocks targetMap (Cons (VI.VmBlock _ instrs) rest) st =
+  case instrs
+    (Nil -> emitAllBlocks targetMap rest st)
+    (_   -> emitAllBlocks targetMap rest (emitInstrList targetMap instrs st))
+
+// == Word width check ========================================================
+
+wordsFit32 Nil = True
+wordsFit32 (Cons w rest) =
+  if (w < (0 - two31) \/ w > two31 - 1) False (wordsFit32 rest)
+
+wordItems width ws = C.map (if (eqnum width 4) (\w -> OutU32 w) (\w -> OutU64 w)) ws
+
+// == String pool (deduplicated preserving first-occurrence order) ============
+
+::PoolAcc = PoolAcc !off !map !itemsRev
+
+poolAdd s (PoolAcc off m items) =
+  if (C.cmHas s m)
+    (PoolAcc off m items)
+    (PoolAcc (off + C.length s + 1) (C.cmPut s off m) (Cons (OutZero 1) (Cons (OutBytes s) items)))
+
+poolAddList Nil pa = pa
+poolAddList (Cons s rest) pa = poolAddList rest (poolAdd s pa)
+
+poolAddFuncs Nil pa = pa
+poolAddFuncs (Cons (VI.VmFuncMeta n _ st _ _) rest) pa =
+  poolAddFuncs rest (poolAdd st (poolAdd n (poolAdd st (poolAdd n pa))))
+
+poolAddAdts Nil pa = pa
+poolAddAdts (Cons (R.Adt n cs) rest) pa =
+  poolAddAdts rest (poolAddAdtCons cs (poolAdd n pa))
+
+poolAddAdtCons Nil pa = pa
+poolAddAdtCons (Cons (R.AdtCon cn _) rest) pa = poolAddAdtCons rest (poolAdd cn pa)
+
+poolAddBlocks Nil pa = pa
+poolAddBlocks (Cons (VI.VmBlock n instrs) rest) pa =
+  case instrs
+    (Nil -> poolAddBlocks rest pa)
+    (_   -> poolAddBlocks rest (poolAdd n pa))
+
+poolOff m s =
+  C.optOr (error (T.charsToStr (C.append ['vm_jvb: missing pool symbol '] s))) (C.cmGet s m)
+
+// == Section builders ========================================================
+
+outSize !acc Nil = acc
+outSize !acc (Cons o rest) = outSize (acc + outLen o) rest
+
+outLen (OutU32 _) = 4
+outLen (OutU64 _) = 8
+outLen (OutBytes cs) = C.length cs
+outLen (OutZero k) = k
+
+mkSec id items = SecRec id items (outSize 0 items)
+
+strOffsets _ Nil = Nil
+strOffsets !off (Cons s rest) = Cons (OutU32 off) (strOffsets (off + C.length s + 1) rest)
+
+strBlob Nil = Nil
+strBlob (Cons s rest) = Cons (OutBytes s) (Cons (OutZero 1) (strBlob rest))
+
+// Function table: strict entry then lazy entry per function.
+fnAddrOrIdx blockAddrMap blockIdxMap lbl =
+  let a = C.optOr (0 - 1) (C.cmGet lbl blockAddrMap) in
+  if (a < 0) (C.optOr 0 (C.cmGet lbl blockIdxMap)) a
+
+fnMetaItems _ _ _ Nil = Nil
+fnMetaItems blockAddrMap blockIdxMap pmap (Cons (VI.VmFuncMeta n ar st entryLbl lazyLbl) rest) =
+  let eAddr = fnAddrOrIdx blockAddrMap blockIdxMap entryLbl,
+      lAddr = fnAddrOrIdx blockAddrMap blockIdxMap lazyLbl,
+      lzRaw = C.optOr (0 - 1) (C.cmGet lazyLbl blockAddrMap),
+      eFlag = if (lzRaw < 0) 0 (if (eqnum lzRaw eAddr) 1 0),
+      lFlag = if (lzRaw < 0) 0 (if (eqnum lzRaw lAddr) 1 0),
+      nOff = poolOff pmap n,
+      sOff = poolOff pmap st in
+  Cons (OutU32 eAddr) (Cons (OutU32 nOff) (Cons (OutU32 ar) (Cons (OutU32 sOff) (Cons (OutU32 eFlag)
+  (Cons (OutU32 lAddr) (Cons (OutU32 nOff) (Cons (OutU32 ar) (Cons (OutU32 sOff) (Cons (OutU32 lFlag)
+    (fnMetaItems blockAddrMap blockIdxMap pmap rest))))))))))
+
+// Type table deduplication (keep last per type_id, sorted ascending).
+::TidAdt = TidAdt !tid !adt
+
+taTid (TidAdt t _) = t
+taAdt (TidAdt _ a) = a
+
+sortTidAdts xs = sortTidN xs (C.length xs)
+
+sortTidN xs !n =
+  if (n <= 1)
+    xs
+    (let !mid = n / 2 in
+     mergeTid (sortTidN (C.take mid xs) mid) (sortTidN (C.drop mid xs) (n - mid)))
+
+mergeTid Nil ys = ys
+mergeTid xs Nil = xs
+mergeTid (Cons x xr) (Cons y yr) =
+  if (taTid x <= taTid y) (Cons x (mergeTid xr (Cons y yr))) (Cons y (mergeTid (Cons x xr) yr))
+
+lastPerTid Nil = Nil
+lastPerTid (Cons x Nil) = Cons x Nil
+lastPerTid (Cons x (Cons y rest)) =
+  if (eqnum (taTid x) (taTid y)) (lastPerTid (Cons y rest)) (Cons x (lastPerTid (Cons y rest)))
+
+dedupAdtsByTid adtIdMap allAdts =
+  let pairs = C.map (\a -> TidAdt (VI.adtTypeId (R.adtName a) adtIdMap) a) allAdts in
+  lastPerTid (sortTidAdts pairs)
+
+conItems _ Nil = Nil
+conItems pmap (Cons (R.AdtCon cn ss) rest) =
+  Cons (OutU32 (poolOff pmap cn)) (Cons (OutU32 (C.length ss)) (conItems pmap rest))
+
+typeItems _ Nil = Nil
+typeItems pmap (Cons (TidAdt tid (R.Adt n cs)) rest) =
+  Cons (OutU32 tid) (Cons (OutU32 (poolOff pmap n)) (Cons (OutU32 (C.length cs))
+    (C.append (conItems pmap cs) (typeItems pmap rest))))
+
+blockLabelItems _ _ Nil = Nil
+blockLabelItems blockAddrMap pmap (Cons (VI.VmBlock n instrs) rest) =
+  case instrs
+    (Nil -> blockLabelItems blockAddrMap pmap rest)
+    (_ ->
+      let !a = C.optOr (0 - 1) (C.cmGet n blockAddrMap) in
+      Cons (OutU32 a) (Cons (OutU32 (poolOff pmap n)) (blockLabelItems blockAddrMap pmap rest)))
+
+extLabelItems _ Nil = Nil
+extLabelItems pmap (Cons n rest) =
+  Cons (OutU32 (0 - 1)) (Cons (OutU32 (poolOff pmap n)) (extLabelItems pmap rest))
+
+fltIndex _ Nil = Nil
+fltIndex !off (Cons (FltRec pos text) rest) =
+  Cons (OutU32 pos) (Cons (OutU32 off) (fltIndex (off + C.length text + 1) rest))
+
+fltBlob Nil = Nil
+fltBlob (Cons (FltRec _ text) rest) =
+  Cons (OutBytes text) (Cons (OutZero 1) (fltBlob rest))
+
+// == Binary writer (8-byte section alignment) ================================
+
+align8 !n = ((n + 7) / 8) * 8
+
+secTable !off Nil = Nil
+secTable !off (Cons (SecRec id _ sz) rest) =
+  let !aoff = align8 off in
+  Cons (OutU32 id) (Cons (OutU32 aoff) (Cons (OutU32 sz) (secTable (aoff + sz) rest)))
+
+secBodies !off Nil = Nil
+secBodies !off (Cons (SecRec _ items sz) rest) =
+  let !aoff = align8 off,
+      !pad = aoff - off in
+  Cons (OutZero pad) (C.append items (secBodies (aoff + sz) rest))
+
+toU32 !v = if (v < 0) (v + two32) v
+
+putU32 !v !idx !arr =
+  let !u = toU32 v in
+  update (u / 16777216) (idx + 3)
+    (update ((u / 65536) % 256) (idx + 2)
+      (update ((u / 256) % 256) (idx + 1)
+        (update (u % 256) idx arr)))
+
+putU64 !v !idx !arr =
+  let !lo = ((v % two32) + two32) % two32,
+      !hi = (v - lo) / two32 in
+  putU32 hi (idx + 4) (putU32 lo idx arr)
+
+putBytes Nil !idx !arr = arr
+putBytes (Cons c rest) !idx !arr = putBytes rest (idx + 1) (update (c - 0) idx arr)
+
+fillOut Nil !idx !arr = arr
+fillOut (Cons (OutU32 v) rest) !idx !arr = fillOut rest (idx + 4) (putU32 v idx arr)
+fillOut (Cons (OutU64 v) rest) !idx !arr = fillOut rest (idx + 8) (putU64 v idx arr)
+fillOut (Cons (OutBytes cs) rest) !idx !arr = fillOut rest (idx + C.length cs) (putBytes cs idx arr)
+fillOut (Cons (OutZero k) rest) !idx !arr = fillOut rest (idx + k) arr
+
+assembleContainer !width !version secs =
+  let !ns = C.length secs,
+      !first = 16 + 12 * ns,
+      out = Cons (OutBytes ['JVB0']) (Cons (OutU32 version) (Cons (OutU32 width) (Cons (OutU32 ns)
+              (C.append (secTable first secs) (secBodies first secs))))),
+      !total = outSize 0 out in
+  fillOut out 0 (strcreate total)
+
+// == Top-level entry =========================================================
+
+emitJvbBytes (VI.VmProgram pre blocks extNames funcsMeta _ allAdts) =
+  let !(preEnd, _) = assignAddrsPre 0 pre C.cmEmpty,
+      blockAddrMap = assignAddrsBlocks preEnd blocks C.cmEmpty,
+      !nBlocks = countNonEmptyBlocks blocks 0,
+      extMap = assignExtTargets nBlocks extNames C.cmEmpty,
+      targetMap = C.foldl (\acc (k, v) -> C.cmPut k v acc) blockAddrMap (C.cmToList extMap),
+      st0 = emitInstrList targetMap pre (EmitSt 0 Nil Nil 0 Nil),
+      st1 = emitAllBlocks targetMap blocks st0 in
+  case st1
+    (EmitSt _ wordsRev strsRev nstrs fltsRev ->
+      let words = C.reverse (Cons sentinelLast wordsRev),
+          strs = C.reverse strsRev,
+          flts = C.reverse fltsRev,
+          !width = if (wordsFit32 words) 4 8,
+          pa0 = poolAddFuncs funcsMeta (PoolAcc 0 C.cmEmpty Nil),
+          pa1 = poolAddAdts allAdts pa0,
+          pa2 = poolAddBlocks blocks pa1,
+          pa3 = poolAddList extNames pa2 in
+      case pa3
+        (PoolAcc _ pmap poolRev ->
+          let poolItems = C.reverse poolRev,
+              blockIdxMap = buildBlockIdxAll blocks 0 C.cmEmpty,
+              adtIdMap = VI.buildAdtIdMap allAdts,
+              deduped = dedupAdtsByTid adtIdMap allAdts,
+              codeSec = mkSec 1 (wordItems width words),
+              strSec = mkSec 2 (Cons (OutU32 nstrs) (C.append (strOffsets 0 strs) (strBlob strs))),
+              poolSec = mkSec 3 poolItems,
+              fnSec = mkSec 4 (Cons (OutU32 (2 * C.length funcsMeta)) (fnMetaItems blockAddrMap blockIdxMap pmap funcsMeta)),
+              tySec = mkSec 5 (Cons (OutU32 (C.length allAdts)) (Cons (OutU32 (C.length deduped)) (typeItems pmap deduped))),
+              lbSec = mkSec 6 (Cons (OutU32 (nBlocks + C.length extNames)) (C.append (blockLabelItems blockAddrMap pmap blocks) (extLabelItems pmap extNames))),
+              baseSecs = Cons codeSec (Cons strSec (Cons poolSec (Cons fnSec (Cons tySec (Cons lbSec Nil))))),
+              !hasFlts = case flts (Nil -> False) (_ -> True),
+              !version = if hasFlts 1 0,
+              secs = if hasFlts
+                       (C.append baseSecs (Cons (mkSec 8 (Cons (OutU32 (C.length flts)) (C.append (fltIndex 0 flts) (fltBlob flts)))) Nil))
+                       baseSecs in
+          assembleContainer width version secs))
+
+writeJvbFile path prog = writeFile path (emitJvbBytes prog)

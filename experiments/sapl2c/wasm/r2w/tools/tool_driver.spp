@@ -1,0 +1,17 @@
+// r2w compiler tool: the Toolchain v2 frontend as preprocessor (Sapl+ -> Sapl,
+// without typechecking, like `saplc --target=cfp --notypecheck`). Argument
+// "infile\noutfile\ntag".
+import "toolchain/frontend/spp_frontend_lib.spp" as FL
+import "experiments/sapl2c/wasm/r2w/tools/tool_args.spp" as A
+import "toolchain/common/text.spp" as TT
+
+::list = Nil | Cons !x xs
+
+// The runtime bridge for the ['...'] char-list literals of the v2 modules.
+str2list s = TT.strToChars s
+
+driverGo !arg =
+  let fs = A.fields arg in
+  FL.runFrontend (A.field 0 fs) (A.field 1 fs) "notypecheck" (A.field 2 fs) "" <#> 0
+
+r2wDriverRun !arg = try (driverGo arg) A.failed

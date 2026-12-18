@@ -1,0 +1,159 @@
+// lib/connection.spp -- the protocol between a client and a Sapl server
+// (phase 1 of docs/2026-10-25_client_server_ontwerp.md, 25 October 2026).
+//
+// Use:  import "lib/connection.spp" as V
+//
+// One message is one line. Fields are separated by one space; the last field
+// (the payload) is the rest of the line, escaped with \\, \n and \t, as the
+// notebook does (NB.escapeField, nbEsc). A packed value (W.packT) always
+// contains a newline, so escaping is never optional.
+//
+// The words on the wire are Dutch and stay so (they are the protocol):
+// Client -> server:
+//   lees <share>                                subscribe, and the value
+//   schrijf <share> <version> <kind> <payload>  write when <version> is still
+//                                               the latest
+// Server -> client:
+//   hallo <protocol>                            after opening
+//   update <share> <version> <kind> <payload>   on `lees`, and after every
+//                                               successful write by another
+//   ok <share> <version>                        the write succeeded
+//   conflict <share> <version> <kind> <payload> too old: the current value
+//   fout <message>
+//
+// <kind> is now always `waarde` (the text of W.packT); later also `bron` and
+// `code` (see the section on what is exchanged in the note). Another kind gives
+// `fout`.
+//
+// This module computes nothing about the value itself: the payload is the
+// text of W.packT, and the receiver does the W.unpackT with the expected type.
+// Standalone: no stdlib needed.
+module Connection
+
+::list = Nil | Cons !x xs
+
+protocol = "jmvm-shares 1"
+
+kindValue = "waarde"
+
+// == Escaping ================================================================
+
+esc s = fromChars (escList s 0 (strlen s))
+
+escList s !i !n = if (i >= n) Nil (escChar (strat i s) (escList s (i + 1) n))
+
+escChar !c rest =
+  if (c == 92) (Cons 92 (Cons 92 rest))
+  (if (c == 10) (Cons 92 (Cons 'n' rest))
+  (if (c == 9) (Cons 92 (Cons 't' rest))
+  (if (c == 13) (Cons 92 (Cons 'r' rest))
+  (Cons c rest))))
+
+unesc s = fromChars (unescList s 0 (strlen s))
+
+unescList s !i !n =
+  if (i >= n) Nil
+  (if ((strat i s == 92) /\ (i + 1 < n)) (Cons (unescChar (strat (i + 1) s)) (unescList s (i + 2) n))
+  (Cons (strat i s) (unescList s (i + 1) n)))
+
+unescChar c = if (c == 'n') 10 (if (c == 't') 9 (if (c == 'r') 13 c))
+
+fromChars cs = fill cs 0 (strcreate (len cs 0))
+
+fill cs !i !t = case cs (Nil -> t) (Cons c r -> fill r (i + 1) (update c i t))
+
+len xs !acc = case xs (Nil -> acc) (Cons y ys -> len ys (acc + 1))
+
+// == Making messages =========================================================
+
+read share = strappend "lees " share
+
+// write "incidents" 3 (W.packT "[Incident]" xs)
+write share !version text = line (Cons "schrijf" (Cons share (Cons (showNum version) (Cons kindValue (Cons (esc text) Nil)))))
+
+line xs = case xs (Nil -> "") (Cons x r -> case r (Nil -> x) (_ -> strappend x (strappend " " (line r))))
+
+// == Reading messages ========================================================
+
+// A line from the server. The text in Update and Conflict is unescaped
+// already: ready for W.unpackT.
+::Answer = Hello !proto | Update !share !version !text | Ok !share !version
+           | Conflict !share !version !text | Error !msg | Unknown !line
+
+answer s =
+  let w = firstWord s in
+  if (strEqual w "update") (withValue Update s)
+  (if (strEqual w "conflict") (withValue Conflict s)
+  (if (strEqual w "ok") (okOf s (fields 3 s))
+  (if (strEqual w "fout") (Error (afterField 1 s))
+  (if (strEqual w "hallo") (Hello (afterField 1 s))
+  (Unknown s)))))
+
+withValue k s = withValueV k s (fields 4 s)
+
+withValueV k s vs =
+  if ((count vs == 4) /\ strEqual (nth 3 vs) kindValue) (k (nth 1 vs) (readNum (nth 2 vs)) (unesc (afterField 4 s)))
+  (Unknown s)
+
+okOf s vs = if (count vs == 3) (Ok (nth 1 vs) (readNum (nth 2 vs))) (Unknown s)
+
+// The i-th element (from 0), "" when the list is too short.
+nth !i xs = case xs (Nil -> "") (Cons x r -> if (i == 0) x (nth (i - 1) r))
+
+count xs = len xs 0
+
+// The first `k` fields (fewer when the line is shorter).
+fields !k s = fieldsFrom k s 0 (strlen s)
+
+fieldsFrom !k s !i !n = if ((k <= 0) \/ (i > n)) Nil (fieldTo k s i (spaceFrom s i n) n)
+
+fieldTo !k s !i !e !n = Cons (strslice s i e) (fieldsFrom (k - 1) s (e + 1) n)
+
+// Everything after the k-th field (the payload).
+afterField !k s = afterFieldFrom k s 0 (strlen s)
+
+afterFieldFrom !k s !i !n = if (k <= 0) (strslice s i n) (if (i >= n) "" (afterFieldFrom (k - 1) s (spaceFrom s i n + 1) n))
+
+firstWord s = strslice s 0 (spaceFrom s 0 (strlen s))
+
+spaceFrom s !i !n = if (i >= n) n (if (strat i s == 32) i (spaceFrom s (i + 1) n))
+
+// == Numbers =================================================================
+
+readNum s = if (isNum s) (digits s 0 (strlen s) 0) (0 - 1)
+
+isNum s = (strlen s > 0) /\ allDigits s 0 (strlen s)
+
+allDigits s !i !n = if (i >= n) True (if ((strat i s >= '0') /\ (strat i s <= '9')) (allDigits s (i + 1) n) False)
+
+digits s !i !n !acc = if (i >= n) acc (digits s (i + 1) n ((acc * 10) + (strat i s - '0')))
+
+showNum !n = if (n < 0) (strappend "-" (showNum (0 - n))) (fromChars (numChars n Nil))
+
+numChars !n acc = if (n < 10) (Cons ('0' + n) acc) (numChars (n / 10) (Cons ('0' + (n % 10)) acc))
+
+strEqual a b = (strlen a == strlen b) /\ equalFrom a b 0 (strlen a)
+
+equalFrom a b !i !n = if (i >= n) True (if (strat i a == strat i b) (equalFrom a b (i + 1) n) False)
+
+// == Only data over the wire =================================================
+// `pack` takes thunks and closures along (references to code of this build).
+// What goes between client and server must be data (variant 3 in the note):
+// first `whole`, then W.packT. The receiver checks with `isData`. A cyclic
+// value makes `whole` not stop.
+
+// x computed completely (all fields, deep); a function in it is an error.
+whole !x = if (typeId x == 4) (error "V.whole: a function is not data") (if (typeId x > 4) (wholeFields x 0 (arity x)) x)
+
+wholeFields !x !i !n = if (i >= n) x (wholeNext x i n (whole (getField x i)))
+
+wholeNext !x !i !n !v = wholeFields x (i + 1) n
+
+// No thunk and no function in it (without computing anything).
+isData !x = if (typeId x == 4) False (if (typeId x > 4) (fieldsData x 0 (arity x)) True)
+
+fieldsData !x !i !n = if (i >= n) True (if (fieldIsValue x i == 1) (if (isData (getField x i)) (fieldsData x (i + 1) n) False) False)
+
+arity !x = arityOf (lookup (constrName x))
+
+arityOf c = if (typeId c == 4) (funcArity c) 0

@@ -1,0 +1,156 @@
+// haskell_lite/layout.spp -- the layout rule of the Haskell lite front end
+// (H0, step 2; docs/2026-11-04_haskell_lite_frontend_plan.md).
+//
+// Tokens of lexer.spp (with {n} = TBrace and <n> = TIndent) -> tokens with
+// explicit blocks: the function L of the Haskell report §10.3. An implicitly
+// opened block becomes TSpec '<', an implicitly closed block TSpec '>' (as in
+// MicroHs); a ; is just TSpec ';'.
+//
+// The rule parse-error(t) (a block also closes when the next token does not
+// fit in it) without a parser: the layout keeps track of which parentheses,
+// if, case and let are open, and at which block level. A `)` or `]` closes
+// the implicit blocks opened inside the matching parenthesis, a `,` those
+// inside the open parenthesis, `then`/`else` those inside the if, `of` those
+// inside the case, and `in` those inside the last let without in (that of a
+// let in a let may already be closed by the indentation). Like MicroHs, a do
+// block may be indented as far as the block around it
+// (NondecreasingIndentation).
+module Layout
+
+import "haskell_lite/lexer.spp" as Lx
+
+::list = Nil | Cons !x xs
+
+// A block: column m (0 = explicit with {), kind (1 let, 2 do, 3 of, 4 where,
+// 0 something else) and arrow (1 when the current alternative of an of block
+// has had its -> already).
+::Ctx = Ctx !m !kind !arrow
+
+// Something that is open: what ('(' '[' 'i' for if, 'c' for case, 'l' for
+// let) and the number of blocks at the moment it opened.
+::Open = Open !what !depth
+
+layout ts = lay ts Nil Nil 0
+
+// cs: the blocks (innermost first), ops: what is open (last first), prev: the
+// kind of the block that a {n} after this opens (1 after let, 2 after do, 3
+// after of, 4 after where, 0 otherwise).
+lay [] cs ops prev = Nil
+lay ((Lx.TIndent l c) : ts) cs ops prev = indent l c ts cs ops prev
+lay ((Lx.TBrace l c) : ts) cs ops prev = brace l c ts cs ops prev
+lay ((Lx.TEnd l c) : ts) cs ops prev = closeAll l c cs (Cons (Lx.TEnd l c) Nil)
+lay (t : ts) cs ops prev = token t ts cs ops
+
+// <n>: a ; at the same column, a } (and try again) at a smaller one.
+indent l c ts ((Ctx m k p) : rest) ops prev
+  | m > 0 /\ c == m /\ (k == 2 \/ k == 3) /\ startsWhere ts = Cons (Lx.TSpec '>' l c) (indent l c ts rest (dropOps rest ops) prev)
+  | m > 0 /\ c == m = Cons (Lx.TSpec ';' l c) (lay ts (Cons (Ctx m k 0) rest) ops 0)
+  | m > 0 /\ c < m = Cons (Lx.TSpec '>' l c) (indent l c ts rest (dropOps rest ops) prev)
+indent l c ts cs ops prev = lay ts cs ops prev
+
+// {n}: a new block when n is indented further than the block around it (a
+// do block may be as far), otherwise an empty block { }.
+brace l c ts cs ops prev
+  | c > top cs \/ (prev == 2 /\ c >= top cs /\ c > 0) = Cons (Lx.TSpec '<' l c) (lay ts (Cons (Ctx c prev 0) cs) ops 0)
+  | otherwise = Cons (Lx.TSpec '<' l c) (Cons (Lx.TSpec '>' l c) (indent l c ts cs ops 0))
+
+top [] = 0
+top ((Ctx m k p) : rest) = m
+
+// An ordinary token, with the block closing rules.
+token (Lx.TSpec '{' l c) ts cs ops = Cons (Lx.TSpec '{' l c) (lay ts (Cons (Ctx 0 0 0) cs) ops 0)
+token (Lx.TSpec '|' l c) ts ((Ctx m 3 1) : rest) ops
+  | m > 0 /\ not (inBracket (Cons (Ctx m 3 1) rest) ops) /\ guardOfFunction ts 0 = Cons (Lx.TSpec '>' l c) (token (Lx.TSpec '|' l c) ts rest (dropOps rest ops))
+token (Lx.TSpec '}' l c) ts ((Ctx 0 k p) : rest) ops = Cons (Lx.TSpec '}' l c) (lay ts rest (dropOps rest ops) 0)
+token (Lx.TSpec '(' l c) ts cs ops = Cons (Lx.TSpec '(' l c) (lay ts cs (Cons (Open '(' (len cs)) ops) 0)
+token (Lx.TSpec '[' l c) ts cs ops = Cons (Lx.TSpec '[' l c) (lay ts cs (Cons (Open '[' (len cs)) ops) 0)
+token (Lx.TSpec ')' l c) ts cs ops = closeTo (Lx.TSpec ')' l c) ts cs ops (isParen '(') 1 0
+token (Lx.TSpec ']' l c) ts cs ops = closeTo (Lx.TSpec ']' l c) ts cs ops (isParen '[') 1 0
+// A , in an implicit let block that is the innermost block (with no
+// parenthesis inside): a let in a guard or list comprehension; that block
+// closes first.
+token (Lx.TSpec ',' l c) ts ((Ctx m 1 p) : rest) ops
+  | m > 0 /\ not (inBracket (Cons (Ctx m 1 p) rest) ops) = Cons (Lx.TSpec '>' l c) (token (Lx.TSpec ',' l c) ts rest (dropOps rest ops))
+token (Lx.TSpec ',' l c) ts cs ops = closeTo (Lx.TSpec ',' l c) ts cs ops isBracket 0 0
+token (Lx.TId q nm l c) ts cs ops = if (q == "") (tokenId (Lx.TId q nm l c) nm ts cs ops) (Cons (Lx.TId q nm l c) (lay ts cs ops 0))
+token t ts cs ops = Cons t (lay ts cs ops 0)
+
+tokenId t nm ts cs ops
+  | nm == "if" = Cons t (lay ts cs (Cons (Open 'i' (len cs)) ops) 0)
+  | nm == "case" = Cons t (lay ts cs (Cons (Open 'c' (len cs)) ops) 0)
+  | nm == "then" = closeTo t ts cs ops (isParen 'i') 0 0
+  | nm == "else" = closeTo t ts cs ops (isParen 'i') 1 0
+  | nm == "of" = closeTo t ts cs ops (isParen 'c') 1 3
+  | nm == "in" = closeTo t ts cs ops (isParen 'l') 1 0
+  | nm == "let" = Cons t (lay ts cs (Cons (Open 'l' (len cs)) ops) 1)
+  | nm == "do" \/ nm == "mdo" = Cons t (lay ts cs ops 2)
+  | nm == "where" = popDo t ts cs ops
+  | nm == "->" = Cons t (lay ts (markArrow cs ops) ops 0)
+  | otherwise = Cons t (lay ts cs ops 0)
+
+// `where` never belongs in a do block: first close the implicit do blocks.
+popDo t ts ((Ctx m 2 p) : rest) ops = if (m > 0) (Cons (Lx.TSpec '>' (tokLine t) (tokCol t)) (popDo t ts rest (dropOps rest ops))) (Cons t (lay ts (Cons (Ctx m 2 p) rest) ops 4))
+popDo t ts cs ops = Cons t (lay ts cs ops 4)
+
+// A -> in an of block (not inside parentheses): the alternative has its body;
+// a | after it is a guard of the function around it and closes the of block.
+markArrow ((Ctx m 3 p) : rest) ops = if (m > 0 /\ not (inBracket (Cons (Ctx m 3 p) rest) ops)) (Cons (Ctx m 3 1) rest) (Cons (Ctx m 3 p) rest)
+markArrow cs ops = cs
+
+// A guard after the body of a case alternative: does it belong to the
+// function (ends in =) or to a next guard of the same alternative (ends in
+// ->)? Look ahead to the first = or -> outside parentheses.
+guardOfFunction [] d = False
+guardOfFunction ((Lx.TSpec ch l c) : rest) d
+  | ch == '(' \/ ch == '[' \/ ch == '{' = guardOfFunction rest (d + 1)
+  | ch == ')' \/ ch == ']' \/ ch == '}' = guardOfFunction rest (d - 1)
+  | ch == '=' /\ d == 0 = True
+guardOfFunction ((Lx.TId q nm l c) : rest) d = if (d == 0 /\ q == "" /\ nm == "->") False (guardOfFunction rest d)
+guardOfFunction ((Lx.TEnd l c) : rest) d = False
+guardOfFunction (t : rest) d = guardOfFunction rest d
+
+// Is a parenthesis open inside the current block?
+inBracket cs [] = False
+inBracket cs ((Open w d) : rest) = (d >= len cs /\ (w == '(' \/ w == '[')) \/ inBracket cs rest
+
+not b = if b False True
+
+isParen w (Open x d) = x == w
+isBracket (Open x d) = x == '(' \/ x == '['
+// A line that starts with `where`: a do or of block cannot have an item that
+// starts with where, so that block closes (the where belongs to what is
+// around it).
+startsWhere ((Lx.TId q nm l c) : rest) = q == "" /\ nm == "where"
+startsWhere ts = False
+
+// The nearest open thing that p fits: the implicit blocks opened after it
+// close, then the token; dropped (1) or kept (0).
+closeTo t ts cs ops p weg nprev =
+  case (findOpen p ops)
+    (Nil -> Cons t (lay ts cs ops nprev))
+    (Cons (Open w d) rest -> popTo t d cs (\ cs2 -> Cons t (lay ts cs2 (if (weg == 1) rest (Cons (Open w d) rest)) nprev)))
+
+// The first thing in ops that p fits, with what lies after it (the rest); Nil
+// when there is none. What lay above it (an if without else) is dropped.
+findOpen p [] = Nil
+findOpen p (o : rest) = if (p o) (Cons o rest) (findOpen p rest)
+
+// Close implicit blocks until d are left; then k with the blocks.
+popTo t d ((Ctx m k p) : rest) kk = if (len (Cons (Ctx m k p) rest) > d /\ m > 0)
+  (Cons (Lx.TSpec '>' (tokLine t) (tokCol t)) (popTo t d rest kk))
+  (kk (Cons (Ctx m k p) rest))
+popTo t d [] kk = kk Nil
+
+// At the end: close all implicit blocks.
+closeAll l c [] rest = rest
+closeAll l c ((Ctx m k p) : cs) rest = if (m > 0) (Cons (Lx.TSpec '>' l c) (closeAll l c cs rest)) (closeAll l c cs rest)
+
+// What was opened in a block that now closes is dropped.
+dropOps cs [] = Nil
+dropOps cs ((Open w d) : rest) = if (d > len cs) (dropOps cs rest) (Cons (Open w d) rest)
+
+tokLine t = Lx.tokLine t
+tokCol t = Lx.tokCol t
+
+len [] = 0
+len (x : xs) = 1 + len xs

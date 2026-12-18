@@ -1,0 +1,588 @@
+#!/bin/bash
+# Unified Toolchain v2 CLI Driver.
+# Supports .cfp, .spp, .hs, .rtb, .retag, .retag.txt inputs and targets:
+#   jvb, jmvm, jvb-legacy, jmvm-legacy, rtb, retag, c, c-legacy, native,
+#   wasm, wasm-cps, wasm-tr, wasm-cps-tr, wasm-mod, wasm-cps-mod,
+#   defs, typedefs, chunk-jvb, chunk-jmvm, cfp, check.
+set -euo pipefail
+
+CALL_PWD="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+usage() {
+    cat <<'EOF'
+Usage: saplc <input> [options] [-- <program-args...>]
+
+Inputs:
+  .cfp                  Core / flattened Sapl program
+  .spp                  Sapl+ source (single-parse frontend + HM typecheck)
+  .hs                   Haskell-lite source (translated via hs_adapter.sh)
+  .rtb                  Binary Retag IR (RTB1 / RTB2)
+  .retag / .retag.txt   Textual Retag IR
+
+Targets (--target=<t> or -t <t>, default: jvb):
+  jvb, jmvm             JMVM bytecode (clean output: print 5 / main print 6)
+  jvb-legacy, jmvm-legacy
+                        JMVM bytecode preserving "res: " prefix (print 4)
+  rtb, retag            Binary or textual Retag IR
+  c, c-legacy, native   Generated C (experiments/sapl2c/rt.h) or compiled binary
+  wasm, wasm-cps, wasm-tr, wasm-cps-tr, wasm-mod, wasm-cps-mod
+                        Direct WebAssembly binary (.wasm)
+  defs, typedefs, chunk-jvb, chunk-jmvm
+                        Incremental module compilation artifacts
+  cfp, check            Preprocessed .cfp or typecheck diagnostics only (.spp)
+
+Options:
+  -o, --out=<path>      Output file path
+  --meta=<path>         Optional metadata file (.tails for C, .json for Wasm)
+  --opt                 Enable default in-memory Retag optimizations
+  --opt-all             Enable aggressive Retag optimizations
+  --no-strict           Disable whole-program strictness inference
+  --no-typecheck        Skip Hindley-Milner typecheck on .spp
+  --strict-types        Fail compilation on .spp type errors
+  --entry=<mode>        auto | start | main | legacy
+  --ext-defs=<path>     External module .defs file (repeatable)
+  --ext-typedefs=<path> External module .typedefs file (repeatable)
+  --ext-caf=<name>      External CAF symbol name (repeatable)
+  --ext-arities=<path>  External arities map for C/Wasm backend
+  --tag=<name>          Unit tag prefix for lifted helpers (.spp)
+  --run                 Execute the compiled program after building
+  --stats               Print VM stats to stderr when running VM bytecode
+  -q, --quiet           Suppress informational diagnostics
+  --keep-temp           Keep intermediate temporary directory
+  --cc=<compiler>       C compiler for --target=native (default: clang, else
+                        zig cc); may contain arguments, e.g. --cc="zig cc"
+  --zig[=<triple>]      Compile --target=native with zig cc, for this machine
+                        or cross for <triple> (x86_64-linux-musl,
+                        aarch64-linux-musl, x86_64-windows-gnu, wasm32-wasi)
+  --cflags=<flags>      C compiler flags for --target=native (default: -O2)
+  -h, --help            Show this help
+EOF
+}
+
+abspath() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *)  printf '%s\n' "$CALL_PWD/$1" ;;
+    esac
+}
+
+INPUT_PATH=""
+TARGET="jvb"
+OUT_PATH=""
+META_PATH=""
+OPT_FLAG=""
+NO_STRICT=0
+NO_TYPECHECK=0
+[ "${JMVM_NOTYPECHECK:-}" = "1" ] && NO_TYPECHECK=1
+STRICT_TYPES=0
+ENTRY_MODE=""
+EXT_DEFS=()
+EXT_TYPEDEFS=()
+EXT_CAFS=()
+EXT_ARITIES=""
+UNIT_TAG=""
+DO_RUN=0
+DO_STATS=0
+QUIET=0
+KEEP_TEMP=0
+CC_BIN=""   # empty: clang, else zig cc (see Step 3)
+ZIG_TRIPLE=""
+CFLAGS_STR="-O2 -Wno-parentheses-equality"
+PROG_ARGS=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --)
+            shift
+            if [ "$#" -gt 0 ]; then
+                PROG_ARGS=("$@")
+            fi
+            break
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -t|--target)
+            [ "$#" -ge 2 ] || { echo "saplc: missing argument after $1" >&2; exit 2; }
+            TARGET="$2"
+            shift 2
+            ;;
+        --target=*)
+            TARGET="${1#--target=}"
+            shift
+            ;;
+        -o|--out)
+            [ "$#" -ge 2 ] || { echo "saplc: missing argument after $1" >&2; exit 2; }
+            OUT_PATH="$2"
+            shift 2
+            ;;
+        --out=*)
+            OUT_PATH="${1#--out=}"
+            shift
+            ;;
+        --meta)
+            [ "$#" -ge 2 ] || { echo "saplc: missing argument after $1" >&2; exit 2; }
+            META_PATH="$2"
+            shift 2
+            ;;
+        --meta=*)
+            META_PATH="${1#--meta=}"
+            shift
+            ;;
+        --opt)
+            OPT_FLAG="--opt"
+            shift
+            ;;
+        --opt-all)
+            OPT_FLAG="--opt-all"
+            shift
+            ;;
+        --no-strict|--nostrict)
+            NO_STRICT=1
+            shift
+            ;;
+        --no-typecheck|--notypecheck)
+            NO_TYPECHECK=1
+            shift
+            ;;
+        --strict-types)
+            STRICT_TYPES=1
+            shift
+            ;;
+        --entry=*)
+            ENTRY_MODE="${1#--entry=}"
+            shift
+            ;;
+        --ext-defs=*)
+            EXT_DEFS+=("$(abspath "${1#--ext-defs=}")")
+            shift
+            ;;
+        --ext-defs)
+            [ "$#" -ge 2 ] || { echo "saplc: missing argument after $1" >&2; exit 2; }
+            EXT_DEFS+=("$(abspath "$2")")
+            shift 2
+            ;;
+        --ext-typedefs=*)
+            EXT_TYPEDEFS+=("$(abspath "${1#--ext-typedefs=}")")
+            shift
+            ;;
+        --ext-typedefs)
+            [ "$#" -ge 2 ] || { echo "saplc: missing argument after $1" >&2; exit 2; }
+            EXT_TYPEDEFS+=("$(abspath "$2")")
+            shift 2
+            ;;
+        --ext-caf=*)
+            EXT_CAFS+=("${1#--ext-caf=}")
+            shift
+            ;;
+        --ext-cafs=*)
+            EXT_CAFS+=("${1#--ext-cafs=}")
+            shift
+            ;;
+        --ext-arities=*)
+            EXT_ARITIES="${1#--ext-arities=}"
+            shift
+            ;;
+        --tag=*)
+            UNIT_TAG="${1#--tag=}"
+            shift
+            ;;
+        --run)
+            DO_RUN=1
+            shift
+            ;;
+        --stats)
+            DO_STATS=1
+            shift
+            ;;
+        -q|--quiet)
+            QUIET=1
+            shift
+            ;;
+        --keep-temp)
+            KEEP_TEMP=1
+            shift
+            ;;
+        --cc=*)
+            CC_BIN="${1#--cc=}"
+            shift
+            ;;
+        --cflags=*)
+            CFLAGS_STR="${1#--cflags=}"
+            shift
+            ;;
+        --zig)
+            CC_BIN="zig cc"
+            shift
+            ;;
+        --zig=*)
+            ZIG_TRIPLE="${1#--zig=}"
+            CC_BIN="zig cc -target $ZIG_TRIPLE"
+            # WebAssembly needs the tail-call proposal for musttail (rt.h).
+            case "$ZIG_TRIPLE" in wasm32-wasi*) CFLAGS_STR="$CFLAGS_STR -mcpu=generic+tail_call" ;; esac
+            shift
+            ;;
+        -*)
+            echo "saplc: unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$INPUT_PATH" ]; then
+                echo "saplc: multiple input files not supported ($1)" >&2
+                exit 2
+            fi
+            INPUT_PATH="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -n "$INPUT_PATH" ] || { echo "saplc: no input file specified (use --help)" >&2; exit 2; }
+INPUT_ABS="$(abspath "$INPUT_PATH")"
+[ -f "$INPUT_ABS" ] || { echo "saplc: input file not found: $INPUT_PATH" >&2; exit 2; }
+
+case "$INPUT_ABS" in
+    *.retag.txt) KIND="retag"; STEM="${INPUT_ABS%.retag.txt}" ;;
+    *.retag)     KIND="retag"; STEM="${INPUT_ABS%.retag}" ;;
+    *.rtb)       KIND="rtb";   STEM="${INPUT_ABS%.rtb}" ;;
+    *.cfp)       KIND="cfp";   STEM="${INPUT_ABS%.cfp}" ;;
+    *.spp)       KIND="spp";   STEM="${INPUT_ABS%.spp}" ;;
+    *.hs)        KIND="hs";    STEM="${INPUT_ABS%.hs}" ;;
+    *)
+        echo "saplc: unsupported input extension: $INPUT_PATH" >&2
+        exit 2
+        ;;
+esac
+
+case "$TARGET" in
+    jvb|jmvm|jvb-legacy|jmvm-legacy|rtb|retag|c|c-legacy|native|\
+    wasm|wasm-cps|wasm-tr|wasm-cps-tr|wasm-mod|wasm-cps-mod|\
+    defs|typedefs|chunk-jvb|chunk-jmvm|cfp|check)
+        ;;
+    *)
+        echo "saplc: unknown target: $TARGET" >&2
+        exit 2
+        ;;
+esac
+
+if [ "$DO_RUN" = 1 ]; then
+    case "$TARGET" in
+        jvb|jvb-legacy|jmvm|jmvm-legacy|native|wasm|wasm-cps|wasm-tr|wasm-cps-tr) ;;
+        *)
+            echo "saplc: --run is not supported for target '$TARGET'" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+FE_BIN="$ROOT/toolchain/build/spp_frontend.jvb"
+CORE_BIN="$ROOT/toolchain/build/core.jvb"
+CG_BIN="$ROOT/toolchain/build/codegen.jvb"
+RTB_BIN="$ROOT/toolchain/build/rtb_tool.jvb"
+
+# Rebuild toolchain/build/ when a program is missing or a .spp/.jvb under
+# toolchain/ (the sources or the seed) is newer than core.jvb. A lock keeps
+# parallel calls from building at the same time.
+v2_stale() {
+    [ ! -f "$FE_BIN" ] || [ ! -f "$CORE_BIN" ] || [ ! -f "$CG_BIN" ] || [ ! -f "$RTB_BIN" ] ||
+        [ -n "$(find "$ROOT/toolchain" -path "$ROOT/toolchain/build" -prune -o \( -name '*.spp' -o -name '*.jvb' \) -newer "$CORE_BIN" -print 2>/dev/null | head -1)" ]
+}
+if v2_stale; then
+    lock="$ROOT/toolchain/.build.lock" tries=0
+    until mkdir "$lock" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ $tries -gt 600 ] && { echo "saplc: waiting for $lock timed out (remove it if no build is running)" >&2; exit 1; }
+        sleep 0.5
+    done
+    rc=0
+    if v2_stale; then
+        echo "saplc: building Toolchain v2 in toolchain/build/ from toolchain/seed/" >&2
+        (cd "$ROOT" && bash toolchain/build.sh --no-check > /dev/null) || rc=1
+    fi
+    rmdir "$lock"
+    [ $rc = 0 ] || { echo "saplc: bash toolchain/build.sh failed" >&2; exit 1; }
+fi
+
+TMPDIR="$(mktemp -d /tmp/saplc.XXXXXX)"
+cleanup() {
+    if [ "$KEEP_TEMP" = 0 ]; then
+        rm -rf "$TMPDIR"
+    elif [ "$QUIET" = 0 ]; then
+        echo "saplc: kept temp dir $TMPDIR" >&2
+    fi
+}
+trap cleanup EXIT
+
+target_ext() {
+    case "$1" in
+        jvb|jvb-legacy|chunk-jvb)    printf '.jvb\n' ;;
+        jmvm|jmvm-legacy|chunk-jmvm) printf '.jmvm\n' ;;
+        rtb)                         printf '.rtb\n' ;;
+        retag)                       printf '.retag.txt\n' ;;
+        c|c-legacy)                  printf '.c\n' ;;
+        native)                      printf '.out\n' ;;
+        wasm*)                       printf '.wasm\n' ;;
+        defs)                        printf '.defs\n' ;;
+        typedefs)                    printf '.typedefs\n' ;;
+        cfp)                         printf '.cfp\n' ;;
+        check)                       printf '\n' ;;
+    esac
+}
+
+OUT_ABS=""
+if [ "$TARGET" != "check" ]; then
+    if [ -n "$OUT_PATH" ]; then
+        OUT_ABS="$(abspath "$OUT_PATH")"
+    elif [ "$DO_RUN" = 1 ]; then
+        OUT_ABS="$TMPDIR/program$(target_ext "$TARGET")"
+    else
+        OUT_ABS="${STEM}$(target_ext "$TARGET")"
+    fi
+fi
+
+META_ABS=""
+[ -n "$META_PATH" ] && META_ABS="$(abspath "$META_PATH")"
+
+EXT_ARITIES_ABS=""
+[ -n "$EXT_ARITIES" ] && EXT_ARITIES_ABS="$(abspath "$EXT_ARITIES")"
+
+cd "$ROOT"
+
+CFP_IN=""
+IR_IN=""
+HINTS_FILE=""
+TC_PID=""
+
+# Step 1: Frontend (.hs / .spp -> .cfp, or check)
+if [ "$KIND" = "hs" ] || [ "$KIND" = "spp" ]; then
+    if [ "$KIND" = "hs" ]; then
+        SPP_IN="$TMPDIR/from_hs.spp"
+        bash "$ROOT/toolchain/frontend/hs_adapter.sh" "$INPUT_ABS" "$SPP_IN"
+        FE_MODE="notypecheck"
+    else
+        SPP_IN="$INPUT_ABS"
+        if [ "$NO_TYPECHECK" = 1 ]; then
+            FE_MODE="notypecheck"
+        elif [ "$STRICT_TYPES" = 1 ]; then
+            FE_MODE="strict"
+        elif [ "$TARGET" = "check" ]; then
+            FE_MODE="check-only"
+        else
+            FE_MODE="full"
+        fi
+    fi
+
+    if [ "$TARGET" = "check" ]; then
+        if [ "$KIND" = "hs" ]; then
+            echo "saplc: check complete ($INPUT_PATH translated via hs_adapter)" >&2
+            exit 0
+        fi
+        "$ROOT/runfast-big" -q "$FE_BIN" -- "$SPP_IN" --mode=check-only
+        exit 0
+    fi
+
+    FE_ARGS=("$SPP_IN" "--mode=$FE_MODE")
+    [ -n "$UNIT_TAG" ] && FE_ARGS+=("--tag=$UNIT_TAG")
+    if [ "$TARGET" = "cfp" ]; then
+        FE_ARGS+=("-o" "$OUT_ABS")
+        if [ "$QUIET" = 1 ]; then
+            "$ROOT/runfast-big" -q "$FE_BIN" -- "${FE_ARGS[@]}" >/dev/null
+        else
+            "$ROOT/runfast-big" -q "$FE_BIN" -- "${FE_ARGS[@]}" >&2
+        fi
+        exit 0
+    fi
+
+    CFP_IN="$TMPDIR/front.cfp"
+    FE_ARGS+=("-o" "$CFP_IN")
+    # Return-kind hints (--hints, RTB2) are off: a hint lets the C/Wasm
+    # generator treat a call result as a non-pointer (no GC root), and the
+    # typechecker does not prove that (Num/Char/Bool unify; getField, lookup
+    # and unpack can give a thunk at any type). Until 6 December 2026 the
+    # generator compared the KindHint values with > (a trap in its Wasm/C
+    # build, nonsense kinds on the JMVM that dropped GC roots). low_ir now
+    # reads them correctly, as a cap; turn them on here once they are sound.
+    if [ -n "${SAPLC_KIND_HINTS:-}" ] && { [ "$FE_MODE" = "full" ] || [ "$FE_MODE" = "strict" ]; }; then
+        HINTS_FILE="$TMPDIR/hints.txt"
+        FE_ARGS+=("--hints=$HINTS_FILE")
+    fi
+    if [ "$QUIET" = 1 ]; then
+        "$ROOT/runfast-big" -q "$FE_BIN" -- "${FE_ARGS[@]}" >/dev/null
+    else
+        "$ROOT/runfast-big" -q "$FE_BIN" -- "${FE_ARGS[@]}" >&2
+    fi
+elif [ "$KIND" = "cfp" ]; then
+    if [ "$TARGET" = "check" ]; then
+        "$ROOT/runfast-big" -q "$FE_BIN" -- "$INPUT_ABS" --mode=check-only
+        exit 0
+    fi
+    if [ "$TARGET" = "cfp" ]; then
+        if [ "$INPUT_ABS" != "$OUT_ABS" ]; then
+            cp "$INPUT_ABS" "$OUT_ABS"
+        fi
+        exit 0
+    fi
+    if [ "$NO_TYPECHECK" = 0 ] && [ "$QUIET" = 0 ] && \
+       [ "$TARGET" != "defs" ] && [ "$TARGET" != "typedefs" ] && \
+       [ "$OUT_ABS" != "$FE_BIN" ]; then
+        "$ROOT/runfast-big" -q "$FE_BIN" -- "$INPUT_ABS" --mode=check-only > "$TMPDIR/cfp_tc.out" 2>/dev/null &
+        TC_PID=$!
+    fi
+    CFP_IN="$INPUT_ABS"
+else
+    if [ "$TARGET" = "check" ] || [ "$TARGET" = "cfp" ] || \
+       [ "$TARGET" = "defs" ] || [ "$TARGET" = "typedefs" ] || \
+       [ "$TARGET" = "chunk-jvb" ] || [ "$TARGET" = "chunk-jmvm" ]; then
+        echo "saplc: target '$TARGET' is not valid for .rtb/.retag input" >&2
+        exit 2
+    fi
+    IR_IN="$INPUT_ABS"
+fi
+
+# Determine backend target vs core intermediate target
+IS_LOW_TARGET=0
+WASM_MODE=""
+C_MODE=""
+case "$TARGET" in
+    c)            IS_LOW_TARGET=1; C_MODE="c" ;;
+    c-legacy)     IS_LOW_TARGET=1; C_MODE="c-legacy" ;;
+    native)       IS_LOW_TARGET=1; C_MODE="c" ;;
+    wasm)         IS_LOW_TARGET=1; WASM_MODE="mk" ;;
+    wasm-cps)     IS_LOW_TARGET=1; WASM_MODE="mt" ;;
+    wasm-tr)      IS_LOW_TARGET=1; WASM_MODE="mk-tr" ;;
+    wasm-cps-tr)  IS_LOW_TARGET=1; WASM_MODE="mt-tr" ;;
+    wasm-mod)     IS_LOW_TARGET=1; WASM_MODE="mk-mod" ;;
+    wasm-cps-mod) IS_LOW_TARGET=1; WASM_MODE="mt-mod" ;;
+esac
+
+# Step 2: Core compiler (.cfp -> target or .rtb; or .rtb/.retag -> opt/VM)
+CORE_ARGS=()
+[ -n "$OPT_FLAG" ] && CORE_ARGS+=("$OPT_FLAG")
+[ "$NO_STRICT" = 1 ] && CORE_ARGS+=("--no-strict")
+[ -n "$ENTRY_MODE" ] && CORE_ARGS+=("--entry=$ENTRY_MODE")
+[ -n "$HINTS_FILE" ] && [ -s "$HINTS_FILE" ] && CORE_ARGS+=("--hints=$HINTS_FILE")
+if [ "${#EXT_DEFS[@]}" -gt 0 ]; then
+    for d in "${EXT_DEFS[@]}"; do
+        CORE_ARGS+=("--ext-defs=$d")
+    done
+fi
+if [ "${#EXT_TYPEDEFS[@]}" -gt 0 ]; then
+    for td in "${EXT_TYPEDEFS[@]}"; do
+        CORE_ARGS+=("--ext-typedefs=$td")
+    done
+fi
+if [ "${#EXT_CAFS[@]}" -gt 0 ]; then
+    for c in "${EXT_CAFS[@]}"; do
+        CORE_ARGS+=("--ext-caf=$c")
+    done
+fi
+
+if [ "$IS_LOW_TARGET" = 1 ]; then
+    if [ -n "$CFP_IN" ]; then
+        IR_IN="$TMPDIR/prog.rtb"
+        if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
+            "$ROOT/runfast-big" -q "$CORE_BIN" -- "$CFP_IN" -o "$IR_IN" --target=rtb "${CORE_ARGS[@]}"
+        else
+            "$ROOT/runfast-big" -q "$CORE_BIN" -- "$CFP_IN" -o "$IR_IN" --target=rtb
+        fi
+    elif [ -n "$OPT_FLAG" ] || { [ -n "$HINTS_FILE" ] && [ -s "$HINTS_FILE" ]; }; then
+        OPT_IR="$TMPDIR/opt.rtb"
+        if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
+            "$ROOT/runfast-big" -q "$CORE_BIN" -- "$IR_IN" -o "$OPT_IR" --target=rtb "${CORE_ARGS[@]}"
+        else
+            "$ROOT/runfast-big" -q "$CORE_BIN" -- "$IR_IN" -o "$OPT_IR" --target=rtb
+        fi
+        IR_IN="$OPT_IR"
+    fi
+
+    # Step 3: Low-IR codegen -> C / Native / Wasm
+    if [ -n "$C_MODE" ]; then
+        C_OUT="$OUT_ABS"
+        [ "$TARGET" = "native" ] && C_OUT="$TMPDIR/out.c"
+        CG_ARGS=("$IR_IN" -o "$C_OUT" "--mode=$C_MODE")
+        [ -n "$META_ABS" ] && CG_ARGS+=("--meta=$META_ABS")
+        [ -n "$EXT_ARITIES_ABS" ] && CG_ARGS+=("--ext=$EXT_ARITIES_ABS")
+        "$ROOT/runfast-big" -q "$CG_BIN" -- "${CG_ARGS[@]}"
+        if [ "$TARGET" = "native" ]; then
+            # The generated C needs guaranteed tail calls (musttail): clang
+            # or zig cc (clang inside). gcc 15 rejects some of them.
+            if [ -z "$CC_BIN" ]; then
+                if command -v clang > /dev/null; then CC_BIN=clang
+                elif command -v zig > /dev/null; then CC_BIN="zig cc"
+                else
+                    echo "saplc: --target=native needs clang or zig (zig cc); neither was found." >&2
+                    echo "       gcc does not work: it rejects some guaranteed tail calls (musttail)." >&2
+                    exit 1
+                fi
+            fi
+            # --cc may hold arguments ("zig cc -target ..."), so split it into words.
+            read -r -a CC_CMD <<< "$CC_BIN"
+            # shellcheck disable=SC2086
+            "${CC_CMD[@]}" $CFLAGS_STR -I"$ROOT/experiments/sapl2c" "$C_OUT" -o "$OUT_ABS" -lm
+        fi
+    else
+        WASM_META="$META_ABS"
+        if [ -z "$WASM_META" ]; then
+            case "$OUT_ABS" in
+                *.wasm) WASM_META="${OUT_ABS%.wasm}.json" ;;
+                *)      WASM_META="${OUT_ABS}.json" ;;
+            esac
+        fi
+        CG_ARGS=("$IR_IN" -o "$OUT_ABS" "--mode=$WASM_MODE" "--meta=$WASM_META")
+        [ -n "$EXT_ARITIES_ABS" ] && CG_ARGS+=("--ext=$EXT_ARITIES_ABS")
+        "$ROOT/runfast-big" -q "$CG_BIN" -- "${CG_ARGS[@]}"
+    fi
+else
+    SRC_FOR_CORE="${CFP_IN:-$IR_IN}"
+    if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
+        "$ROOT/runfast-big" -q "$CORE_BIN" -- "$SRC_FOR_CORE" -o "$OUT_ABS" "--target=$TARGET" "${CORE_ARGS[@]}"
+    else
+        "$ROOT/runfast-big" -q "$CORE_BIN" -- "$SRC_FOR_CORE" -o "$OUT_ABS" "--target=$TARGET"
+    fi
+fi
+
+# Step 3b: Report background .cfp warning-only typecheck diagnostics (first 5)
+if [ -n "$TC_PID" ]; then
+    wait "$TC_PID" 2>/dev/null || true
+    if [ -s "$TMPDIR/cfp_tc.out" ]; then
+        tc_count=$(grep -Ec ': (ERROR|WARNING): ' "$TMPDIR/cfp_tc.out" || true)
+        if [ "${tc_count:-0}" -gt 0 ]; then
+            echo "typecheck: $tc_count diagnostic(s) (warning only; --no-typecheck disables):" >&2
+            grep -E ': (ERROR|WARNING): ' "$TMPDIR/cfp_tc.out" | head -n 5 | sed 's/^/  /' >&2
+        fi
+    fi
+fi
+
+# Step 4: Optional execution (--run)
+if [ "$DO_RUN" = 1 ]; then
+    set +e
+    case "$TARGET" in
+        jvb|jvb-legacy|jmvm|jmvm-legacy)
+            VM_ARGS=(-q)
+            [ "$DO_STATS" = 1 ] && VM_ARGS+=(--stats)
+            VM_ARGS+=("$OUT_ABS")
+            if [ "${#PROG_ARGS[@]}" -gt 0 ]; then
+                VM_ARGS+=(-- "${PROG_ARGS[@]}")
+            fi
+            "$ROOT/runfast-big" "${VM_ARGS[@]}"
+            rc=$?
+            ;;
+        native)
+            if [ "${#PROG_ARGS[@]}" -gt 0 ]; then
+                "$OUT_ABS" "${PROG_ARGS[@]}"
+            else
+                "$OUT_ABS"
+            fi
+            rc=$?
+            ;;
+        wasm|wasm-cps|wasm-tr|wasm-cps-tr)
+            node "$ROOT/experiments/sapl2c/wasm/r2w/r2w_node.js" "$ROOT/websapl/engine/r2w" "$OUT_ABS"
+            rc=$?
+            ;;
+    esac
+    set -e
+    exit "$rc"
+fi

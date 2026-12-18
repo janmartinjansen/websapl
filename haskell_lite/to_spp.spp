@@ -1,0 +1,526 @@
+// haskell_lite/to_spp.spp -- the AST (after fixity.spp) as Sapl+ (H0, step 5;
+// docs/2026-11-04_haskell_lite_frontend_plan.md). The Prelude is in
+// hprelude.spp; hlite.sh puts it in front.
+//
+// Names: a value x becomes h_x, a constructor C becomes H_C, an operator op_
+// with a letter per character (opCode); so nothing clashes with Sapl. A
+// clause that Sapl+ can do itself (patterns, guards that fall through) stays
+// a clause. A clause with @ or ~, or with where above guards that can fall
+// through, becomes "explicit": variables as parameters, cases for the
+// patterns, and on failure a call of the rest of the clauses (a function of
+// its own, f__2, f__3, ...). A case with guards or where goes the same way,
+// with the rest of the alternatives as a lazy binding f__.
+//
+// Types are not checked here (H0): signatures and type declarations are
+// dropped. Everything that cannot be done in H0 gives an error
+// "not in Haskell lite (H0): ...".
+module ToSpp
+
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/parser.spp" as P
+
+::list = Nil | Cons !x xs
+
+toSpp m = T.bytes (tModule m Nil)
+
+// Only the translated declarations, without `start` and the name list (the
+// cell mode of hs2spp.spp: one call per notebook cell).
+toSppDecls ds = T.bytes (tTop (groupDecls ds) Nil)
+
+s str k = T.appendL (T.chars str) k
+sp k = Cons ' ' k
+nl k = Cons '\n' k
+not b = if b False True
+
+unsupported msg = error (strappend "not in Haskell lite (H0): " msg)
+
+opName (P.Op q n l c) = n
+opQ (P.Op q n l c) = q
+
+// == The choices of specialize.spp (H1b) ==========================================
+
+// specialize.spp puts a choice into the qualification field at ==, /=, show
+// and print: "#eqnum", "#hq_K" or "#F" (a show function).
+annot q = strlen q > 1 /\ eqnum (strat 0 q) '#'
+annVal q = strslice q 1 (strlen q)
+
+// "#=text": a method with the code for its type (specialize.spp, H2b).
+isRaw q = strlen q > 2 /\ eqnum (strat 1 q) '='
+rawText q = strslice q 2 (strlen q)
+isRawV v = strlen v > 1 /\ eqnum (strat 0 v) '='
+
+// The head of an application (without parentheses; the arguments follow).
+annHead n q k
+  | isRaw q = s (rawText q) k
+  | n == "show" = s "hp_showWith " (s (annVal q) k)
+  | n == "print" = s "hp_printWith " (s (annVal q) k)
+  | n == "==" = s (if (annVal q == "eqnum") "hp_eqnum" (annVal q)) k
+  | n == "/=" = if (annVal q == "eqnum") (s "hp_neqnum" k) (s "hp_not2 " (s (annVal q) k))
+  | otherwise = vName n k
+
+// == and /= with two operands.
+annBin n v fl fr k
+  | isRawV v = Cons '(' (s (strslice v 1 (strlen v)) (sp (fl (sp (fr (Cons ')' k))))))
+  | n == "==" = if (v == "eqnum") (s "(eqnum " (fl (sp (fr (Cons ')' k))))) (Cons '(' (s v (sp (fl (sp (fr (Cons ')' k)))))))
+  | n == "/=" = if (v == "eqnum") (s "(neqnum " (fl (sp (fr (Cons ')' k))))) (s "(if (" (s v (sp (fl (sp (fr (s ") False True)" k)))))))
+  | otherwise = tBinN n fl fr k
+
+// == Names ========================================================================
+
+vName n k = if (P.isSymName n) (s "op_" (opCodes (T.chars n) k)) (s (noLazyEnd (T.bytes (Cons 'h' (Cons '_' (mangle (T.chars n) Nil))))) k)
+
+// A Sapl name ending in `_lazy` is the lazy entry of another function in
+// the load format (.jvb, laadformaat/link.cfp): in a REPL or notebook
+// session `h_lazy` was then unknown. Such a name gets `_n` (30 November 2026).
+noLazyEnd str = if (strlen str >= 5 /\ strslice str (strlen str - 5) (strlen str) == "_lazy") (strappend str "_n") str
+vText n = T.bytes (vName n Nil)
+
+mangle [] k = k
+mangle (c : cs) k = if (c == 39) (s "_q" (mangle cs k)) (Cons c (mangle cs k))
+
+opCodes [] k = k
+opCodes (c : cs) k = Cons (opCode c) (opCodes cs k)
+
+opCode c
+  | c == '+' = 'p'
+  | c == '-' = 'm'
+  | c == '*' = 's'
+  | c == '/' = 'd'
+  | c == '<' = 'l'
+  | c == '>' = 'g'
+  | c == '=' = 'e'
+  | c == '!' = 'x'
+  | c == '.' = 'o'
+  | c == '$' = 'a'
+  | c == '&' = 'n'
+  | c == '|' = 'v'
+  | c == '^' = 'c'
+  | c == ':' = 'k'
+  | c == '@' = 't'
+  | c == '#' = 'h'
+  | c == '%' = 'r'
+  | c == '~' = 'w'
+  | c == '?' = 'q'
+  | c == '\\' = 'b'
+  | otherwise = 'z'
+
+// A constructor as a value.
+tCon n k
+  | n == "()" = s "HUnit" k
+  | n == "[]" = s "HP_Nil" k
+  | n == "True" = s "True" k
+  | n == "False" = s "False" k
+  | n == ":" = s "op_k" k
+  | n == "(,)" = s "(\\ t__a t__b -> (t__a, t__b))" k
+  | n == "(,,)" = s "(\\ t__a t__b t__c -> (t__a, t__b, t__c))" k
+  | otherwise = s (P.conSapl n) k
+
+// A constructor used as an operator (`a :+: b`, ``a `Pair` b``; not `:`).
+isConOp n = not (n == ":") /\ P.isConName n
+
+// The head of an operator application: a constructor or a function.
+opHead n k = if (isConOp n) (s (P.conSapl n) k) (vName n k)
+
+// == Literals =====================================================================
+
+tLit (P.LInt v l c) k = if (strlen v > 18) (unsupported "a number larger than 62 bits") (s v k)
+tLit (P.LDbl t) k = s t k
+tLit (P.LChr x) k = tChar x k
+tLit (P.LStr cs) k = tStr cs k
+tLit (P.LRat a b l c) k = T.appendL (T.ratSapl a b) k
+
+plain x = x >= 32 /\ x <= 126 /\ not (x == 39) /\ not (x == 92) /\ not (x == 34)
+
+tChar x k = if (plain x \/ x == 34) (Cons 39 (Cons x (Cons 39 k))) (s "(chr " (s (T.itoa x) (Cons ')' k)))
+
+tStr [] k = s "HP_Nil" k
+tStr cs k = if (allPlain cs) (s "(hp_unpack " (Cons 34 (T.appendL cs (Cons 34 (Cons ')' k))))) (tStrChain cs k)
+allPlain [] = True
+allPlain (c : cs) = plain c /\ allPlain cs
+tStrChain [] k = s "HP_Nil" k
+tStrChain (c : cs) k = s "(HP_Cons " (tChar c (sp (tStrChain cs (Cons ')' k))))
+
+// == Expressions ==================================================================
+
+tE (P.EVar q n l c) k = if (annot q) (Cons '(' (annHead n q (Cons ')' k))) (vName n k)
+tE (P.ECon q n l c) k = tCon n k
+tE (P.ELit x) k = tLit x k
+tE (P.EApp f a) k = tSpine f (Cons a Nil) k
+tE (P.EParen e) k = tE e k
+tE (P.ENeg (P.ELit (P.LDbl t))) k = s "(" (s t (s " * (0.0 - 1.0))" k))
+tE (P.ENeg (P.ELit (P.LRat a b l c))) k = s "(" (tLit (P.LRat a b l c) (s " * (0.0 - 1.0))" k))
+tE (P.ENeg e) k = s "(0 - " (tE e (Cons ')' k))
+tE (P.EBin o l r) k
+  | opName o == "$" = tSpine l (Cons r Nil) k
+  | annot (opQ o) = tBin o (tE l) (tE r) k
+  | (opName o == "==" \/ opName o == "/=") /\ (isLitE l \/ isLitE r) = app (if (opName o == "==") "eqnum" "neqnum") (Cons l (Cons r Nil)) k
+  | otherwise = tBin o (tE l) (tE r) k
+tE (P.ETuple es) k = Cons '(' (tCommas es (Cons ')' k))
+tE (P.EList es) k = tListE es k
+tE (P.EEnum a b c l kk) k = tEnum a b c k
+tE (P.EComp e qs) k = tComp e qs k
+tE (P.ELam ps e) k = s "(\\" (tLamPats ps (s " -> " (tE e (Cons ')' k))))
+tE (P.ELet ds e) k = tLetE ds (tE e) k
+tE (P.EIf c t e) k = s "(if " (tE c (sp (tE t (sp (tE e (Cons ')' k))))))
+tE (P.ECase e alts) k = tCase e alts k
+tE (P.EDo ss l c) k = tDo ss k
+tE (P.ESectL e o) k = Cons '(' (if (annot (opQ o)) (annHead (opName o) (opQ o) (sp (tE e (Cons ')' k)))) (opHead (opName o) (sp (tE e (Cons ')' k)))))
+tE (P.ESectR o e) k = s "(\\ v__s -> " (tBin o (s "v__s") (tE e) (Cons ')' k))
+tE (P.ETyped e t) k = tE e k
+tE (P.EOps e r) k = unsupported "an operator sequence without fixities (fixity.spp first)"
+tE e k = unsupported "@, ~ or ! in an expression"
+
+// An application f a1 ... an, with the function and all arguments at once.
+tSpine (P.EApp f a) args k = tSpine f (Cons a args) k
+tSpine (P.EParen e) args k = tSpine e args k
+tSpine (P.EVar q n l c) args k = Cons '(' (if (annot q) (annHead n q (tArgsE args (Cons ')' k))) (vName n (tArgsE args (Cons ')' k))))
+tSpine (P.ECon q n l c) args k = Cons '(' (tCon n (tArgsE args (Cons ')' k)))
+tSpine (P.ELam ps e) args k = Cons '(' (tE (P.ELam ps e) (tArgsE args (Cons ')' k)))
+tSpine (P.EBin o l r) args k = if (opName o == "$") (tSpine l (Cons r args) k)
+  (if (builtinOp (opName o)) (bindHead (P.EBin o l r) args k) (Cons '(' (opHead (opName o) (tArgsE (Cons l (Cons r args)) (Cons ')' k)))))
+tSpine h args k = bindHead h args k
+
+// A head Sapl+ cannot apply directly (let, if, case, ...): bind it first.
+bindHead h args k = s "(let a__f = " (tE h (s " in (a__f" (tArgsE args (s "))" k))))
+
+// The operators tBinN writes as a Sapl operator.
+builtinOp n = n == "+" \/ n == "-" \/ n == "*" \/ n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "=="
+  \/ n == "/=" \/ n == "quot" \/ n == "rem" \/ n == "&&" \/ n == "||" \/ n == ":" \/ n == "/"
+tArgsE [] k = k
+tArgsE (a : as) k = sp (tE a (tArgsE as k))
+
+tCommas [] k = k
+tCommas (e : []) k = tE e k
+tCommas (e : es) k = tE e (s ", " (tCommas es k))
+
+tListE [] k = s "HP_Nil" k
+tListE (e : es) k = s "(HP_Cons " (tE e (sp (tListE es (Cons ')' k))))
+
+// An operator with two operands (fl and fr are the written-out operands).
+tBin o fl fr k = if (annot (opQ o)) (annBin (opName o) (annVal (opQ o)) fl fr k) (tBinN (opName o) fl fr k)
+tBinN n fl fr k
+  | isConOp n = Cons '(' (s (P.conSapl n) (sp (fl (sp (fr (Cons ')' k))))))
+  | n == "+" \/ n == "-" \/ n == "*" \/ n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "==" = infx n fl fr k
+  | n == "/=" = infx "!=" fl fr k
+  | n == "quot" = infx "/" fl fr k
+  | n == "rem" = infx "%" fl fr k
+  | n == "&&" = s "(if " (fl (sp (fr (s " False)" k))))
+  | n == "||" = s "(if " (fl (s " True " (fr (Cons ')' k))))
+  | n == ":" = s "(HP_Cons " (fl (sp (fr (Cons ')' k))))
+  | n == "/" = infx "/" fl fr k
+  | otherwise = Cons '(' (vName n (sp (fl (sp (fr (Cons ')' k))))))
+infx op fl fr k = Cons '(' (fl (sp (s op (sp (fr (Cons ')' k))))))
+
+// A number or character: then == is a comparison of Ints (H0 knows no other
+// numbers), without Sapl+'s structural comparison.
+isLitE (P.ELit (P.LInt v l c)) = True
+isLitE (P.ELit (P.LChr x)) = True
+isLitE (P.ENeg (P.ELit (P.LInt v l c))) = True
+isLitE (P.EParen e) = isLitE e
+isLitE e = False
+
+isNone P.ENone = True
+isNone e = False
+
+tEnum a b c k = if (isNone b)
+  (if (isNone c) (app "hp_enumFrom" (Cons a Nil) k) (app "hp_enumFromTo" (Cons a (Cons c Nil)) k))
+  (if (isNone c) (app "hp_enumFromThen" (Cons a (Cons b Nil)) k) (app "hp_enumFromThenTo" (Cons a (Cons b (Cons c Nil))) k))
+app f args k = Cons '(' (s f (tArgsE args (Cons ')' k)))
+
+tLamPats [] k = k
+tLamPats (p : ps) k = sp (tPArg p (tLamPats ps k))
+
+// [e | quals]. The ordinary forms become map and filter: [e | x <- l],
+// [x | x <- l, b ...], [e | x <- l, b ...]; the rest a loop per generator
+// (c__gN) that passes the tail on, without ++.
+tComp e ((P.SBind (P.PVar n l c) xs) : qs) k = if (boolQuals qs) (tCompMF e n xs qs k) (tCompG e (Cons (P.SBind (P.PVar n l c) xs) qs) (s "HP_Nil") 1 k)
+tComp e qs k = tCompG e qs (s "HP_Nil") 1 k
+
+tCompMF e n xs [] k = s "(hp_map (\\ " (vName n (s " -> " (tE e (s ") " (tE xs (Cons ')' k))))))
+tCompMF e n xs qs k = if (isVarE n e) (tFilter n xs qs k)
+  (s "(hp_map (\\ " (vName n (s " -> " (tE e (s ") " (tFilter n xs qs (Cons ')' k)))))))
+tFilter n xs qs k = s "(hp_filter (\\ " (vName n (s " -> " (conj qs (s ") " (tE xs (Cons ')' k))))))
+
+isVarE n (P.EVar q m l c) = n == m
+isVarE n (P.EParen e) = isVarE n e
+isVarE n e = False
+
+// The general form: tl is the tail (a writer), d the depth (for unique names
+// of the loops).
+tCompG e [] tl !d k = s "(HP_Cons " (tE e (sp (tl (Cons ')' k))))
+tCompG e ((P.SExpr b) : qs) tl !d k = s "(if " (tE b (sp (tCompG e qs tl d (sp (tl (Cons ')' k))))))
+tCompG e ((P.SLet ds) : qs) tl !d k = tLetE ds (\ k2 -> tCompG e qs tl d k2) k
+tCompG e ((P.SBind p xs) : qs) tl !d k =
+  let g = strappend "c__g" (T.itoa d), y = strappend "c__y" (T.itoa d), r = strappend "c__r" (T.itoa d),
+      next = \ k2 -> Cons '(' (s g (sp (s r (Cons ')' k2)))) in
+  s "(let " (s g (s " c__ys = (case c__ys (HP_Nil -> " (tl (s ") (HP_Cons " (s y (sp (s r (s " -> " (matchP p y (\ k2 -> tCompG e qs next (d + 1) k2) next (s "))" (s " in (" (s g (sp (tE xs (s "))" k)))))))))))))))
+
+// A pattern that always matches (for a lambda).
+simplePat (P.PVar n l c) = True
+simplePat P.PWild = True
+simplePat (P.PTuple ps) = simplePats ps
+simplePat (P.PParen p) = simplePat p
+simplePat (P.PBang p) = simplePat p
+simplePat p = False
+simplePats [] = True
+simplePats (p : ps) = simplePat p /\ simplePats ps
+
+// do { ... }
+tDo [] k = unsupported "an empty do block"
+tDo ((P.SExpr e) : []) k = tE e k
+tDo ((P.SExpr e) : ss) k = s "(hp_then " (tE e (sp (tDo ss (Cons ')' k))))
+tDo ((P.SBind p e) : ss) k = if (simplePat p)
+  (s "(hp_bind " (tE e (s " (\\ " (tP p (s " -> " (tDo ss (s "))" k)))))))
+  (s "(hp_bind " (tE e (s " (\\ g__x -> " (matchP p "g__x" (tDo ss) (errE "do: pattern does not match") (s "))" k)))))
+tDo ((P.SLet ds) : ss) k = tLetE ds (tDo ss) k
+
+// == case =========================================================================
+
+// Without guards and where: a Sapl+ case; otherwise a chain with the rest of
+// the alternatives as a lazy binding f__.
+tCase e alts k = if (simpleAlts alts)
+  (s "(case " (tE e (tAlts alts (Cons ')' k))))
+  (s "(let c__ = " (tE e (s " in " (altChain alts (Cons ')' k)))))
+
+simpleAlts [] = True
+simpleAlts ((P.Alt p (P.Rhs (P.BExpr e) wh hw)) : rest) = hw == 0 /\ natPat p /\ simpleAlts rest
+simpleAlts alts = False
+
+tAlts [] k = k
+tAlts ((P.Alt p (P.Rhs (P.BExpr e) wh hw)) : rest) k = s " (" (tP p (s " -> " (tE e (Cons ')' (tAlts rest k)))))
+
+altChain [] k = errE "no matching case alternative" k
+altChain ((P.Alt p rhs) : rest) k = s "(let f__ = " (altChain rest (s " in " (matchP p "c__" (inner rhs (s "f__")) (s "f__") (Cons ')' k))))
+
+// == Patterns =====================================================================
+
+// Can Sapl+ do this pattern itself (no @, ~, ! or negative number)?
+natPat (P.PVar n l c) = True
+natPat P.PWild = True
+natPat (P.PCon q n ps) = natPats ps
+natPat (P.PLit x) = True
+natPat (P.PTuple ps) = natPats ps
+natPat (P.PList ps) = natPats ps
+natPat (P.PParen p) = natPat p
+natPat (P.PBin o l r) = (opName o == ":" \/ isConOp (opName o)) /\ natPat l /\ natPat r
+natPat p = False
+natPats [] = True
+natPats (p : ps) = natPat p /\ natPats ps
+
+// As a parameter, !x is allowed too.
+natArg (P.PBang (P.PVar n l c)) = True
+natArg p = natPat p
+natArgs [] = True
+natArgs (p : ps) = natArg p /\ natArgs ps
+
+tP (P.PVar n l c) k = vName n k
+tP P.PWild k = Cons '_' k
+tP (P.PCon q n []) k = tCon n k
+tP (P.PCon q n ps) k = Cons '(' (s (P.conSapl n) (tPArgs ps (Cons ')' k)))
+tP (P.PLit x) k = tPLit x k
+tP (P.PTuple ps) k = Cons '(' (tPCommas ps (Cons ')' k))
+tP (P.PList ps) k = tPList ps k
+tP (P.PParen p) k = tP p k
+tP (P.PBin o l r) k = if (opName o == ":") (s "(HP_Cons " (tP l (sp (tP r (Cons ')' k)))))
+  (if (isConOp (opName o)) (Cons '(' (s (P.conSapl (opName o)) (sp (tP l (sp (tP r (Cons ')' k))))))) (unsupported "an operator in a pattern"))
+tP (P.PBang p) k = tP p k
+tP p k = unsupported "this pattern (@, ~ or a negative number) in this position"
+
+tPArgs [] k = k
+tPArgs (p : ps) k = sp (tP p (tPArgs ps k))
+
+// A parameter or lambda argument: !x is allowed.
+tPArg (P.PBang (P.PVar n l c)) k = Cons '!' (vName n k)
+tPArg p k = tP p k
+
+tPCommas [] k = k
+tPCommas (p : []) k = tP p k
+tPCommas (p : ps) k = tP p (s ", " (tPCommas ps k))
+
+tPList [] k = s "HP_Nil" k
+tPList (p : ps) k = s "(HP_Cons " (tP p (sp (tPList ps (Cons ')' k))))
+
+tPLit (P.LInt v l c) k = s v k
+tPLit (P.LChr x) k = if (plain x \/ x == 34) (Cons 39 (Cons x (Cons 39 k))) (s (T.itoa x) k)
+tPLit (P.LStr cs) k = tPStr cs k
+tPLit (P.LRat a b l c) k = unsupported "Double in a pattern"
+tPStr [] k = s "HP_Nil" k
+tPStr (c : cs) k = s "(HP_Cons " (tPLit (P.LChr c) (sp (tPStr cs (Cons ')' k))))
+
+// Pattern p on the variable v (text): on success S, otherwise F (S and F are
+// writers: k -> text).
+matchP P.PWild v sF fF k = sF k
+matchP (P.PVar n l c) v sF fF k = s "(let " (vName n (s " = " (s v (s " in " (sF (Cons ')' k))))))
+matchP (P.PAs n l c q) v sF fF k = s "(let " (vName n (s " = " (s v (s " in " (matchP q v sF fF (Cons ')' k))))))
+matchP (P.PLazy q) v sF fF k = if (natPat q) (s "(let " (tP q (s " = " (s v (s " in " (sF (Cons ')' k))))))) (unsupported "@ or ~ in a lazy pattern")
+matchP (P.PBang q) v sF fF k = matchP q v sF fF k
+matchP (P.PParen q) v sF fF k = matchP q v sF fF k
+matchP p v sF fF k = if (natPat p)
+  (s "(case " (s v (s " (" (tP p (s " -> " (sF (s ") (_ -> " (fF (s "))" k)))))))))
+  (unsupported "@ or ~ deeper in a pattern")
+
+// == Right-hand sides =============================================================
+
+// The body with a fallback fF when no guard matches, with the where around it.
+inner (P.Rhs b wh hw) fF k = whereWrap wh hw (chain b fF) k
+
+whereWrap wh hw x k = if (hw == 1 /\ hasBinds wh) (tLetE wh x k) (x k)
+
+hasBinds [] = False
+hasBinds ((P.DSig ns t) : ds) = hasBinds ds
+hasBinds (d : ds) = True
+
+chain (P.BExpr e) fF k = tE e k
+chain (P.BGuards gs) fF k = gch gs fF k
+
+gch [] fF k = fF k
+gch ((qs, e) : rest) fF k = if (boolQuals qs)
+  (s "(if " (conj qs (sp (tE e (sp (gch rest fF (Cons ')' k)))))))
+  (s "(let g__ = " (gch rest fF (s " in " (quals qs (tE e) (s "g__") (Cons ')' k)))))
+
+boolQuals [] = True
+boolQuals ((P.SExpr b) : qs) = boolQuals qs
+boolQuals qs = False
+
+// Guards a, b, c as one condition.
+conj ((P.SExpr b) : []) k = tE b k
+conj ((P.SExpr b) : qs) k = s "(if " (tE b (sp (conj qs (s " False)" k))))
+
+quals [] sF fF k = sF k
+quals ((P.SExpr b) : qs) sF fF k = s "(if " (tE b (sp (quals qs sF fF (sp (fF (Cons ')' k))))))
+quals ((P.SBind p e) : qs) sF fF k = s "(let m__ = " (tE e (s " in " (matchP p "m__" (quals qs sF fF) fF (Cons ')' k))))
+quals ((P.SLet ds) : qs) sF fF k = tLetE ds (quals qs sF fF) k
+
+isExhaustive [] = False
+isExhaustive ((qs, e) : []) = alwaysTrue qs
+isExhaustive (g : gs) = isExhaustive gs
+alwaysTrue ((P.SExpr (P.EVar q n l c)) : []) = n == "otherwise"
+alwaysTrue ((P.SExpr (P.ECon q n l c)) : []) = n == "True"
+alwaysTrue qs = False
+
+// == Functions (top level and local) ===============================================
+
+// Consecutive clauses of the same name together: (name, clauses) with a
+// clause (args, rhs); a pattern binding is ("", [(p, rhs)]).
+::Item = IFun n cls | IPat p rhs | IData d | ISkip
+
+groupDecls [] = Nil
+groupDecls ((P.DClause n l c inf args rhs) : ds) = groupFun n (Cons (args, rhs) Nil) ds
+groupDecls ((P.DPatBind p rhs) : ds) = Cons (IPat p rhs) (groupDecls ds)
+groupDecls ((P.DData n vs cs dr) : ds) = Cons (IData (P.DData n vs cs dr)) (groupDecls ds)
+groupDecls (d : ds) = groupDecls ds
+
+groupFun n acc ((P.DClause n2 l c inf args rhs) : ds) = if (n == n2) (groupFun n (Cons (args, rhs) acc) ds) (Cons (IFun n (revL acc)) (groupDecls (Cons (P.DClause n2 l c inf args rhs) ds)))
+groupFun n acc ds = Cons (IFun n (revL acc)) (groupDecls ds)
+
+revL xs = revA xs Nil
+revA [] acc = acc
+revA (x : xs) acc = revA xs (Cons x acc)
+
+// top 1: top level (clauses on their own lines, Sapl+ guards, =: for a
+// value); top 0: in a let (separated by commas).
+sepT 1 k = nl k
+sepT t k = s ", " k
+
+emitFun top fname cls k = emitCls top fname cls 2 k
+
+emitCls top fname ((args, rhs) : rest) !nxt k = if (natClause top args rhs (isNil rest))
+  (natClauseE top fname args rhs (if (isNil rest) k (sepT top (emitCls top fname rest nxt k))))
+  (emitExplicit top fname args rhs rest nxt k)
+
+emitExplicit top fname args rhs rest !nxt k =
+  let fnext = strappend fname (strappend "__" (T.itoa nxt)),
+      ps = paramNames args 1 in
+  explicitE fname args ps rhs (if (isNil rest) (errorF fname) (callF fnext ps))
+    (if (isNil rest) k (sepT top (emitCls top fnext rest (nxt + 1) k)))
+
+isNil [] = True
+isNil xs = False
+
+natClause top args rhs isLast = natArgs args /\ natRhs top args rhs isLast
+
+natRhs top args (P.Rhs (P.BExpr e) wh hw) isLast = True
+natRhs top args (P.Rhs (P.BGuards gs) wh hw) isLast = (top == 1 /\ hw == 0 /\ allBoolGuards gs /\ not (isNil args)) \/ isLast \/ isExhaustive gs
+
+allBoolGuards [] = True
+allBoolGuards ((qs, e) : gs) = boolQuals qs /\ allBoolGuards gs
+
+natClauseE top fname args rhs k = s fname (tParams args (natRhsE top fname args rhs k))
+
+tParams [] k = k
+tParams (p : ps) k = sp (tPArg p (tParams ps k))
+
+natRhsE top fname args (P.Rhs (P.BGuards gs) wh 0) k = if (top == 1 /\ allBoolGuards gs /\ not (isNil args)) (guardLines gs k) (natEq top args (inner (P.Rhs (P.BGuards gs) wh 0) (errorF fname)) k)
+natRhsE top fname args rhs k = natEq top args (inner rhs (errorF fname)) k
+
+natEq top args x k = if (top == 1 /\ isNil args) (s " =: " (x k)) (s " = " (x k))
+
+guardLines [] k = k
+guardLines ((qs, e) : gs) k = s "\n  | " (conj qs (s " = " (tE e (guardLines gs k))))
+
+errorF fname k = errE (strappend "no matching clause: " fname) k
+
+// (error "msg")
+errE msg k = s "(error " (Cons 34 (s msg (Cons 34 (Cons ')' k))))
+callF fnext ps k = Cons '(' (s fnext (tNames ps (Cons ')' k)))
+tNames [] k = k
+tNames (n : ns) k = sp (s n (tNames ns k))
+
+// The names of the parameters of an explicit clause.
+paramNames [] !i = Nil
+paramNames (p : ps) !i = Cons (paramName p i) (paramNames ps (i + 1))
+paramName (P.PVar n l c) i = vText n
+paramName (P.PBang (P.PVar n l c)) i = vText n
+paramName (P.PAs n l c q) i = vText n
+paramName p i = strappend "a__" (T.itoa i)
+
+explicitE fname args ps rhs fF k = s fname (tXParams args ps (s " = " (matchArgs args ps (inner rhs fF) fF k)))
+
+tXParams [] [] k = k
+tXParams ((P.PBang (P.PVar n l c)) : as) (v : vs) k = s " !" (s v (tXParams as vs k))
+tXParams (a : as) (v : vs) k = sp (s v (tXParams as vs k))
+
+matchArgs [] [] sF fF k = sF k
+matchArgs (a : as) (v : vs) sF fF k = matchArg a v (matchArgs as vs sF fF) fF k
+matchArg (P.PVar n l c) v sF fF k = sF k
+matchArg (P.PBang (P.PVar n l c)) v sF fF k = sF k
+matchArg (P.PAs n l c q) v sF fF k = matchP q v sF fF k
+matchArg p v sF fF k = matchP p v sF fF k
+
+// let in an expression: the local declarations, then the body x.
+tLetE ds x k = if (hasBinds ds) (s "(let " (tLocals (groupDecls ds) (s " in " (x (Cons ')' k))))) (x k)
+
+tLocals [] k = k
+tLocals (it : []) k = tLocal it k
+tLocals (it : rest) k = tLocal it (s ", " (tLocals rest k))
+
+tLocal (IFun n cls) k = emitFun 0 (vText n) cls k
+tLocal (IPat p rhs) k = if (natArg p) (tPArg p (s " = " (inner rhs (errE "pattern does not match") k))) (unsupported "@ or ~ in a local pattern binding")
+tLocal (IData d) k = unsupported "data in a let"
+
+// == A module =====================================================================
+
+tModule (P.Module nm exps ds) k = let its = groupDecls ds in
+  tTop its (s "\nstart = hp_runMain h_main\n\n// hlite-names:" (topNames its (nl k)))
+
+// The names at top level (hlite.sh leaves those out of the Prelude: an own
+// definition takes precedence, as with import Prelude hiding).
+topNames [] k = k
+topNames ((IFun n cls) : rest) k = sp (vName n (topNames rest k))
+topNames (it : rest) k = topNames rest k
+
+tTop [] k = k
+tTop (it : rest) k = tTopItem it (s "\n\n" (tTop rest k))
+
+tTopItem (IFun n cls) k = emitFun 1 (vText n) cls k
+tTopItem (IPat p rhs) k = unsupported "a pattern binding at top level"
+tTopItem (IData (P.DData n vs cs dr)) k = s "::HT_" (s n (dConsSpp cs k))
+tTopItem ISkip k = k
+
+dConsSpp [] k = k
+dConsSpp (c : cs) k = s " = " (dConList c cs k)
+dConList (P.Con n ts) [] k = s (P.conSapl n) (dFields ts 1 k)
+dConList (P.Con n ts) (c : cs) k = s (P.conSapl n) (dFields ts 1 (s " | " (dConList c cs k)))
+dFields [] !i k = k
+dFields ((P.TBangT t) : ts) !i k = s " !a" (s (T.itoa i) (dFields ts (i + 1) k))
+dFields (t : ts) !i k = s " a" (s (T.itoa i) (dFields ts (i + 1) k))

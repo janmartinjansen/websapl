@@ -1,0 +1,407 @@
+// Lexical analyzer, literal-aware comment stripper, and line-continuation
+// merger for Sapl+ (Toolchain v2).
+module TcSppLex
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+::FSeg = FLitSeg !chars | FExprSeg !chars
+
+::Token = TIdent !name
+        | TNum !n
+        | TFloatStr !s
+        | TStr !s
+        | TStrList !s
+        | TOp !op
+        | TLParen
+        | TRParen
+        | TBang
+        | TEquals
+        | TArrow
+        | TComma
+        | TLambda
+        | TLArrow
+        | TPipe
+        | TLBracket
+        | TRBracket
+        | TDotDot
+        | TColonEq
+        | TUserOp !op !prio !rightAssoc
+        | TCafEq
+        | TChar !n
+        | TLBrace
+        | TRBrace
+        | TFStr !segs
+        | TPipeArrow
+
+::Lexres = Lexres !tok !rest
+
+// == Comment stripping & line continuation ===================================
+
+headOr !d Nil = d
+headOr _ (Cons c _) = c
+
+tailOr d Nil = d
+tailOr _ (Cons _ cs) = cs
+
+startsWithDoubleColon cs =
+  eqnum (headOr 32 cs) ':' /\ eqnum (headOr 32 (tailOr Nil cs)) ':'
+
+startsWithSlashSlash cs =
+  eqnum (headOr 32 cs) '/' /\ eqnum (headOr 32 (tailOr Nil cs)) '/'
+
+stripComment Nil = Nil
+stripComment (Cons c cs) = pcCh c cs
+
+pcCh !c cs
+  | startsWithSlashSlash (Cons c cs)    = Nil
+  | eqnum c 34                          = Cons c (pcStr cs)
+  | eqnum c '[' /\ eqnum (headOr 0 cs) 39 = Cons c (pcCListOpen cs)
+  | eqnum c 39                          = Cons c (pcChar cs)
+  | otherwise                           = Cons c (stripComment cs)
+
+pcStr Nil = Nil
+pcStr (Cons c cs)
+  | eqnum c 92 = Cons c (pcStrEsc cs)
+  | eqnum c 34 = Cons c (stripComment cs)
+  | otherwise  = Cons c (pcStr cs)
+
+pcStrEsc Nil = Nil
+pcStrEsc (Cons c cs) = Cons c (pcStr cs)
+
+pcCListOpen Nil = Nil
+pcCListOpen (Cons q cs) = Cons q (pcCList cs)
+
+pcCList Nil = Nil
+pcCList (Cons c cs)
+  | eqnum c 92                              = Cons c (pcCListEsc cs)
+  | eqnum c 39 /\ eqnum (headOr 0 cs) ']'   = Cons c (stripComment cs)
+  | otherwise                               = Cons c (pcCList cs)
+
+pcCListEsc Nil = Nil
+pcCListEsc (Cons c cs) = Cons c (pcCList cs)
+
+pcChar Nil = Nil
+pcChar (Cons c cs) = if (eqnum c 92) (Cons c (pcCharEsc cs)) (Cons c (stripComment cs))
+
+pcCharEsc Nil = Nil
+pcCharEsc (Cons c cs) = Cons c (stripComment cs)
+
+startsWithSpace (Cons c _) = eqnum c 32
+startsWithSpace Nil = False
+
+mergeContinuations Nil = Nil
+mergeContinuations (Cons l1 Nil) = Cons l1 Nil
+mergeContinuations (Cons l1 (Cons l2 rest)) =
+  if (startsWithSpace l2)
+    (mergeContinuations (Cons (C.append l1 (Cons 32 l2)) rest))
+    (Cons l1 (mergeContinuations (Cons l2 rest)))
+
+// == Multiline string literals (`"""..."""`) ==================================
+// Pre-pass before line splitting/comment stripping: lowers each `"""..."""`
+// block into an escaped single-line `"..."` literal, respecting `//` comments,
+// normal `"..."` strings, `['...']` char-list literals, and `'c'` char literals.
+
+startsTripleQuote cs =
+  eqnum (headOr 0 cs) 34 /\ eqnum (headOr 0 (tailOr Nil cs)) 34 /\ eqnum (headOr 0 (tailOr Nil (tailOr Nil cs))) 34
+
+expandMultilineStrings Nil = Nil
+expandMultilineStrings (Cons c cs) = mlCh c cs
+
+mlCh !c cs
+  | startsWithSlashSlash (Cons c cs)    = Cons c (mlComment cs)
+  | startsTripleQuote (Cons c cs)       = Cons 34 (mlTripleStart (tailOr Nil (tailOr Nil cs)))
+  | eqnum c 34                          = Cons c (mlStr cs)
+  | eqnum c '[' /\ eqnum (headOr 0 cs) 39 =
+    if (lbCharLitThenSep (tailOr Nil cs))
+      (Cons c (expandMultilineStrings cs))
+      (Cons c (Cons 39 (mlCList (tailOr Nil cs))))
+  | eqnum c 39                          = Cons c (mlChar cs)
+  | otherwise                           = Cons c (expandMultilineStrings cs)
+
+mlComment Nil = Nil
+mlComment (Cons c cs) =
+  if (eqnum c 10) (Cons c (expandMultilineStrings cs)) (Cons c (mlComment cs))
+
+mlStr Nil = Nil
+mlStr (Cons c cs)
+  | eqnum c 92 = Cons c (mlStrEsc cs)
+  | eqnum c 34 = Cons c (expandMultilineStrings cs)
+  | eqnum c 10 = Cons c (expandMultilineStrings cs)
+  | otherwise  = Cons c (mlStr cs)
+
+mlStrEsc Nil = Nil
+mlStrEsc (Cons c cs) = Cons c (mlStr cs)
+
+mlCList Nil = Nil
+mlCList (Cons c cs)
+  | eqnum c 92                            = Cons c (mlCListEsc cs)
+  | eqnum c 39 /\ eqnum (headOr 0 cs) ']' = Cons c (expandMultilineStrings cs)
+  | otherwise                             = Cons c (mlCList cs)
+
+mlCListEsc Nil = Nil
+mlCListEsc (Cons c cs) = Cons c (mlCList cs)
+
+mlChar Nil = Nil
+mlChar (Cons c cs)
+  | eqnum c 92 = Cons c (mlCharEsc cs)
+  | otherwise  = Cons c (mlCharClose cs)
+
+mlCharEsc Nil = Nil
+mlCharEsc (Cons c cs) = Cons c (mlCharClose cs)
+
+mlCharClose Nil = Nil
+mlCharClose (Cons c cs) =
+  if (eqnum c 39) (Cons c (expandMultilineStrings cs)) (expandMultilineStrings (Cons c cs))
+
+mlTripleStart (Cons c cs)
+  | eqnum c 10 = mlTriple cs
+  | eqnum c 13 /\ eqnum (headOr 0 cs) 10 = mlTriple (tailOr Nil cs)
+mlTripleStart cs = mlTriple cs
+
+mlTriple Nil = error "tokenize: missing closing \"\"\" in multiline string literal\n"
+mlTriple cs
+  | startsTripleQuote cs = Cons 34 (expandMultilineStrings (C.drop 3 cs))
+mlTriple (Cons c cs)
+  | eqnum c 34 = Cons 92 (Cons 34 (mlTriple cs))
+  | eqnum c 92 = Cons 92 (Cons 92 (mlTriple cs))
+  | eqnum c 10 = Cons 92 (Cons 'n' (mlTriple cs))
+  | eqnum c 9  = Cons 92 (Cons 't' (mlTriple cs))
+  | eqnum c 13 /\ eqnum (headOr 0 cs) 10 = Cons 92 (Cons 'n' (mlTriple (tailOr Nil cs)))
+  | eqnum c 13 = Cons 92 (Cons 'r' (mlTriple cs))
+  | otherwise  = Cons c (mlTriple cs)
+
+// == Identifier & numeric scanners ===========================================
+
+// 2^61 - 1 split to avoid >32-bit integer literals in Sapl+ source.
+numLimit =: 230584300 * 1000000000 + 921369395
+
+readIdentAcc acc Nil = Lexres (TIdent (C.reverse acc)) Nil
+readIdentAcc acc (Cons c cs) =
+  if (T.isIdentChar c)
+    (readIdentAcc (Cons c acc) cs)
+    (Lexres (TIdent (C.reverse acc)) (Cons c cs))
+
+// Qualified identifier `Alias.name` iff Alias begins uppercase, dot follows,
+// and dot is immediately followed by an identifier-start character.
+readQualIdent !c1 cs =
+  let !(Lexres tok rest) = readIdentAcc (Cons c1 Nil) cs,
+      base = case tok (TIdent n -> n) in
+  if (T.isUpper c1)
+    (case rest
+      (Cons dot (Cons c2 rest2) ->
+        if (eqnum dot '.' /\ T.isIdentStart c2)
+          (let !(Lexres tok2 rest3) = readIdentAcc (Cons c2 Nil) rest2,
+               sub = case tok2 (TIdent s -> s) in
+           Lexres (TIdent (C.append base (Cons '.' sub))) rest3)
+          (Lexres tok rest))
+      (_ -> Lexres tok rest))
+    (Lexres tok rest)
+
+readNumAcc !acc rev (Cons c cs) =
+  if (T.isDigit c)
+    (let !d = c - '0' in
+     if ((acc < numLimit) \/ (eqnum acc numLimit /\ d <= 1))
+       (readNumAcc (acc * 10 + d) (Cons c rev) cs)
+       (error "tokenize: integer literal exceeds 62 bits\n"))
+    (if (eqnum c '.' /\ T.isDigit (headOr 0 cs))
+      (readFloatFrac (Cons '.' rev) cs)
+      (Lexres (TNum acc) (Cons c cs)))
+readNumAcc !acc _ Nil = Lexres (TNum acc) Nil
+
+readFloatFrac rev (Cons c cs) =
+  if (T.isDigit c)
+    (readFloatFrac (Cons c rev) cs)
+    (Lexres (TFloatStr (C.reverse rev)) (Cons c cs))
+readFloatFrac rev Nil = Lexres (TFloatStr (C.reverse rev)) Nil
+
+// == Character, string, char-list, and f-string scanners =====================
+
+decodeEscape !c
+  | eqnum c 'n' = 10
+  | eqnum c 'r' = 13
+  | eqnum c 't' = 9
+  | eqnum c 92  = 92
+  | eqnum c 39  = 39
+  | eqnum c 34  = 34
+  | otherwise   = error "tokenize: unknown escape sequence\n"
+
+readCharLit Nil = error "tokenize: unterminated char literal\n"
+readCharLit (Cons c cs)
+  | eqnum c 92 =
+    case cs
+      (Nil -> error "tokenize: unexpected EOF in char literal escape\n")
+      (Cons e rest -> expectCloseQuote (decodeEscape e) rest)
+  | eqnum c 39 = error "tokenize: empty char literal\n"
+  | otherwise  = expectCloseQuote c cs
+
+expectCloseQuote !ch (Cons q rest) =
+  if (eqnum q 39) (Lexres (TChar ch) rest) (error "tokenize: missing closing ' on char literal\n")
+expectCloseQuote _ Nil = error "tokenize: missing closing ' on char literal\n"
+
+readStringLit cs = readStringLitAcc Nil cs
+readStringLitAcc _ Nil = error "tokenize: missing closing \" in string literal\n"
+readStringLitAcc acc (Cons c cs)
+  | eqnum c 34 = Lexres (TStr (C.reverse acc)) cs
+  | eqnum c 92 =
+    case cs
+      (Nil -> error "tokenize: unexpected EOF in string escape\n")
+      (Cons e rest -> readStringLitAcc (Cons (decodeEscape e) acc) rest)
+  | otherwise = readStringLitAcc (Cons c acc) cs
+
+readStrListLit cs = readStrListAcc Nil cs
+readStrListAcc _ Nil = error "tokenize: missing '] in char-list literal\n"
+readStrListAcc acc (Cons c cs)
+  | eqnum c 39 =
+    case cs
+      (Cons r rest ->
+        if (eqnum r ']')
+          (Lexres (TStrList (C.reverse acc)) rest)
+          (readStrListAcc (Cons 39 acc) cs))
+      (Nil -> error "tokenize: missing ] after ' in char-list literal\n")
+  | otherwise = readStrListAcc (Cons c acc) cs
+
+// Lookahead for `['c' ...]` disambiguation: True if `'...` is a char literal
+// followed by optional spaces/tabs and one of `,`, `]`, `|`, `..`.
+lbCharLitThenSep (Cons c rest)
+  | eqnum c 92 =
+    case rest
+      (Nil -> False)
+      (Cons _ rest2 -> lbCharLitClose rest2)
+  | eqnum c 39 = False
+  | otherwise  = lbCharLitClose rest
+lbCharLitThenSep Nil = False
+
+lbCharLitClose (Cons q rest) =
+  if (eqnum q 39) (lbListSep (lbDropSp rest)) False
+lbCharLitClose Nil = False
+
+lbDropSp (Cons c cs) =
+  if (eqnum c 32 \/ eqnum c 9) (lbDropSp cs) (Cons c cs)
+lbDropSp Nil = Nil
+
+lbListSep (Cons c rest) =
+  if (eqnum c ',' \/ eqnum c ']' \/ eqnum c '|')
+    True
+    (if (eqnum c '.') (eqnum (headOr 0 rest) '.') False)
+lbListSep Nil = False
+
+// F-strings: `f"..."` (raw brace-matched expressions inside `{...}`).
+consLitIfNonEmpty Nil segs = segs
+consLitIfNonEmpty litRev segs = Cons (FLitSeg (C.reverse litRev)) segs
+
+readFStrExpr acc !depth Nil = error "tokenize: missing } in f-string\n"
+readFStrExpr acc !depth (Cons c cs)
+  | eqnum c '}' =
+    if (eqnum depth 0)
+      (C.reverse acc, cs)
+      (readFStrExpr (Cons c acc) (depth - 1) cs)
+  | eqnum c '{' = readFStrExpr (Cons c acc) (depth + 1) cs
+  | otherwise   = readFStrExpr (Cons c acc) depth cs
+
+readFStr cs = readFStrAcc Nil Nil cs
+readFStrAcc _ _ Nil = error "tokenize: missing closing \" in f-string\n"
+readFStrAcc segs lit (Cons c cs)
+  | eqnum c 34 = Lexres (TFStr (C.reverse (consLitIfNonEmpty lit segs))) cs
+  | eqnum c 92 =
+    case cs
+      (Nil -> error "tokenize: unexpected EOF in f-string escape\n")
+      (Cons e rest -> readFStrAcc segs (Cons (decodeEscape e) lit) rest)
+  | eqnum c '{' =
+    case cs
+      (Nil -> error "tokenize: unexpected EOF after { in f-string\n")
+      (Cons c2 rest ->
+        if (eqnum c2 '{')
+          (readFStrAcc segs (Cons '{' lit) rest)
+          (let !(ebody, after) = readFStrExpr Nil 0 cs in
+           readFStrAcc (Cons (FExprSeg ebody) (consLitIfNonEmpty lit segs)) Nil after))
+  | eqnum c '}' =
+    case cs
+      (Cons c2 rest ->
+        if (eqnum c2 '}')
+          (readFStrAcc segs (Cons '}' lit) rest)
+          (error "tokenize: unmatched } in f-string (use }} for a literal brace)\n"))
+      (Nil -> error "tokenize: unmatched } in f-string (use }} for a literal brace)\n")
+  | otherwise = readFStrAcc segs (Cons c lit) cs
+
+// == Operator scanner ========================================================
+
+isUserOpChar !c =
+  eqnum c '+' \/ eqnum c '-' \/ eqnum c '*' \/ eqnum c '/' \/ eqnum c '%' \/
+  eqnum c '<' \/ eqnum c '>' \/ eqnum c '&' \/ eqnum c '~' \/ eqnum c '^' \/ eqnum c '$'
+
+isTwoCharOp !a !b =
+  (eqnum a '=' /\ eqnum b '=') \/ (eqnum a '!' /\ eqnum b '=') \/
+  (eqnum a '<' /\ eqnum b '=') \/ (eqnum a '>' /\ eqnum b '=') \/
+  (eqnum a '/' /\ eqnum b 92)  \/ (eqnum a 92  /\ eqnum b '/')
+
+readUserOpRun acc (Cons c cs) =
+  if (isUserOpChar c) (readUserOpRun (Cons c acc) cs) (Lexres (TOp (C.reverse acc)) (Cons c cs))
+readUserOpRun acc Nil = Lexres (TOp (C.reverse acc)) Nil
+
+readOp1 !c rest
+  | eqnum c '=' = Lexres TEquals rest
+  | eqnum c '!' = Lexres TBang rest
+  | otherwise   = Lexres (TOp (Cons c Nil)) rest
+
+readOp2 !c1 !c2 rest
+  | eqnum c1 '<' /\ eqnum c2 '#' /\ eqnum (headOr 0 rest) '>' = Lexres (TOp ['<#>']) (tailOr Nil rest)
+  | eqnum c1 '-' /\ eqnum c2 '>' = Lexres TArrow rest
+  | eqnum c1 '<' /\ eqnum c2 '-' = Lexres TLArrow rest
+  | eqnum c1 ':' /\ eqnum c2 '=' = Lexres TColonEq rest
+  | eqnum c1 '=' /\ eqnum c2 ':' = Lexres TCafEq rest
+  | isTwoCharOp c1 c2            = Lexres (TOp (Cons c1 (Cons c2 Nil))) rest
+  | isUserOpChar c1 /\ isUserOpChar c2 = readUserOpRun (Cons c2 (Cons c1 Nil)) rest
+  | otherwise                    = readOp1 c1 (Cons c2 rest)
+
+// == Main tokenizer ==========================================================
+
+skipSpaces (Cons c cs) = if (T.isSpace c) (skipSpaces cs) (Cons c cs)
+skipSpaces Nil = Nil
+
+tokenize cs = tokLoop (skipSpaces (stripComment cs))
+
+tokLoop cs = tokStep (skipSpaces cs)
+
+tokStep Nil = Nil
+tokStep (Cons c cs)
+  | eqnum c '(' = Cons TLParen (tokLoop cs)
+  | eqnum c ')' = Cons TRParen (tokLoop cs)
+  | eqnum c ',' = Cons TComma (tokLoop cs)
+  | eqnum c ']' = Cons TRBracket (tokLoop cs)
+  | eqnum c '{' = Cons TLBrace (tokLoop cs)
+  | eqnum c '}' = Cons TRBrace (tokLoop cs)
+  | eqnum c '|' =
+    if (eqnum (headOr 0 cs) '>')
+      (Cons TPipeArrow (tokLoop (tailOr Nil cs)))
+      (Cons TPipe (tokLoop cs))
+  | eqnum c 92 =
+    if (eqnum (headOr 0 cs) '/')
+      (Cons (TOp A.backslashSlash) (tokLoop (tailOr Nil cs)))
+      (Cons TLambda (tokLoop cs))
+  | eqnum c '.' =
+    if (eqnum (headOr 0 cs) '.')
+      (Cons TDotDot (tokLoop (tailOr Nil cs)))
+      (error "tokenize: unexpected '.'\n")
+  | eqnum c 34 = tokCont (readStringLit cs)
+  | eqnum c 39 = tokCont (readCharLit cs)
+  | eqnum c '[' =
+    if (eqnum (headOr 0 cs) 39)
+      (if (lbCharLitThenSep (tailOr Nil cs))
+        (Cons TLBracket (tokLoop cs))
+        (tokCont (readStrListLit (tailOr Nil cs))))
+      (Cons TLBracket (tokLoop cs))
+  | eqnum c 'f' /\ eqnum (headOr 0 cs) 34 = tokCont (readFStr (tailOr Nil cs))
+  | T.isIdentStart c = tokCont (readQualIdent c cs)
+  | T.isDigit c      = tokCont (readNumAcc (c - '0') (Cons c Nil) cs)
+  | otherwise        =
+    case cs
+      (Cons c2 rest -> tokCont (readOp2 c c2 rest))
+      (Nil          -> tokCont (readOp1 c Nil))
+
+tokCont (Lexres tok rest) = Cons tok (tokLoop rest)

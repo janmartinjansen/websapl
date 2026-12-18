@@ -1,0 +1,178 @@
+// Binary Retag writer (RTB1 and RTB2) for Toolchain v2.
+// Produces bytes identical to experiments/sapl2c/wasm/r2w/rtb.py for RTB1,
+// plus optional RTB2 trailing sections (external arities & kind hints).
+// 32-bit literal safe.
+module TcRtbWrite
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+// Pool state: map (CharsMap: [Int] -> Int), reversed list of [Int], next index.
+::WPool = WPool !map !rev !nextId
+
+// Writer state: WPool + reversed output byte list.
+::WSt = WSt !pool !revBytes
+
+emptyPool = WPool C.cmEmpty Nil 0
+
+intern cs (WPool m rev n) =
+  case (C.cmGet cs m)
+    (C.Some idx -> (idx, WPool m rev n))
+    (C.None -> (n, WPool (C.cmPut cs n m) (Cons cs rev) (n + 1)))
+
+emitByte !b (WSt p bs) = WSt p (Cons b bs)
+
+emitU !v (WSt p bs) = WSt p (T.uLeb128Rev v bs)
+
+emitS !v (WSt p bs) = WSt p (T.sLeb128Rev v bs)
+
+emitIntern cs (WSt p bs) =
+  let !(idx, p2) = intern cs p in
+  WSt p2 (T.uLeb128Rev idx bs)
+
+// == ADTs ====================================================================
+
+writeAdts adts st =
+  let st1 = emitU (C.length adts) st in
+  writeAdtList adts st1
+
+writeAdtList Nil st = st
+writeAdtList (Cons (A.Adt tname cons) rest) st =
+  let st1 = emitIntern tname st,
+      st2 = emitU (C.length cons) st1,
+      st3 = writeConList cons st2 in
+  writeAdtList rest st3
+
+writeConList Nil st = st
+writeConList (Cons (A.AdtCon cname stricts) rest) st =
+  let st1 = emitIntern cname st,
+      st2 = emitU (C.length stricts) st1,
+      st3 = writeStricts stricts st2 in
+  writeConList rest st3
+
+writeStricts Nil st = st
+writeStricts (Cons s rest) st = writeStricts rest (emitByte (if s 1 0) st)
+
+// == Functions ===============================================================
+
+writeFuncs cafSet fs st =
+  let st1 = emitU (C.length fs) st in
+  writeFuncList cafSet fs st1
+
+writeFuncList cafSet Nil st = st
+writeFuncList cafSet (Cons (A.Func fname params body) rest) st =
+  let st1 = emitIntern fname st,
+      !isCaf = if (C.cmHas fname cafSet) 1 0,
+      st2 = emitByte isCaf st1,
+      st3 = emitU (C.length params) st2,
+      st4 = writeParams params st3,
+      st5 = writeExpr body st4 in
+  writeFuncList cafSet rest st5
+
+writeParams Nil st = st
+writeParams (Cons (A.Param pname strict) rest) st =
+  let st1 = emitIntern pname st,
+      st2 = emitByte (if strict 1 0) st1 in
+  writeParams rest st2
+
+// == Expressions (tags 0..16) ================================================
+
+writeExpr (A.ENum v) st = emitS v (emitByte 0 st)
+writeExpr (A.EFloat s) st = emitIntern s (emitByte 1 st)
+writeExpr (A.EStr s) st = emitIntern s (emitByte 2 st)
+writeExpr (A.EVar v) st = emitIntern (A.unescapeHead v) (emitByte 3 st)
+writeExpr (A.EIf c t e) st = writeExpr e (writeExpr t (writeExpr c (emitByte 4 st)))
+writeExpr (A.EApp nm args) st = writeCall 5 (A.unescapeHead nm) args st
+writeExpr (A.EPrim op args) st = writeCall 6 op args st
+writeExpr (A.ECt nm args) st = writeCall 7 nm args st
+writeExpr (A.ECase sc brs) st = writeBranches brs (emitU (C.length brs) (writeExpr sc (emitByte 8 st)))
+writeExpr (A.ELet bs body) st = writeExpr body (writeBinds bs (emitU (C.length bs) (emitByte 9 st)))
+writeExpr A.ENoMatch st = emitByte 10 st
+writeExpr (A.ELazy inn) st = writeExpr inn (emitByte 11 st)
+writeExpr (A.EThunk inn) st = writeExpr inn (emitByte 12 st)
+writeExpr (A.EClosure inn) st = writeExpr inn (emitByte 13 st)
+writeExpr (A.EEval inn) st = writeExpr inn (emitByte 14 st)
+writeExpr (A.ETry b h) st = writeExpr h (writeExpr b (emitByte 15 st))
+writeExpr (A.EThrow nr pl) st = writeExpr pl (writeExpr nr (emitByte 16 st))
+writeExpr (A.ESeq a b) st = writeCall 6 ['<#>'] (Cons a (Cons b Nil)) st
+
+writeCall !tag nm args st =
+  let st1 = emitU (C.length args) (emitIntern nm (emitByte tag st)) in
+  writeExprList args st1
+
+writeExprList Nil st = st
+writeExprList (Cons e es) st = writeExprList es (writeExpr e st)
+
+writeBranches Nil st = st
+writeBranches (Cons (A.CaseBranch con vs body) rest) st =
+  let st1 = emitU (C.length vs) (emitIntern con st),
+      st2 = writeNames vs st1,
+      st3 = writeExpr body st2 in
+  writeBranches rest st3
+
+writeNames Nil st = st
+writeNames (Cons v vs) st = writeNames vs (emitIntern v st)
+
+writeBinds Nil st = st
+writeBinds (Cons (A.LetBind nm strict rhs) rest) st =
+  let st1 = emitByte (if strict 1 0) (emitIntern nm st),
+      st2 = writeExpr rhs st1 in
+  writeBinds rest st2
+
+// == Optional RTB2 trailing sections =========================================
+
+writeExtArities eas st =
+  let st1 = emitU (C.length eas) st in
+  writeExtLoop eas st1
+
+writeExtLoop Nil st = st
+writeExtLoop (Cons (nm, ar) rest) st = writeExtLoop rest (emitU ar (emitIntern nm st))
+
+writeKindHints khs st =
+  let st1 = emitU (C.length khs) st in
+  writeKindLoop khs st1
+
+writeKindLoop Nil st = st
+writeKindLoop (Cons (nm, kh) rest) st = writeKindLoop rest (emitByte (encodeHint kh) (emitIntern nm st))
+
+encodeHint A.KhInt = 1
+encodeHint A.KhFloat = 2
+encodeHint A.KhNonPtr = 3
+encodeHint A.KhUnknown = 0
+
+// == Header & Pool assembly ==================================================
+
+emitPoolEntries Nil bs = bs
+emitPoolEntries (Cons s rest) bs =
+  let !bs1 = T.uLeb128Rev (C.length s) bs,
+      !bs2 = pushRevChars s bs1 in
+  emitPoolEntries rest bs2
+
+pushRevChars Nil bs = bs
+pushRevChars (Cons c cs) bs = pushRevChars cs (Cons c bs)
+
+fillRevBytes Nil !i !buf = buf
+fillRevBytes (Cons b bs) !i !buf = fillRevBytes bs (i - 1) (update b i buf)
+
+// Encode RetagProg to packed RTB bytes (RTB1 if no RTB2 sections, else RTB2).
+encodeRtb (A.RetagProg fs adts cafs eas khs) =
+  let cafSet = C.cmSetAll cafs C.cmEmpty,
+      !hasRtb2 = if (C.isNil eas) (if (C.isNil khs) False True) True,
+      !ver = if hasRtb2 2 1,
+      st0 = WSt emptyPool Nil,
+      st1 = writeAdts adts st0,
+      st2 = writeFuncs cafSet fs st1,
+      st3 = if hasRtb2 (writeKindHints khs (writeExtArities eas st2)) st2 in
+  case st3
+    (WSt (WPool _ poolRev nPool) revBody ->
+      let !hdr0 = Cons 0 (Cons ver (Cons 49 (Cons 66 (Cons 84 (Cons 82 Nil))))),
+          !hdr1 = T.uLeb128Rev nPool hdr0,
+          !revHdr = emitPoolEntries (C.reverse poolRev) hdr1,
+          !nHdr = C.length revHdr,
+          !nBody = C.length revBody,
+          !total = nHdr + nBody,
+          !buf1 = fillRevBytes revBody (total - 1) (strcreate total) in
+      fillRevBytes revHdr (nHdr - 1) buf1)

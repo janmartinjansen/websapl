@@ -1,0 +1,48 @@
+// r2w compiler tool: the Toolchain v2 Wasm code generator for an incremental
+// module (codegen modes mt-mod and mt-mod-tr; the file names keep the legacy
+// suffixes: .mk.wasm is the CPS form, .mt.wasm the trampoline form for
+// Safari). Argument "retagIn\nwasmOut\njsonOut[\nextDefs]"; extDefs gives the
+// arities of the external names. The same steps as runWasm in
+// toolchain/backend/codegen.spp (which cannot be imported: its main reads sysArg).
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/rtb_read.spp" as RtbR
+import "toolchain/ir/retag_text.spp" as Txt
+import "toolchain/backend/low_ir.spp" as L
+import "toolchain/backend/emit_wasm.spp" as EmitW
+import "experiments/sapl2c/wasm/r2w/tools/tool_args.spp" as A
+
+::list = Nil | Cons !x xs
+
+// The runtime bridge for the ['...'] char-list literals of the v2 modules.
+str2list s = T.strToChars s
+
+sapl2cGo !arg =
+  let fs = A.fields arg,
+      outPath = A.field 1 fs in
+  if (T.strEndsWith ".mk.wasm" outPath)
+    (runWasmMod False (A.field 0 fs) outPath (A.field 2 fs) (A.field 3 fs))
+    (if (T.strEndsWith ".mt.wasm" outPath)
+      (runWasmMod True (A.field 0 fs) outPath (A.field 2 fs) (A.field 3 fs))
+      (error "sapl2c: the output must end in .mk.wasm or .mt.wasm\n"))
+
+runWasmMod !tr inPath outPath metaPath extPath =
+  let !raw = readFile inPath,
+      rprog = if (RtbR.isRtb raw) (RtbR.parseRtb raw) (Txt.parseRetagText raw),
+      lp = L.compileProgram True (extArities extPath) rprog,
+      wout = EmitW.emitWasm True True tr lp,
+      !bytes = EmitW.woBytes wout,
+      !meta = EmitW.woMeta wout in
+  writeFile outPath bytes <#> writeFile metaPath meta <#> 0
+
+// "name arity ..." per line (a defs file); "" or an empty file gives none.
+extArities path =
+  if (eqnum (strlen path) 0) C.cmEmpty (extLines (T.charsSplit 10 (T.strToChars (readFile path))) C.cmEmpty)
+
+extLines Nil m = m
+extLines (Cons line rest) m =
+  case (C.filter (\w -> C.length w > 0) (T.charsSplit 32 line))
+    (Cons nm (Cons ar _) -> extLines rest (C.cmPut nm (T.parseIntChars ar) m))
+    (_ -> extLines rest m)
+
+r2wSapl2cRun !arg = try (sapl2cGo arg) A.failed

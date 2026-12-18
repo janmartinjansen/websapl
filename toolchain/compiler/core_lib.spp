@@ -1,0 +1,260 @@
+// Shared Core Compiler Library for Toolchain v2 (no sysArg dependency so
+// core_boot.spp can be cold-bootstrapped via legacy preprocess/driver.jmvm).
+module TcCoreLib
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/ir/rtb_read.spp" as RR
+import "toolchain/ir/rtb_write.spp" as RW
+import "toolchain/ir/retag_text.spp" as RT
+import "toolchain/ir/retag_opt.spp" as RO
+import "toolchain/compiler/vm_ir.spp" as VI
+import "toolchain/compiler/vm_codegen.spp" as VC
+import "toolchain/compiler/vm_jvb.spp" as VJ
+import "toolchain/compiler/vm_text.spp" as VT
+import "toolchain/compiler/core_parse.spp" as CP
+import "toolchain/compiler/core_passes.spp" as PS
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+// == CLI flag parsing ========================================================
+
+::CliOpts = CliOpts !doOpt !optCfg !doStrict !entryCode !hintsPath
+
+// entryCode: 0=auto, 1=start, 2=main, 3=legacy
+defaultCliOpts targetStr =
+  let !ec = if (T.strEq targetStr "jvb-legacy" \/ T.strEq targetStr "jmvm-legacy") 3 0 in
+  CliOpts False RO.defaultOptConfig True ec Nil
+
+splitFlagTokens cs =
+  C.filter (\w -> boolNot (C.isNil w))
+    (C.concatMap (\w -> T.charsSplit ',' w) (T.charsSplit ' ' cs))
+
+parseFlags flagsStr targetStr =
+  C.foldl applyFlag (defaultCliOpts targetStr) (splitFlagTokens (T.strToChars flagsStr))
+
+applyFlag (CliOpts dOp cfg dSt ec hp) tok
+  | T.charsEq tok ['opt']          = CliOpts True RO.defaultOptConfig dSt ec hp
+  | T.charsEq tok ['opt-all']      = CliOpts True RO.allOptConfig dSt ec hp
+  | T.charsEq tok ['no-strict']    = CliOpts dOp cfg False ec hp
+  | T.charsEq tok ['nostrict']     = CliOpts dOp cfg False ec hp
+  | T.charsEq tok ['entry=auto']   = CliOpts dOp cfg dSt 0 hp
+  | T.charsEq tok ['entry=start']  = CliOpts dOp cfg dSt 1 hp
+  | T.charsEq tok ['entry=main']   = CliOpts dOp cfg dSt 2 hp
+  | T.charsEq tok ['entry=legacy'] = CliOpts dOp cfg dSt 3 hp
+  | T.charsStartsWith ['hints='] tok = CliOpts dOp cfg dSt ec (C.drop 6 tok)
+  | otherwise = CliOpts dOp cfg dSt ec hp
+
+toEntryMode !ec
+  | eqnum ec 1 = VI.EntryStart
+  | eqnum ec 2 = VI.EntryMain
+  | eqnum ec 3 = VI.EntryLegacy
+  | otherwise  = VI.EntryAuto
+
+// == RTB2 kind hints loader ==================================================
+
+decodeKind 1 = R.KhInt
+decodeKind 2 = R.KhFloat
+decodeKind 3 = R.KhNonPtr
+decodeKind _ = R.KhUnknown
+
+splitCrLines cs = splitCrAcc Nil Nil cs
+splitCrAcc lineRev linesRev Nil =
+  C.reverse (if (C.isNil lineRev) linesRev (Cons (C.reverse lineRev) linesRev))
+splitCrAcc lineRev linesRev (Cons c rest) =
+  if (eqnum c 13)
+    (splitCrAcc lineRev linesRev rest)
+    (if (eqnum c 10)
+      (splitCrAcc Nil (Cons (C.reverse lineRev) linesRev) rest)
+      (splitCrAcc (Cons c lineRev) linesRev rest))
+
+loadKindHints Nil = Nil
+loadKindHints pathCs =
+  let txt = T.strToChars (readFile (T.charsToStr pathCs)),
+      ls = splitCrLines txt in
+  parseHintLines ls
+
+parseHintLines Nil = Nil
+parseHintLines (Cons l rest) =
+  let ws = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.charsTrim l)) in
+  case ws
+    (Cons fn (Cons kw _) -> Cons (fn, decodeKind (T.parseIntChars kw)) (parseHintLines rest))
+    (_ -> parseHintLines rest)
+
+attachHints Nil prog = prog
+attachHints pathCs (R.RetagProg fs adts cafs eas oldKhs) =
+  let extra = loadKindHints pathCs in
+  R.RetagProg fs adts cafs eas (if (C.isNil extra) oldKhs extra)
+
+// == Compilation driver ======================================================
+
+splitSpaceWords lineStr =
+  C.map T.charsToStr (C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.charsTrim (T.strToChars lineStr))))
+
+isPreRetagInput pathStr =
+  T.strEndsWith ".rtb" pathStr \/ T.strEndsWith ".retag.txt" pathStr \/ T.strEndsWith ".retag" pathStr
+
+loadPreRetag pathStr =
+  let content = readFile pathStr in
+  if (T.strEndsWith ".rtb" pathStr \/ RR.isRtb content)
+    (RR.parseRtb content)
+    (RT.parseRetagText content)
+
+maybeOpt !doOpt cfg prog = if doOpt (RO.optimizeRetag cfg prog) prog
+
+emitWholeProgram targetStr outPath !ec retagProg =
+  let vmProg = VC.compileToVm (toEntryMode ec) retagProg in
+  if (T.strEq targetStr "jvb" \/ T.strEq targetStr "jvb-legacy")
+    (VJ.writeJvbFile outPath vmProg)
+    (writeFile outPath (VT.emitJmvmText vmProg))
+
+runPreRetag inPath outPath targetStr flagsStr (CliOpts doOpt cfg _ ec hintsPath) =
+  let prog0 = if (isLinkInput inPath) (loadLinked inPath flagsStr) (loadPreRetag inPath),
+      prog1 = maybeOpt doOpt cfg prog0,
+      prog2 = attachHints hintsPath prog1 in
+  if (T.strEq targetStr "rtb")
+    (writeFile outPath (RW.encodeRtb prog2))
+    (if (T.strEq targetStr "retag")
+      (writeFile outPath (RT.dumpRetagProg prog2))
+      (if (T.strEq targetStr "jvb" \/ T.strEq targetStr "jvb-legacy" \/
+           T.strEq targetStr "jmvm" \/ T.strEq targetStr "jmvm-legacy")
+        (emitWholeProgram targetStr outPath ec prog2)
+        (error "core: unsupported target for .rtb/.retag input\n")))
+
+// == Linking several Retag texts (replaces sapl_compiler/retaglink) =========
+// Input: two or more Retag text files, space-separated, in link order. The
+// texts are parsed as one, so a bare name from another file resolves; then
+// duplicates are merged with retaglink's rules, the program is pruned to
+// what the root (flag `link=<name>`, default `start`) reaches (plus the
+// show_/render_ hooks), and emitted to any Retag-input target.
+//  - functions: a helper the frontend or core makes per unit (`__deepEq*`,
+//    `__deepNeq`, `__range*`, `__zip2`, `__fstrShow`, `__ap*`) and a
+//    textually identical definition keep the first; different definitions
+//    under one name are an error;
+//  - ADTs: identical declarations once, a different one is an error;
+//  - CAFs: the reachable ones, each once.
+
+isLinkInput pathStr = boolNot (C.isNil (C.drop 1 (splitSpaceWords pathStr)))
+
+linkRoot flagsStr =
+  C.foldl (\acc w -> if (T.charsStartsWith ['link='] w) (C.drop 5 w) acc) ['start']
+    (splitFlagTokens (T.strToChars flagsStr))
+
+linkSharedPrefixes = Cons ['__deepEq'] (Cons ['__deepNeq'] (Cons ['__range'] (Cons ['__zip2'] (Cons ['__fstrShow'] (Cons ['__ap'] Nil)))))
+
+isLinkShared n = C.any (\p -> T.charsStartsWith p n) linkSharedPrefixes
+
+linkFuncText f = RT.dumpRetagProg (R.RetagProg (Cons f Nil) Nil Nil Nil Nil)
+linkAdtText a = RT.dumpRetagProg (R.RetagProg Nil (Cons a Nil) Nil Nil Nil)
+
+// (kept in order, names defined differently more than once)
+linkDedupe nameOf textOf shared xs = linkDedupeAcc nameOf textOf shared C.cmEmpty Nil Nil xs
+
+linkDedupeAcc nameOf textOf shared seen keptRev badRev Nil = (C.reverse keptRev, C.reverse badRev)
+linkDedupeAcc nameOf textOf shared seen keptRev badRev (Cons x rest) =
+  let n = nameOf x in
+  case (C.cmGet n seen)
+    (C.None -> linkDedupeAcc nameOf textOf shared (C.cmPut n (textOf x) seen) (Cons x keptRev) badRev rest)
+    (C.Some t ->
+      if (shared n \/ T.strEq t (textOf x) \/ C.any (T.charsEq n) badRev)
+        (linkDedupeAcc nameOf textOf shared seen keptRev badRev rest)
+        (linkDedupeAcc nameOf textOf shared seen keptRev (Cons n badRev) rest))
+
+linkNubNames xs = C.reverse (C.foldl (\acc n -> if (C.any (T.charsEq n) acc) acc (Cons n acc)) Nil xs)
+
+linkJoinNames Nil = Nil
+linkJoinNames (Cons n Nil) = n
+linkJoinNames (Cons n rest) = C.append n (C.append [', '] (linkJoinNames rest))
+
+loadLinked inPath flagsStr =
+  let paths = splitSpaceWords inPath,
+      !chk = C.foldl (\ok p -> if (T.strEndsWith ".rtb" p) (error "core: link takes Retag text, not .rtb\n") ok) True paths,
+      text = C.foldl (\acc p -> strappend acc (strappend (readFile p) "\n")) "" paths in
+  case (RT.parseRetagText text)
+    (R.RetagProg fs adts cafs eas khs ->
+      let !(fs2, badFs) = linkDedupe R.funcName linkFuncText isLinkShared fs,
+          !(adts2, badAdts) = linkDedupe adtNameOf linkAdtText (\_ -> False) adts,
+          bad = C.append badFs (C.map (C.append ['::']) badAdts) in
+      if (C.isNil bad)
+        (case (PS.pruneReachable (Cons (linkRoot flagsStr) Nil) (R.RetagProg fs2 adts2 cafs eas khs))
+          (R.RetagProg fs3 adts3 cafs3 eas3 khs3 -> R.RetagProg fs3 adts3 (linkNubNames cafs3) eas3 khs3))
+        (error (strappend "core: link: defined more than once: " (strappend (T.charsToStr (linkJoinNames bad)) "\n"))))
+
+adtNameOf (R.Adt n _) = n
+
+runCfp inPath outPath targetStr (CliOpts doOpt cfg doStrict ec hintsPath) extDefsLine extTypedefsLine extCafsLine =
+  case (CP.parseCfpProgram inPath)
+    (R.RetagProg fs0 ownAdts cafs0 _ _ ->
+      let extDefsPaths = splitSpaceWords extDefsLine,
+          extTypedefsPaths = splitSpaceWords extTypedefsLine,
+          hasExt = boolNot (C.isNil extDefsPaths) \/ boolNot (C.isNil extTypedefsPaths) \/
+                   T.strEq targetStr "chunk-jvb" \/ T.strEq targetStr "chunk-jmvm" in
+      if (T.strEq targetStr "typedefs")
+        (writeFile outPath (CP.formatTypedefs ownAdts))
+        (if hasExt
+          (runModuleCfp outPath targetStr doOpt cfg doStrict hintsPath fs0 ownAdts cafs0 extDefsPaths extTypedefsPaths extCafsLine)
+          (runSingleCfp outPath targetStr doOpt cfg doStrict ec hintsPath fs0 ownAdts cafs0)))
+
+runSingleCfp outPath targetStr !doOpt cfg !doStrict !ec hintsPath fs0 adts0 cafs0 =
+  if (T.strEq targetStr "defs")
+    (let mainFs = PS.mainOnlyExt doStrict fs0 Nil adts0 in
+     writeFile outPath (CP.formatDefs mainFs))
+    (let needEntryChk = T.strEq targetStr "jvb" \/ T.strEq targetStr "jvb-legacy" \/
+                        T.strEq targetStr "jmvm" \/ T.strEq targetStr "jmvm-legacy",
+         !chk1 = if needEntryChk (PS.checkHasEntry ec fs0) True,
+         !chk2 = if needEntryChk (PS.checkNoDuplicateNames fs0) True,
+         !chk3 = if needEntryChk (PS.checkNoUnknownNames (C.cmSetAll (C.map R.funcName fs0) C.cmEmpty) fs0) True,
+         fs4 = PS.transformWithExt doStrict fs0 Nil adts0,
+         prog1 = maybeOpt doOpt cfg (R.RetagProg fs4 adts0 cafs0 Nil Nil),
+         prog2 = attachHints hintsPath prog1 in
+     if (T.strEq targetStr "rtb")
+       (writeFile outPath (RW.encodeRtb prog2))
+       (if (T.strEq targetStr "retag")
+         (writeFile outPath (RT.dumpRetagProg prog2))
+         (if needEntryChk
+           (emitWholeProgram targetStr outPath ec prog2)
+           (error "core: unknown target\n"))))
+
+runModuleCfp outPath targetStr !doOpt cfg !doStrict hintsPath fs0 ownAdts cafs0 extDefsPaths extTypedefsPaths extCafsLine =
+  let extFuncs = CP.readDefsFiles extDefsPaths,
+      extAdts = CP.readTypedefsFiles extTypedefsPaths,
+      allAdts = C.append ownAdts extAdts,
+      ownFs = CP.reresolveWithExt fs0 extFuncs allAdts,
+      extClashes = CP.extBuiltinClashes (C.map R.funcName extFuncs),
+      cafs1 = C.map (CP.sbName extClashes C.cmEmpty) cafs0,
+      knownTop = C.cmSetAll (C.append (C.map R.funcName ownFs) (C.map R.funcName extFuncs)) C.cmEmpty,
+      !chk1 = PS.checkNoDuplicateNames ownFs,
+      !chk2 = PS.checkNoUnknownNames knownTop ownFs in
+  if (T.strEq targetStr "defs")
+    (let mainFs = PS.mainOnlyExt doStrict ownFs extFuncs allAdts in
+     writeFile outPath (CP.formatDefs mainFs))
+    (let fs4 = PS.transformWithExt doStrict ownFs extFuncs allAdts,
+         prog1 = maybeOpt doOpt cfg (R.RetagProg fs4 ownAdts cafs1 Nil Nil),
+         prog2 = attachHints hintsPath prog1 in
+     if (T.strEq targetStr "rtb")
+       (writeFile outPath (RW.encodeRtb prog2))
+       (if (T.strEq targetStr "retag")
+         (writeFile outPath (RT.dumpRetagProg prog2))
+         (if (T.strEq targetStr "chunk-jvb" \/ T.strEq targetStr "chunk-jmvm")
+           (let ownCafSet = C.cmSetAll cafs1 C.cmEmpty,
+                rawExtCafs = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.charsTrim (T.strToChars extCafsLine))),
+                extCafs = C.filter (\c -> boolNot (C.cmHas c ownCafSet)) rawExtCafs,
+                vmProg = VC.compileChunkToVm prog2 extFuncs extAdts extCafs in
+            if (T.strEq targetStr "chunk-jvb")
+              (VJ.writeJvbFile outPath vmProg)
+              (writeFile outPath (VT.emitJmvmText vmProg)))
+           (error "core: unsupported target in module mode (expected defs/typedefs/rtb/retag/chunk-jvb/chunk-jmvm)\n"))))
+
+runCore inPath outPath targetStr flagsStr extDefsLine extTypedefsLine extCafsLine =
+  if (eqnum (strlen inPath) 0 \/ eqnum (strlen outPath) 0 \/ eqnum (strlen targetStr) 0)
+    (error "core: missing input path, output path (-o), or target\n")
+    (let opts = parseFlags flagsStr targetStr in
+     (if (isPreRetagInput inPath)
+       (runPreRetag inPath outPath targetStr flagsStr opts)
+       (runCfp inPath outPath targetStr opts extDefsLine extTypedefsLine extCafsLine)) <#> 0)

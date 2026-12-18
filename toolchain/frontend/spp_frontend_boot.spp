@@ -1,0 +1,18 @@
+// Stage-1 stdin-only bootstrap entrypoint for the Toolchain v2 Sapl+ frontend.
+// Compiled without sysArg so it can preprocess all Stage-2 CLI tools (which use sysArg).
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_frontend_lib.spp" as FL
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+start =
+  let !inPath = readLine,
+      !outPath = readLine,
+      !mode = readLine,
+      !tag = readLine,
+      !hintsPath = readLine in
+  if (eqnum (strlen inPath) 0)
+    (error "spp_frontend: expected input path on line 1\n")
+    (FL.runFrontend inPath outPath mode tag hintsPath)

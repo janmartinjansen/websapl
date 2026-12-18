@@ -1,0 +1,7 @@
+// Pausing at readLine inside a try (step 6, 7 October 2026): the
+// handler frames must survive the pause. Input: a, b, c, stop.
+#import "lib/stdlib.cfp"
+check s = if (strEqual s "stop") (error "stopped") s
+two = let !a = readLine in strcat a (check readLine)
+h m = strcat "caught: " m
+start = printString (try two h) <#> printString "\n" <#> printString (try two h) <#> printString "\n" <#> 0

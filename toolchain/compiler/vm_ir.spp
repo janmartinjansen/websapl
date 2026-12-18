@@ -1,0 +1,99 @@
+// Structured VM bytecode IR for Toolchain v2.
+// Replaces legacy string-encoded instructions with typed VmInstr constructors.
+module TcVmIr
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/vm_tables.spp" as VT
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+// Entrypoint / output mode for VM codegen.
+//   EntryAuto   -> main (print 6) if present, else start (print 5)
+//   EntryStart  -> call start; print 5; stop
+//   EntryMain   -> call main; print 6; stop
+//   EntryLegacy -> call start; print 4; stop ("res: ..." prefix)
+//   EntryChunk  -> chunk with open externals (cafPrologue + start; print 4; stop)
+::EntryMode = EntryAuto | EntryStart | EntryMain | EntryLegacy | EntryChunk
+
+// Typed VM instruction matching vm/instructions.tab operand shapes.
+::VmInstr
+  = ViOp0 !op
+  | ViOp1 !op !a
+  | ViOp2 !op !a !b
+  | ViRel !op !label
+  | ViIfltlv !slot !k !label
+  | ViCall !label
+  | ViTailCall !nargs !label
+  | ViPushFunc !arity !label
+  | ViCCreate !size !memType !typeId !tag
+  | ViJmpt !labels
+  | ViPushStr !elemSize !text
+  | ViPushFloat !text
+  | ViFloatOp !subop
+  | ViAux0 !sub
+  | ViAux1 !sub !a
+  | ViAux2 !sub !a !b
+  | ViAuxRel !sub !label
+  | ViAux1Rel !sub !a !label
+  | ViAuxJmptable !labels
+
+::VmBlock = VmBlock !name !instrs
+
+blockName (VmBlock n _) = n
+blockInstrs (VmBlock _ is) = is
+
+::VmFuncMeta = VmFuncMeta !name !arity !strictStr !entryLabel !lazyLabel
+
+fmName (VmFuncMeta n _ _ _ _) = n
+fmArity (VmFuncMeta _ a _ _ _) = a
+fmStrict (VmFuncMeta _ _ s _ _) = s
+fmEntry (VmFuncMeta _ _ _ e _) = e
+fmLazy (VmFuncMeta _ _ _ _ l) = l
+
+// Complete compiled VM program (shared by both vm_jvb and vm_text).
+// ownAdts is preserved alongside allAdts so metadata/debugging stays accurate.
+::VmProgram = VmProgram !prologue !blocks !extNames !funcsMeta !ownAdts !allAdts
+
+vpPrologue (VmProgram p _ _ _ _ _) = p
+vpBlocks (VmProgram _ bs _ _ _ _) = bs
+vpExtNames (VmProgram _ _ es _ _ _) = es
+vpFuncsMeta (VmProgram _ _ _ fms _ _) = fms
+vpOwnAdts (VmProgram _ _ _ _ oa _) = oa
+vpAllAdts (VmProgram _ _ _ _ _ aa) = aa
+
+// Exact number of VM code words emitted for a single instruction.
+instrWordSize (ViOp0 _) = 1
+instrWordSize (ViOp1 _ _) = 2
+instrWordSize (ViOp2 _ _ _) = 3
+instrWordSize (ViRel _ _) = 2
+instrWordSize (ViIfltlv _ _ _) = 4
+instrWordSize (ViCall _) = 2
+instrWordSize (ViTailCall _ _) = 3
+instrWordSize (ViPushFunc _ _) = 3
+instrWordSize (ViCCreate _ _ _ _) = 5
+instrWordSize (ViJmpt ls) = 2 + C.length ls
+instrWordSize (ViPushStr _ _) = 3
+instrWordSize (ViPushFloat _) = 3
+instrWordSize (ViFloatOp _) = 2
+instrWordSize (ViAux0 _) = 2
+instrWordSize (ViAux1 _ _) = 3
+instrWordSize (ViAux2 _ _ _) = 4
+instrWordSize (ViAuxRel _ _) = 3
+instrWordSize (ViAux1Rel _ _ _) = 4
+instrWordSize (ViAuxJmptable ls) = 3 + C.length ls
+
+// Assign 0-based type_id (starting at 5) using first-occurrence order in adts.
+buildAdtIdMap adts = buildAdtIdAcc 5 C.cmEmpty adts
+
+buildAdtIdAcc _ m Nil = m
+buildAdtIdAcc !tid m (Cons (R.Adt n _) rest) =
+  if (C.cmHas n m)
+    (buildAdtIdAcc (tid + 1) m rest)
+    (buildAdtIdAcc (tid + 1) (C.cmPut n tid m) rest)
+
+adtTypeId n adtIdMap =
+  C.optOr (error (T.charsToStr (C.append ['vm_ir: unknown ADT '] n))) (C.cmGet n adtIdMap)

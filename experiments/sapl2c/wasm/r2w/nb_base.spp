@@ -1,0 +1,69 @@
+#import "lib/stdlib.cfp"
+#import "repl/stddyn.cfp"
+#import "lib/notebook_glue.cfp"
+import "lib/display.spp" as D
+import "grafisch/graphics.cfp" as G
+
+// The base module for incremental Wasm notebooks (`?engine=r2w`): holds
+// stdlib, stddyn, showValX/tyHasBool, display (`D`), graphics (`G`) and
+// `notebook_glue`, precompiled into one module (`nb_base.mk.wasm` / `nb_base.mt.wasm`).
+
+// Showing functions and module aliases (from repl/repl_prelude.cfp; used by notebook_glue).
+showValX tbl cur ty x =
+  if (eqnum (typeId x) TYPE_FUNC) (strcat (pvAliasFn tbl (strcat (showFunc x) (pvOldMark cur (funcName x) (funcAddr x)))) (pvTyPart tbl ty))
+  (pvAliasFn tbl (if (pvContains ty "Bool") (nbShowT 40 ty x) (showVal x)))
+
+tyHasBool ty = pvContains ty "Bool"
+
+pvOldMark cur name !addr = pvOldMarkW (pvWords cur) name addr
+pvOldMarkW ws name !addr = case ws (Nil -> "") (Cons n r -> case r (Nil -> "") (Cons k r2 -> pvOldMarkAt n (pvNum k) r2 name addr))
+pvOldMarkAt n !k ws name !addr =
+  if (strEqual n name) (pvVersionMark (pvFindPair ws addr 0 k) k) (pvOldMarkW (pvDrop (2 * k) ws) name addr)
+pvFindPair ws !addr !i !k =
+  if (i >= k) (0 - 1)
+  (case ws (Nil -> 0 - 1) (Cons s r -> case r (Nil -> 0 - 1) (Cons l r2 -> pvFindPairAt s l r2 addr i k)))
+pvFindPairAt s l rest !addr !i !k = if (eqnum addr (pvNum s)) i (if (eqnum addr (pvNum l)) i (pvFindPair rest addr (i + 1) k))
+pvVersionMark !i !k =
+  if (i < 0) " (old version)"
+  (if (eqnum (i + 1) k) "" (strcat " (version " (strcat (list2str (itoa (i + 1))) (strcat " of " (strcat (list2str (itoa k)) ")")))))
+pvDrop !k ws = if (k <= 0) ws (case ws (Nil -> Nil) (Cons w r -> pvDrop (k - 1) r))
+pvNum s = pvNumAt s 0 (strlen s) 0
+pvNumAt s !i !n !acc = if (i >= n) acc (pvNumAt s (i + 1) n (acc * 10 + (ord (strat i s) - 48)))
+
+pvTyPart tbl ty = if (eqnum (strlen ty) 0) "" (strcat " :: " (pvAliasTy tbl ty))
+
+pvAliasFn tbl s = pvAliasFnW s (pvWords tbl)
+pvAliasFnW s ws = case ws (Nil -> s) (Cons c r -> case r (Nil -> s) (Cons a r2 -> pvAliasFnW (pvAliasAfter "(" c a (pvAliasAfter " " c a (pvAliasAfter "<fn:" c a s))) r2))
+pvAliasAfter pre c a s = pvReplaceAll s (strcat pre (strcat c ".")) (strcat pre (strcat a "."))
+
+pvAliasTy tbl s = pvAliasTyW s (pvWords tbl)
+pvAliasTyW s ws = case ws (Nil -> s) (Cons c r -> case r (Nil -> s) (Cons a r2 -> pvAliasTyW (pvReplaceAll (pvReplaceAll s (strcat c "__") (strcat a ".")) (strcat (pvCapFirst c) "__") (strcat a ".")) r2))
+
+pvCapFirst s = if (eqnum (strlen s) 0) s (strcat (list2str (Cons (pvUpper (strat 0 s)) Nil)) (strslice s 1 (strlen s)))
+pvUpper !c = if ((c >= 'a') /\ (c <= 'z')) (c - 32) c
+
+pvWords s = pvWordsFrom s 0 0 (strlen s)
+pvWordsFrom s !start !i !n =
+  if (i >= n) (pvWordEnd s start n Nil)
+  (if (eqnum (strat i s) ' ') (pvWordEnd s start i (pvWordsFrom s (i + 1) (i + 1) n)) (pvWordsFrom s start (i + 1) n))
+pvWordEnd s !start !i rest = if (i > start) (Cons (strslice s start i) rest) rest
+
+pvContains s sub = pvFind s sub 0 (strlen s) (strlen sub) >= 0
+pvFind s sub !i !n !m = if (i + m > n) (0 - 1) (if (pvMatchAt s sub i 0 m) i (pvFind s sub (i + 1) n m))
+pvMatchAt s sub !i !k !m = if (k >= m) True (if (eqnum (strat (i + k) s) (strat k sub)) (pvMatchAt s sub i (k + 1) m) False)
+
+pvReplaceAll s from to = if (eqnum (strlen from) 0) s (pvReplFrom s from to 0 (strlen s) (strlen from))
+pvReplFrom s from to !i !n !m = pvReplAt s from to i n m (pvFind s from i n m)
+pvReplAt s from to !i !n !m !j = if (j < 0) (strslice s i n) (strcat (strslice s i j) (strcat to (pvReplFrom s from to (j + m) n m)))
+
+// Entry points for incremental Wasm notebooks (`?engine=r2w`).
+nbR2wTry !n tbl tok ty v = nbCellI tbl Nil n tok ty "" "" "" 0 v
+
+nbR2wErr !n msg = nbMark "@@begin " n <#> printString msg <#> nbNl <#> Nil
+
+nbR2wUnwrap r = case r (Nil -> 0) (Cons _ xs -> case xs (Nil -> 0) (Cons st _ -> st))
+
+nbR2wExecCell !n tbl tok ty v =
+  nbR2wUnwrap (try (nbR2wTry n tbl tok ty v) (nbR2wErr n))
+
+nbR2wStep stepper ev = stepper ev

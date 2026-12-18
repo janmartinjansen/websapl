@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const saved = localStorage.getItem("websapl_theme");
+      if (saved === "light" || saved === "dark") document.querySelector('meta[name="color-scheme"]').content = saved;
+    } catch (_) {}
+  </script>
+  <title>Sapl → WebAssembly in the browser — WebSapl</title>
+  <!--
+    sapl2wasm.html (24 November 2026): the same source on the JMVM (the bytecode interpreter in
+    wasm) and as real WebAssembly through retag2wasm, side by side. All in the browser: Toolchain
+    v2 (core.jvb and the generator codegen.jvb) runs in the JMVM wasm, the .wasm goes through
+    WebAssembly.compile and runs against the runtime engine/r2w/. Two workers (engine/worker.js),
+    first the JMVM, then r2w (not at the same time: otherwise each measures the other's CPU).
+    Tests: websapl/tools/r2w_worker_test.js and websapl/tools/sapl2wasm_browser_test.js.
+  -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#f8fafc, #12151c);
+      --bg-card: light-dark(#ffffff, #1a1e27);
+      --bg-hover: light-dark(#f1f5f9, #232834);
+      --bg-code: light-dark(#f1f5f9, #0f1218);
+      --border: light-dark(#e2e8f0, #2e3546);
+      --text: light-dark(#0f172a, #e6edf3);
+      --text-2: light-dark(#475569, #9aa4b2);
+      --muted: light-dark(#64748b, #7b889c);
+      --accent: light-dark(#0284c7, #38bdf8);
+      --purple: light-dark(#7e22ce, #c084fc);
+      --emerald: light-dark(#059669, #34d399);
+      --amber: light-dark(#b45309, #fbbf24);
+      --red: light-dark(#b91c1c, #f87171);
+      --focus: light-dark(#0369a1, #7dd3fc);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "Fira Code", "SF Mono", Consolas, Monaco, monospace;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 15px; line-height: 1.55; }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 28px 20px 56px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+             padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-icon { width: 44px; height: 44px; border-radius: 10px; flex: none; color: #fff; font-family: var(--font-mono);
+                  font-size: 21px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+                  background: linear-gradient(135deg, var(--accent), var(--emerald)); }
+    h1 { margin: 0; font-size: 25px; line-height: 1.15; }
+    .tagline { margin: 3px 0 0; color: var(--text-2); font-size: 14px; }
+    .header-links { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+    .back { color: var(--text-2); font-size: 13.5px; text-decoration: none; }
+    .back:hover { color: var(--text); text-decoration: underline; }
+    :where(a:any-link, button, select, textarea):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+    .intro { margin: 18px 0 6px; color: var(--text-2); max-width: 90ch; }
+    .intro code, .note code { font-family: var(--font-mono); font-size: 0.9em; color: var(--text); }
+    .pipeline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0 18px; font-size: 13px; }
+    .pipeline span { background: var(--bg-card); border: 1px solid var(--border); border-radius: 999px; padding: 2px 11px; font-family: var(--font-mono); }
+    .pipeline i { color: var(--muted); font-style: normal; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+    label { font-size: 13.5px; color: var(--text-2); }
+    select, button { font: inherit; font-size: 14px; min-block-size: 36px; border-radius: 8px; border: 1px solid var(--border);
+                     background: var(--bg-card); color: var(--text); padding: 5px 12px; }
+    button.run { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; padding: 5px 20px; }
+    button.run:disabled { opacity: 0.55; cursor: progress; }
+    #status { font-size: 13.5px; color: var(--muted); }
+    textarea { width: 100%; min-height: 230px; resize: vertical; font-family: var(--font-mono); font-size: 13px; line-height: 1.45;
+               background: var(--bg-card); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; tab-size: 2; }
+    .verdict { margin: 18px 0 12px; padding: 12px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-card);
+               font-size: 17px; font-weight: 600; min-height: 50px; }
+    .verdict small { display: block; font-size: 13px; font-weight: 400; color: var(--text-2); }
+    .verdict .second { display: block; font-size: 15px; margin-top: 2px; }
+    .cols { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
+    @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+    .col { background: var(--bg-card); border: 1px solid var(--border); border-top: 3px solid var(--c); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+    .col h2 { margin: 0 0 2px; font-size: 16px; }
+    .col .sub { margin: 0 0 10px; color: var(--text-2); font-size: 13px; }
+    .form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 6px; font-size: 13px; }
+    .form select { min-block-size: 30px; font-size: 13px; padding: 2px 6px; }
+    .times { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; font-size: 13.5px; margin: 0 0 10px; }
+    .times dt { color: var(--text-2); }
+    .times dd { margin: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .times dd.big { font-weight: 700; color: var(--c); }
+    pre.out { margin: 0; max-height: 260px; overflow: auto; background: var(--bg-code); border-radius: 8px; padding: 10px 12px;
+              font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+    .msg { margin: 0 0 10px; padding: 9px 12px; border-radius: 8px; font-size: 13.5px; border: 1px solid var(--amber); color: var(--text); }
+    .msg.err { border-color: var(--red); }
+    .msg b { color: var(--amber); }
+    .msg.err b { color: var(--red); }
+    .dl { font-size: 13px; color: var(--c); }
+    .note { margin-top: 22px; color: var(--text-2); font-size: 13.5px; max-width: 95ch; }
+    .note h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); margin: 0 0 6px; }
+    .note ul { margin: 0; padding-left: 20px; }
+    pre.out:empty { display: none; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⇢</div>
+        <div>
+          <h1>Sapl → WebAssembly</h1>
+          <p class="tagline">The same program on the JMVM interpreter and as native WebAssembly (twice), compiled in your browser</p>
+        </div>
+      </div>
+      <div class="header-links">
+        <a class="back" href="guide.html?doc=sapl2wasm">Guide</a>
+        <a class="back" href="index.html">&larr; WebSapl home</a>
+      </div>
+    </header>
+
+    <p class="intro">
+      Press <b>Run</b> and the program is compiled three times, entirely in this tab. On the left it becomes JMVM
+      bytecode for the interpreter. In the other two columns the same Stage-4 Retag goes through
+      <code>retag2wasm</code>, a code generator written in Sapl that emits a WebAssembly module directly: no C
+      compiler, no Binaryen, no server. The browser then compiles that module to machine code. The middle column uses
+      the browser's call stack (fastest, but deep programs run out of it); the right column keeps its own stack in
+      memory, like the JMVM (always fits, at a price that differs a lot between browsers).
+    </p>
+    <div class="pipeline" aria-label="Pipeline of the two retag2wasm columns">
+      <span>.cfp</span><i>→ core →</i><span>Retag</span><i>→ retag2wasm →</i><span>.wasm</span><i>→ WebAssembly.compile →</i><span>run</span>
+    </div>
+
+    <div class="toolbar">
+      <label for="example">Example</label>
+      <select id="example">
+        <option value="">(your own code)</option>
+      </select>
+      <button class="run" id="run" type="button" disabled>Run</button>
+      <span id="status" role="status">Loading the compilers…</span>
+    </div>
+    <textarea id="src" spellcheck="false" aria-label="Sapl source"></textarea>
+
+    <div class="verdict" id="verdict" aria-live="polite"></div>
+
+    <div class="cols">
+      <section class="col" style="--c: var(--purple);" aria-labelledby="h-jmvm">
+        <h2 id="h-jmvm">JMVM</h2>
+        <p class="sub">bytecode interpreter, compiled to WebAssembly</p>
+        <dl class="times" id="t-jmvm"></dl>
+        <pre class="out" id="out-jmvm"></pre>
+      </section>
+      <section class="col" style="--c: var(--emerald);" aria-labelledby="h-r2w">
+        <h2 id="h-r2w">retag2wasm</h2>
+        <p class="sub">the program as a WebAssembly module, on the browser's call stack</p>
+        <div class="msg" id="msg-r2w" hidden></div>
+        <dl class="times" id="t-r2w"></dl>
+        <pre class="out" id="out-r2w"></pre>
+        <p><a class="dl" id="dl-r2w" hidden download="program.wasm">Download the .wasm</a></p>
+      </section>
+      <section class="col" style="--c: var(--amber);" aria-labelledby="h-r2wk">
+        <h2 id="h-r2wk">retag2wasm, own stack</h2>
+        <p class="sub">the same, with its own stack in memory (continuation-passing style)</p>
+        <div class="form">
+          <label for="form">Calls via</label>
+          <select id="form">
+            <option value="auto">Automatic (best for this browser)</option>
+            <option value="tail">Tail calls (return_call)</option>
+            <option value="tramp">A trampoline loop</option>
+          </select>
+        </div>
+        <p class="sub" id="form-note"></p>
+        <div class="msg" id="msg-r2wk" hidden></div>
+        <dl class="times" id="t-r2wk"></dl>
+        <pre class="out" id="out-r2wk"></pre>
+        <p><a class="dl" id="dl-r2wk" hidden download="program.k.wasm">Download the .wasm</a></p>
+      </section>
+    </div>
+
+    <div class="note">
+      <h3>Good to know</h3>
+      <ul>
+        <li>Run times are the best of three runs on each side (the first run of fresh code is slower); compile times
+          are listed separately. The JMVM time is the VM's own measurement of the program, without loading.</li>
+        <li>The JMVM keeps its own stack in memory. The middle column uses the browser's call stack, which is small
+          (about 1&nbsp;MB on a Mac, less on an iPad; the module therefore runs in the page, not in a worker, and the
+          page does not respond while it runs); very deep programs such as <code>sort</code> and <code>twice</code>
+          stop there with a message.</li>
+        <li>The right column turns every call that is not a tail call into a continuation on its own stack (2 million
+          cells) and returns through it, so the browser's stack never grows. That always fits, but costs something:
+          little in Chrome, more in Firefox. Safari pays about 7× more for every tail call than for an ordinary call,
+          so there the column uses a trampoline instead: every function returns the next one, and a loop calls it.
+          That is about twice as fast in Safari, and 3–7× slower in Chrome and Firefox. <b>Automatic</b> picks the
+          trampoline for Safari and every browser on iPhone or iPad (they all use Safari's engine); the menu above
+          the column lets you choose yourself, to see the difference.</li>
+        <li>More background: the <a href="factsheets/wasm_backends_factsheet.html">WebAssembly backends factsheet</a>.</li>
+      </ul>
+    </div>
+  </div>
+
+  <script src="engine/r2w/rt.js"></script>
+  <script src="engine/r2w/r2w_laad.js"></script>
+  <script>
+    (function () {
+      const EXAMPLES = ["fib", "primes", "queens", "sort", "knights", "hamming", "match", "twice", "eval", "sprimes", "parsetest", "prolog", "eval2"];
+      const $ = (id) => document.getElementById(id);
+      const sel = $("example"), src = $("src"), runBtn = $("run"), status = $("status");
+      for (const n of EXAMPLES) { const o = document.createElement("option"); o.value = n; o.textContent = n + ".cfp"; sel.appendChild(o); }
+
+      // A WebSapl worker: INIT, and call(msg, want) waits for the answer with that id.
+      function makeWorker() {
+        const w = new Worker("engine/worker.js?v=" + Date.now());
+        const waiting = new Map();
+        let seq = 0, stdout = "";
+        const ready = new Promise((res) => {
+          w.onmessage = (e) => {
+            const m = e.data;
+            if (m.type === "INIT_DONE") return res();
+            if (m.type === "STDOUT" && m.id === undefined) { stdout += m.text; return; }
+            if (m.id !== undefined && waiting.has(m.id)) {
+              const p = waiting.get(m.id);
+              if (p.want && m.type !== p.want) return;
+              waiting.delete(m.id); p.res(m);
+            }
+          };
+        });
+        w.postMessage({ type: "INIT" });
+        return {
+          ready,
+          call(msg, want) { return new Promise((res) => { const id = ++seq; waiting.set(id, { res, want }); w.postMessage({ ...msg, id }); }); },
+        };
+      }
+      const wJmvm = makeWorker(), wR2w = makeWorker();
+
+      // the runtime of retag2wasm in the page (engine/r2w/rt.js + r2w_laad.js as <script>)
+      let rtPage = null;
+      async function runtime() {
+        if (rtPage) return rtPage;
+        const res = await fetch("engine/r2w/rt.wasm?v=" + Date.now());
+        rtPage = { create: maak_rt, module: await WebAssembly.compile(await res.arrayBuffer()) };
+        return rtPage;
+      }
+
+      // the form of the third column: automatically the trampoline for JavaScriptCore (Safari, and
+      // every browser on iOS/iPadOS), otherwise tail calls; ?own=auto|tail|tramp or the menu chooses
+      const ua = navigator.userAgent;
+      const isJSC = /iPad|iPhone|iPod/.test(ua) || (/AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox/.test(ua));
+      const formSel = $("form");
+      const FORM_NOTE = { tail: "every call and return is a tail call (return_call)", tramp: "every function returns the next one; a loop calls it (no tail calls)" };
+      function currentForm() { return formSel.value === "auto" ? (isJSC ? "tramp" : "tail") : formSel.value; }
+      function showForm() {
+        const v = currentForm();
+        $("form-note").textContent = (formSel.value === "auto" ? `Automatic chose ${v === "tramp" ? "the trampoline" : "tail calls"}${isJSC ? " (Safari's engine)" : ""}: ` : "") + FORM_NOTE[v] + ".";
+        $("h-r2wk").textContent = "retag2wasm, own stack" + (v === "tramp" ? " (trampoline)" : "");
+      }
+
+      const RUNS = 3;   // best of 3, on both sides (measure warm; the first run is cold)
+      const norm = (t) => (t || "").replace(/\s+/g, " ").trim();
+      const ms = (v) => (v === undefined || v === null ? "–" : v + " ms");
+      function times(el, rows) {
+        el.innerHTML = "";
+        for (const [k, v, big] of rows) {
+          const dt = document.createElement("dt"); dt.textContent = k;
+          const dd = document.createElement("dd"); dd.textContent = v; if (big) dd.className = "big";
+          el.append(dt, dd);
+        }
+      }
+      // Only what the program wrote itself (without the VM's header and statistics).
+      function jmvmOutput(raw) {
+        const m = raw.match(/execution started[^\n]*\n/);
+        let body = m ? raw.slice(m.index + m[0].length) : raw;
+        const stop = body.search(/\n?stop\r?\n|Elapsed time/);
+        if (stop >= 0) body = body.slice(0, stop);
+        return body.trimEnd();
+      }
+      function showMsg(el, kind, text) { el.hidden = false; el.className = "msg" + (kind === "err" ? " err" : ""); el.innerHTML = ""; const b = document.createElement("b"); b.textContent = kind === "err" ? "Error: " : "Note: "; el.append(b, document.createTextNode(text)); }
+
+      async function load(n) {
+        if (!n) return;
+        const r = await fetch("benchmarks_sapl/" + n + ".cfp?v=" + Date.now());
+        src.value = r.ok ? await r.text() : "// could not load " + n + ".cfp";
+      }
+      sel.addEventListener("change", () => load(sel.value));
+      src.addEventListener("input", () => { sel.value = ""; });
+
+      async function run() {
+        runBtn.disabled = true;
+        const source = src.value, path = sel.value ? "/benchmarks_sapl/" + sel.value + ".cfp" : "/tmp/program.cfp";
+        $("verdict").textContent = "";
+        for (const k of ["r2w", "r2wk"]) { $("msg-" + k).hidden = true; $("dl-" + k).hidden = true; }
+        for (const k of ["jmvm", "r2w", "r2wk"]) { $("out-" + k).textContent = ""; $("t-" + k).innerHTML = ""; }
+
+        // 1. the JMVM (first; not at the same time as r2w)
+        status.textContent = "Compiling and running on the JMVM…";
+        let jmvmRun = null, jmvmRes = null, jmvmOut = "";
+        const c = await wJmvm.call({ type: "COMPILE", source: source, path: path, stages: ["jmvm"] }, "COMPILE_COMPLETE");
+        if (!c.success || !c.files.length) {
+          $("out-jmvm").textContent = (c.error || c.stderr || c.stdout || "compile failed").trim();
+          times($("t-jmvm"), [["compile", ms(c.durationMs)]]);
+        } else {
+          // best of RUNS; the VM's own time (Elapsed time, only the program), not the
+          // wall clock around callMain (which also counts loading the .jvb)
+          for (let i = 0; i < RUNS; i++) {
+            status.textContent = `Running on the JMVM (${i + 1} of ${RUNS})…`;
+            const r = await wJmvm.call({ type: "RUN", contentOrPath: c.files[0].content, isPath: false }, "RUN_COMPLETE");
+            const e = (r.output || "").match(/Elapsed time:\s*([0-9.]+)\s*secs/);
+            const t = e ? Math.round(parseFloat(e[1]) * 1000) : r.durationMs;
+            if (jmvmRun === null || t < jmvmRun) jmvmRun = t;
+            if (i === 0) { jmvmRes = r.metrics && r.metrics.res; jmvmOut = jmvmOutput(r.output || ""); }
+          }
+          $("out-jmvm").textContent = jmvmOut;
+          times($("t-jmvm"), [["compile (core → bytecode)", ms(c.durationMs)], [`run (best of ${RUNS})`, ms(jmvmRun), true]]);
+        }
+
+        // 2. retag2wasm
+        status.textContent = "Compiling to WebAssembly and running…";
+        // the worker translates (core + generator); running happens here in the page, because a
+        // worker's stack is smaller in Chrome and Safari (in a worker only 5 of the 13 got through)
+        const w = await wR2w.call({ type: "COMPILE_WASM", source: source, path: path, compileOnly: true }, "WASM_COMPLETE");
+        const t = w.ms || {};
+        if (w.success) {
+          status.textContent = "Running the WebAssembly module…";
+          await new Promise((r) => setTimeout(r, 30));   // let the status line draw first
+          try {
+            const rt = await runtime();
+            let t0 = performance.now();
+            const mod = await WebAssembly.compile(w.wasm);
+            t.compile = Math.round(performance.now() - t0);
+            let x = null;
+            for (let i = 0; i < RUNS; i++) {
+              status.textContent = `Running the WebAssembly module (${i + 1} of ${RUNS})…`;
+              await new Promise((r) => setTimeout(r, 30));
+              const y = await draaiR2w(rt, mod, w.meta, { stdin: "", bestanden: {}, uitPad: null });
+              if (y.fout) { x = y; t.run = Math.round(y.ms); break; }
+              if (!x || y.ms < t.run) t.run = Math.round(y.ms);
+              if (!x) x = y;
+            }
+            // the runtime ends with "tijd .. ms, gc .., heap .."; that line is not part of the program
+            w.output = x.uit.filter((l) => !/^tijd [0-9.]+ ms, gc /.test(l)).join("\n");
+            w.stderr = x.fouten.filter((l) => !/^tijd [0-9.]+ ms, gc /.test(l)).join("\n");
+            const m = w.output.match(/res:\s*([^\n\r]+)/);
+            w.res = m ? m[1].trim() : null;
+            if (x.fout) { w.success = false; w.stage = "run"; w.stackOverflow = draaiR2w.isStackOverflow(x); w.message = x.fout; }
+          } catch (err) { w.success = false; w.stage = "run"; w.message = String(err && err.message || err); }
+        }
+        const rows = [["core → Retag", ms(t.gen1)], ["retag2wasm → .wasm", ms(t.generator) + (w.wasmSize ? "  (" + (w.wasmSize / 1024).toFixed(1) + " KB)" : "")],
+                       ["WebAssembly.compile", ms(t.compile)], [`run (best of ${RUNS})`, ms(t.run), true]];
+        times($("t-r2w"), rows);
+        $("out-r2w").textContent = (w.output || "").trimEnd() + (w.stderr ? "\n" + w.stderr : "");
+        download("r2w", w.wasm, ".wasm");
+        if (!w.success) {
+          if (w.stackOverflow) showMsg($("msg-r2w"), "note", `Too deep for the browser's call stack (stopped after ${t.run} ms). See the column with its own stack.`);
+          else if (w.stage === "generator") showMsg($("msg-r2w"), "note", "retag2wasm does not support this program yet: " + (w.message || "").split("\n")[0]);
+          else showMsg($("msg-r2w"), "err", `${w.stage}: ${w.message}`);
+        }
+
+        prev = { source, path, jmvmRun, jmvmRes, jmvmOut, w, t };
+        await ownColumn();
+        status.textContent = "Done.";
+        runBtn.disabled = false;
+      }
+
+      // 3. retag2wasm with its own stack: in the worker (it does not use the engine's stack); can
+      // be run again on its own when the menu changes
+      let prev = null;
+      async function ownColumn() {
+        const { source, path, jmvmRun, jmvmRes, jmvmOut, w, t } = prev;
+        const form = currentForm();
+        $("msg-r2wk").hidden = true; $("dl-r2wk").hidden = true; $("out-r2wk").textContent = ""; $("t-r2wk").innerHTML = "";
+        status.textContent = `Compiling with its own stack (${form === "tramp" ? "trampoline" : "tail calls"}) and running (${RUNS}×)…`;
+        const k = await wR2w.call({ type: "COMPILE_WASM", source: source, path: path, cps: true, tramp: form === "tramp", runs: RUNS }, "WASM_COMPLETE");
+        const tk = k.ms || {};
+        times($("t-r2wk"), [["core → Retag", ms(tk.gen1)], ["retag2wasm → .wasm", ms(tk.generator) + (k.wasmSize ? "  (" + (k.wasmSize / 1024).toFixed(1) + " KB)" : "")],
+                            ["WebAssembly.compile", ms(tk.compile)], [`run (best of ${RUNS})`, ms(tk.run), true]]);
+        $("out-r2wk").textContent = (k.output || "").trimEnd() + (k.stderr ? "\n" + k.stderr : "");
+        download("r2wk", k.wasm, form === "tramp" ? ".t.wasm" : ".k.wasm");
+        if (!k.success) {
+          if (k.ownStackFull) showMsg($("msg-r2wk"), "note", `The program's own stack is full (2 million cells; stopped after ${tk.run} ms).`);
+          else if (k.stage === "generator") showMsg($("msg-r2wk"), "note", "retag2wasm does not support this program yet: " + (k.message || "").split("\n")[0]);
+          else showMsg($("msg-r2wk"), "err", `${k.stage}: ${k.message}`);
+        }
+
+        // 4. the difference
+        const col = (x, time) => ({ ok: !!x.success, ms: x.success ? time : null, same: !!x.success && norm(jmvmOut) === norm(x.output),
+                                    res: x.res || null, stack: !!(x.stackOverflow || x.ownStackFull), stage: x.stage || null });
+        last = { name: sel.value, jmvm: jmvmRun, direct: col(w, t.run), own: { ...col(k, tk.run), form, auto: formSel.value === "auto" } };
+        $("verdict").innerHTML = "";
+        if (jmvmRun) {
+          const phrase = (x, who) => {
+            const f = jmvmRun / Math.max(1, x.ms);
+            return f >= 1 ? `${who} runs ${f.toFixed(1)}× faster than the JMVM` : `the JMVM is ${(1 / f).toFixed(1)}× faster than ${who}`;
+          };
+          const d = last.direct, e = last.own;
+          const ownName = form === "tramp" ? "own stack (trampoline)" : "own stack";
+          const first = d.ok ? phrase(d, "retag2wasm") : e.ok ? phrase(e, "retag2wasm with its " + ownName) : "retag2wasm could not run this program";
+          $("verdict").append(document.createTextNode(first));
+          if (d.ok && e.ok) { const s2 = document.createElement("span"); s2.className = "second"; s2.textContent = "with its " + ownName + ": " + phrase(e, "it").replace(/^it runs /, ""); $("verdict").append(s2); }
+          const parts = [`JMVM ${jmvmRun} ms`, d.ok ? `direct ${d.ms} ms` : "direct: " + (d.stack ? "stack too small" : "not run"),
+                         e.ok ? `${ownName} ${e.ms} ms` : ownName + ": " + (e.stack ? "stack full" : "not run")];
+          const oks = [d, e].filter((x) => x.ok);
+          const s = document.createElement("small");
+          s.textContent = parts.join(" · ") + ` (best of ${RUNS}) · ` +
+            (oks.every((x) => x.same) ? (oks.length ? `same output, res: ${oks[0].res}` : "") : `DIFFERENT output (JMVM res: ${(jmvmRes || "").trim()})`);
+          $("verdict").append(s);
+        }
+      }
+      formSel.addEventListener("change", async () => {
+        showForm();
+        const u = new URL(location.href);
+        if (formSel.value === "auto") u.searchParams.delete("own"); else u.searchParams.set("own", formSel.value);
+        history.replaceState(null, "", u);
+        if (prev && !runBtn.disabled) { runBtn.disabled = true; formSel.disabled = true; await ownColumn(); status.textContent = "Done."; runBtn.disabled = false; formSel.disabled = false; }
+      });
+
+      // last: the result of the last run, for the tests (window.sapl2wasmLast)
+      let last = null;
+      Object.defineProperty(window, "sapl2wasmLast", { get: () => last });
+
+      const dlUrls = {};
+      function download(k, bytes, ext) {
+        if (!bytes) return;
+        if (dlUrls[k]) URL.revokeObjectURL(dlUrls[k]);
+        dlUrls[k] = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+        const a = $("dl-" + k); a.href = dlUrls[k]; a.download = (sel.value || "program") + ext; a.hidden = false;
+      }
+      runBtn.addEventListener("click", run);
+
+      // ?example=name chooses an example, &run=1 runs it at once
+      const q = new URLSearchParams(location.search);
+      const start = EXAMPLES.includes(q.get("example")) ? q.get("example") : "fib";
+      if (["auto", "tail", "tramp"].includes(q.get("own"))) formSel.value = q.get("own");
+      showForm();
+      sel.value = start;
+      Promise.all([load(start), wJmvm.ready, wR2w.ready]).then(() => {
+        status.textContent = "Ready.";
+        runBtn.disabled = false;
+        if (q.get("run") === "1") run();
+        if (q.get("all") === "1") runAll(q.get("report"));
+      });
+
+      // ?all=1&report=/path: all examples one after the other, and the result as JSON to /path
+      // (websapl/tools/sapl2wasm_browsers_test.js, for Firefox and Safari)
+      async function runAll(report) {
+        const rows = [];
+        for (const n of EXAMPLES) {
+          sel.value = n; await load(n); await run();
+          rows.push({ ...last, verdict: $("verdict").innerText });
+        }
+        if (report) await fetch(report, { method: "POST", body: JSON.stringify({ userAgent: navigator.userAgent, rows }) });
+      }
+    })();
+  </script>
+</body>
+</html>

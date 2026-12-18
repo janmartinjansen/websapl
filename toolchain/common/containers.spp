@@ -1,0 +1,278 @@
+// Balanced containers and list utilities for Toolchain v2.
+// Self-contained (no #import of stdlib.cfp) and 32-bit literal safe.
+module TcContainers
+
+::list = Nil | Cons !x xs
+
+::Opt = None | Some !val
+
+isSome None = False
+isSome (Some _) = True
+
+optOr dflt None = dflt
+optOr _ (Some v) = v
+
+optMap f None = None
+optMap f (Some v) = Some (f v)
+
+// == List utilities ==========================================================
+
+isNil Nil = True
+isNil (Cons _ _) = False
+
+null xs = isNil xs
+
+length xs = lengthAcc 0 xs
+lengthAcc !n Nil = n
+lengthAcc !n (Cons _ xs) = lengthAcc (n + 1) xs
+
+append Nil ys = ys
+append (Cons x xs) ys = Cons x (append xs ys)
+
+reverse xs = revAppend xs Nil
+revAppend Nil acc = acc
+revAppend (Cons x xs) acc = revAppend xs (Cons x acc)
+
+concat Nil = Nil
+concat (Cons xs xss) = append xs (concat xss)
+
+concatMap f Nil = Nil
+concatMap f (Cons x xs) = append (f x) (concatMap f xs)
+
+map f Nil = Nil
+map f (Cons x xs) = Cons (f x) (map f xs)
+
+filter p Nil = Nil
+filter p (Cons x xs) = if (p x) (Cons x (filter p xs)) (filter p xs)
+
+foldl f !acc Nil = acc
+foldl f !acc (Cons x xs) = foldl f (f acc x) xs
+
+foldr f z Nil = z
+foldr f z (Cons x xs) = f x (foldr f z xs)
+
+take n xs = if (n <= 0) Nil (takePos n xs)
+takePos n Nil = Nil
+takePos n (Cons x xs) = Cons x (take (n - 1) xs)
+
+drop n xs = if (n <= 0) xs (dropPos n xs)
+dropPos n Nil = Nil
+dropPos n (Cons _ xs) = drop (n - 1) xs
+
+any p Nil = False
+any p (Cons x xs) = if (p x) True (any p xs)
+
+all p Nil = True
+all p (Cons x xs) = if (p x) (all p xs) False
+
+elemBy eq x Nil = False
+elemBy eq x (Cons y ys) = if (eq x y) True (elemBy eq x ys)
+
+zipIdx xs = zipIdxFrom 0 xs
+zipIdxFrom !i Nil = Nil
+zipIdxFrom !i (Cons x xs) = Cons (i, x) (zipIdxFrom (i + 1) xs)
+
+range lo hi = if (lo >= hi) Nil (Cons lo (range (lo + 1) hi))
+
+sum xs = sumAcc 0 xs
+sumAcc !acc Nil = acc
+sumAcc !acc (Cons x xs) = sumAcc (acc + x) xs
+
+last (Cons x Nil) = x
+last (Cons _ xs) = last xs
+last Nil = error "TcContainers.last: empty list\n"
+
+init (Cons _ Nil) = Nil
+init (Cons x xs) = Cons x (init xs)
+init Nil = error "TcContainers.init: empty list\n"
+
+// == Char-list comparison (no __deepEq) ======================================
+
+charsEq Nil Nil = True
+charsEq Nil (Cons _ _) = False
+charsEq (Cons _ _) Nil = False
+charsEq (Cons a as) (Cons b bs) = if (eqnum a b) (charsEq as bs) False
+
+charsCmp Nil Nil = 0
+charsCmp Nil (Cons _ _) = 0 - 1
+charsCmp (Cons _ _) Nil = 1
+charsCmp (Cons a as) (Cons b bs) = if (eqnum a b) (charsCmp as bs) (if (a < b) (0 - 1) 1)
+
+// == Packed-string AVL Map (StrMap) ==========================================
+
+::StrMap = SmLeaf | SmNode !hgt !key val !left !right
+
+smEmpty = SmLeaf
+
+smMax !a !b = if (a > b) a b
+
+smHeight SmLeaf = 0
+smHeight (SmNode h _ _ _ _) = h
+
+smMake !k v !l !r = SmNode (1 + smMax (smHeight l) (smHeight r)) k v l r
+
+smBf SmLeaf = 0
+smBf (SmNode _ _ _ l r) = smHeight l - smHeight r
+
+smRotR (SmNode _ k v (SmNode _ lk lv ll lr) r) = smMake lk lv ll (smMake k v lr r)
+smRotR t = t
+
+smRotL (SmNode _ k v l (SmNode _ rk rv rl rr)) = smMake rk rv (smMake k v l rl) rr
+smRotL t = t
+
+smBalance !k v !l !r =
+  let !bf = smHeight l - smHeight r in
+  if (bf > 1)
+    (if (smBf l < 0) (smRotR (smMake k v (smRotL l) r)) (smRotR (smMake k v l r)))
+    (if (bf < (0 - 1))
+      (if (smBf r > 0) (smRotL (smMake k v l (smRotR r))) (smRotL (smMake k v l r)))
+      (smMake k v l r))
+
+smPut !k v SmLeaf = SmNode 1 k v SmLeaf SmLeaf
+smPut !k v (SmNode h nk nv l r) = smPutCmp (strcmp k nk) h k v nk nv l r
+
+smPutCmp !cmp !h !k v nk nv l r
+  | eqnum cmp 0 = SmNode h k v l r
+  | cmp < 0     = smBalance nk nv (smPut k v l) r
+  | otherwise   = smBalance nk nv l (smPut k v r)
+
+smGet !k SmLeaf = None
+smGet !k (SmNode _ nk nv l r) = smGetCmp (strcmp k nk) k nv l r
+
+smGetCmp !cmp !k nv l r
+  | eqnum cmp 0 = Some nv
+  | cmp < 0     = smGet k l
+  | otherwise   = smGet k r
+
+smHas !k m = isSome (smGet k m)
+
+smGetOr !k dflt m = optOr dflt (smGet k m)
+
+smCount SmLeaf = 0
+smCount (SmNode _ _ _ l r) = 1 + (smCount l + smCount r)
+
+smToList m = smToListAcc m Nil
+smToListAcc SmLeaf acc = acc
+smToListAcc (SmNode _ k v l r) acc = smToListAcc l (Cons (k, v) (smToListAcc r acc))
+
+smVals m = smValsAcc m Nil
+smValsAcc SmLeaf acc = acc
+smValsAcc (SmNode _ _ v l r) acc = smValsAcc l (Cons v (smValsAcc r acc))
+
+smFromList xs = foldl (\m (k, v) -> smPut k v m) SmLeaf xs
+
+// == Char-list AVL Map (CharsMap) ============================================
+
+::CharsMap = CmLeaf | CmNode !hgt !key val !left !right
+
+cmEmpty = CmLeaf
+
+cmHeight CmLeaf = 0
+cmHeight (CmNode h _ _ _ _) = h
+
+cmMake !k v !l !r = CmNode (1 + smMax (cmHeight l) (cmHeight r)) k v l r
+
+cmBf CmLeaf = 0
+cmBf (CmNode _ _ _ l r) = cmHeight l - cmHeight r
+
+cmRotR (CmNode _ k v (CmNode _ lk lv ll lr) r) = cmMake lk lv ll (cmMake k v lr r)
+cmRotR t = t
+
+cmRotL (CmNode _ k v l (CmNode _ rk rv rl rr)) = cmMake rk rv (cmMake k v l rl) rr
+cmRotL t = t
+
+cmBalance !k v !l !r =
+  let !bf = cmHeight l - cmHeight r in
+  if (bf > 1)
+    (if (cmBf l < 0) (cmRotR (cmMake k v (cmRotL l) r)) (cmRotR (cmMake k v l r)))
+    (if (bf < (0 - 1))
+      (if (cmBf r > 0) (cmRotL (cmMake k v l (cmRotR r))) (cmRotL (cmMake k v l r)))
+      (cmMake k v l r))
+
+cmPut k v CmLeaf = CmNode 1 k v CmLeaf CmLeaf
+cmPut k v (CmNode h nk nv l r) = cmPutCmp (charsCmp k nk) h k v nk nv l r
+
+cmPutCmp !cmp !h k v nk nv l r
+  | eqnum cmp 0 = CmNode h k v l r
+  | cmp < 0     = cmBalance nk nv (cmPut k v l) r
+  | otherwise   = cmBalance nk nv l (cmPut k v r)
+
+cmGet k CmLeaf = None
+cmGet k (CmNode _ nk nv l r) = cmGetCmp (charsCmp k nk) k nv l r
+
+cmGetCmp !cmp k nv l r
+  | eqnum cmp 0 = Some nv
+  | cmp < 0     = cmGet k l
+  | otherwise   = cmGet k r
+
+cmHas k m = isSome (cmGet k m)
+
+cmGetOr k dflt m = optOr dflt (cmGet k m)
+
+cmCount CmLeaf = 0
+cmCount (CmNode _ _ _ l r) = 1 + (cmCount l + cmCount r)
+
+cmToList m = cmToListAcc m Nil
+cmToListAcc CmLeaf acc = acc
+cmToListAcc (CmNode _ k v l r) acc = cmToListAcc l (Cons (k, v) (cmToListAcc r acc))
+
+cmVals m = cmValsAcc m Nil
+cmValsAcc CmLeaf acc = acc
+cmValsAcc (CmNode _ _ v l r) acc = cmValsAcc l (Cons v (cmValsAcc r acc))
+
+cmSetAll Nil m = m
+cmSetAll (Cons k ks) m = cmSetAll ks (cmPut k True m)
+
+cmFromList xs = foldl (\m (k, v) -> cmPut k v m) CmLeaf xs
+
+// == Persistent Int Trie (IntMap) ============================================
+
+::IntMap = ImEmpty | ImNode !here !zero !one
+
+imEmpty = ImEmpty
+
+imPut !k v ImEmpty = imNew k v
+imPut !k v (ImNode h z o)
+  | eqnum k 0       = ImNode (Some v) z o
+  | eqnum (k % 2) 0 = ImNode h (imPut (k / 2) v z) o
+  | otherwise       = ImNode h z (imPut (k / 2) v o)
+
+imNew !k v
+  | eqnum k 0       = ImNode (Some v) ImEmpty ImEmpty
+  | eqnum (k % 2) 0 = ImNode None (imNew (k / 2) v) ImEmpty
+  | otherwise       = ImNode None ImEmpty (imNew (k / 2) v)
+
+imGet !k ImEmpty = None
+imGet !k (ImNode h z o)
+  | eqnum k 0       = h
+  | eqnum (k % 2) 0 = imGet (k / 2) z
+  | otherwise       = imGet (k / 2) o
+
+imHas !k m = isSome (imGet k m)
+
+imNode None ImEmpty ImEmpty = ImEmpty
+imNode h z o = ImNode h z o
+
+imDel !k ImEmpty = ImEmpty
+imDel !k (ImNode h z o)
+  | eqnum k 0       = imNode None z o
+  | eqnum (k % 2) 0 = imNode h (imDel (k / 2) z) o
+  | otherwise       = imNode h z (imDel (k / 2) o)
+
+imUnion ImEmpty b = b
+imUnion a ImEmpty = a
+imUnion (ImNode h1 z1 o1) (ImNode h2 z2 o2) = ImNode (imOptOr h1 h2) (imUnion z1 z2) (imUnion o1 o2)
+
+imOptOr None b = b
+imOptOr (Some v) _ = Some v
+
+imVals t = imValsAcc t Nil
+imValsAcc ImEmpty acc = acc
+imValsAcc (ImNode None z o) acc = imValsAcc z (imValsAcc o acc)
+imValsAcc (ImNode (Some v) z o) acc = Cons v (imValsAcc z (imValsAcc o acc))
+
+imCount ImEmpty = 0
+imCount (ImNode None z o) = imCount z + imCount o
+imCount (ImNode (Some _) z o) = 1 + (imCount z + imCount o)
+
+imFromList xs = foldl (\m (k, v) -> imPut k v m) ImEmpty xs

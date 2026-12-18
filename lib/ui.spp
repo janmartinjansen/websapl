@@ -1,0 +1,209 @@
+// lib/ui.spp -- the UI observation of a task (28 November 2026).
+// Design: docs/2026-11-28_top_orthogonal_design.md, §4.
+//
+// A `Ui` tree says WHAT a task shows: editors with their fields and values,
+// read-only views, the actions of a step and whether they are enabled, and
+// groups of parallel tasks. It never says how it looks; that is up to the
+// renderer (websapl/js/ui_render.js) and a layout (later, §6).
+//
+// Editors are derived from types: `form shape has v` turns a shape
+// (lib/shape.spp) and an optional value into a `Form`, one widget per field.
+// The shape is always given by the caller: a value alone is not enough (an
+// editor without a value, a Bool that looks like an Int at run time).
+//
+// `json u` is the text the renderer reads (one line, a `@@ui` block in the
+// notebook, see D.uiTree in lib/display.spp).
+//
+//   import "lib/ui.spp" as U
+//   U.json (U.UiEdit "0/1" "Customer" (U.form (Sh.ofCon Customer) True c) "")
+module Ui
+import "lib/list.spp" as L
+import "lib/text.spp" as T
+import "lib/shape.spp" as Sh
+
+::list = Nil | Cons !x xs
+
+// UiEdit id label form message: an editor; message is "" or what was wrong
+//   with the last input.
+// UiView id label form: read-only.
+// UiStep id body actions: a task with buttons (actions: [UiAction]).
+// UiGroup id kind items: parallel tasks; kind "all" or "any".
+// UiEmpty: nothing to show (a task that is done).
+::Ui = UiEdit !id !label !form !message
+     | UiView !id !label !form
+     | UiStep !id body actions
+     | UiGroup !id !kind items
+     | UiEmpty
+
+::UiAction = UiAction !label !enabled
+
+// A form: the widgets for one value, by shape. Texts are "" and FBool is -1
+// when there is no value yet. FSum name con alts fields: con is the current
+// constructor ("" without a value), alts the names of all constructors,
+// fields the fields of con. FText: a value we have no widget for (a list, an
+// unknown type), shown as text. FChoice selected labels: one of a list
+// (selected -1: none yet); FChoices selected labels: several (selected: the
+// indices). FList items: a list, the form of every element (only shown,
+// never edited).
+::Form = FInt !text | FFloat !text | FStr !text | FChar !text | FBool !state
+       | FRec !name fields | FSum !name !con alts fields | FText !text
+       | FChoice !selected labels | FChoices selected labels | FList items
+
+::FormField = FormField !name !form
+
+// == Layout (design §6) =======================================================
+//
+// A layout says how a Ui tree is shown, without touching the task: only the
+// renderer reads it. A rule matches nodes and gives them hints; when rules
+// disagree on a hint, the most specific wins: ForType < ForField < ForId.
+//
+// ForId key hints: the task with this id ("0/1"), or a field of an editor
+//   ("0/1:address/city").
+// ForField name hints: every field with this name, in any record.
+// ForType name hints: every record or sum type with this name (its fieldset),
+//   and an editor or view whose value has this type.
+// ForAction label hints: every button with this label.
+//
+// Horizontal: fields or tasks side by side. Columns n: in n columns.
+// HideLabel: no label (an editor's, a field's name, a record's legend).
+// Order names: these fields first, in this order. Hidden: not shown.
+// Width css: the width of an input ("6em"). HideDisabled: a step shows only
+// the buttons that are enabled. Class name: an extra CSS class, so a
+// stylesheet can style this part (styling stays in CSS).
+// Map lat lng zoom: show a view as a map (OpenStreetMap), centred on lat lng
+// at this zoom level. Every record in the value with the fields `lat` and
+// `lng` (floats) is a point; its `name` is the label, and a field `rangeKm`
+// above 0 makes it a circle of that radius (km); `id` keeps a point the same
+// point while it moves. The renderer moves the points in place,
+// so the map keeps its own pan and zoom while the value changes.
+::Layout = Layout rules
+
+::Rule = ForId !key hints | ForField !name hints | ForType !name hints | ForAction !label hints
+
+::Hint = Horizontal | Columns !n | HideLabel | Order names | Hidden | Width !css | HideDisabled | Class !name | Map !lat !lng !zoom
+
+noLayout = Layout Nil
+
+// p in front of every task id: several tasks on one page with the same ids
+// (two tabs in lib/task_sim.spp) stay apart, and the renderer's events carry
+// the prefix back ("A|0/1:name").
+prefixIds p u =
+  case u
+    (UiEdit i l f m -> UiEdit (T.append p i) l f m)
+    (UiView i l f -> UiView (T.append p i) l f)
+    (UiStep i b as -> UiStep (T.append p i) (prefixIds p b) as)
+    (UiGroup i k us -> UiGroup (T.append p i) k (L.map (prefixIds p) us))
+    (UiEmpty -> UiEmpty)
+
+// == Forms from shapes ========================================================
+
+form ty has v =
+  case ty
+    (Sh.TInt -> FInt (shown ty has v))
+    (Sh.TFloat -> FFloat (shown ty has v))
+    (Sh.TStr -> FStr (shown ty has v))
+    (Sh.TChar -> FChar (shown ty has v))
+    (Sh.TBool -> FBool (if has (if (Sh.dyn v) 1 0) (0 - 1)))
+    (Sh.TRec n fs -> FRec n (fieldForms fs has v 0))
+    (Sh.TSum n as -> sumForm ty n has v)
+    (Sh.TList e -> if has (FList (L.map (form e True) (Sh.dyn v))) (FText ""))
+    (_ -> FText (shown ty has v))
+
+shown ty has v = if has (Sh.showAs ty v) ""
+
+sumForm ty n has v =
+  if has (FSum n (constrName v) (Sh.altNames ty) (fieldForms (Sh.altFieldsFor ty (constrName v)) True v 0))
+  (FSum n "" (Sh.altNames ty) Nil)
+
+fieldForms fs has v !i =
+  case fs
+    (Nil -> Nil)
+    (Cons f rest -> Cons (FormField (Sh.fieldName f) (form (Sh.fieldTy f) has (fieldOf has v i))) (fieldForms rest has v (i + 1)))
+
+// Without a value there is no field to take (v is a dummy).
+fieldOf has v !i = if has (getField v i) 0
+
+// == JSON for the renderer ====================================================
+
+json u =
+  case u
+    (UiEdit i l f m -> obj [("k", str "edit"), ("id", str i), ("label", str l), ("msg", str m), ("form", formJson f)])
+    (UiView i l f -> obj [("k", str "view"), ("id", str i), ("label", str l), ("form", formJson f)])
+    (UiStep i b as -> obj [("k", str "step"), ("id", str i), ("body", json b), ("actions", arr (L.map actionJson as))])
+    (UiGroup i k us -> obj [("k", str k), ("id", str i), ("items", arr (L.map json us))])
+    (UiEmpty -> obj [("k", str "empty")])
+
+// The layout as JSON, for the renderer: {"rules":[{"on":..,"key":..,"hints":{..}}]}.
+layoutJson l = case l (Layout rs -> obj [("rules", arr (L.map ruleJson rs))])
+
+ruleJson r =
+  case r
+    (ForId k hs -> rule "id" k hs)
+    (ForField n hs -> rule "field" n hs)
+    (ForType n hs -> rule "type" n hs)
+    (ForAction n hs -> rule "action" n hs)
+
+rule on k hs = obj [("on", str on), ("key", str k), ("hints", obj (L.map hintJson hs))]
+
+hintJson h =
+  case h
+    (Horizontal -> ("horizontal", "true"))
+    (Columns n -> ("columns", T.showInt n))
+    (HideLabel -> ("hideLabel", "true"))
+    (Order ns -> ("order", arr (L.map str ns)))
+    (Hidden -> ("hidden", "true"))
+    (Width w -> ("width", str w))
+    (HideDisabled -> ("hideDisabled", "true"))
+    (Class c -> ("class", str c))
+    (Map la lo z -> ("map", obj [("lat", T.showFixed 5 la), ("lng", T.showFixed 5 lo), ("zoom", T.showInt z)]))
+
+// The content of a `@@ui` block: the tree, and on a second line the layout.
+withLayout l u = T.concat [json u, T.fromChar (chr 10), layoutJson l]
+
+actionJson a = case a (UiAction l e -> obj [("label", str l), ("enabled", bool e)])
+
+formJson f =
+  case f
+    (FInt s -> prim "int" s)
+    (FFloat s -> prim "float" s)
+    (FStr s -> prim "str" s)
+    (FChar s -> prim "char" s)
+    (FText s -> prim "text" s)
+    (FBool b -> obj [("t", str "bool"), ("v", if (b < 0) "null" (bool (b == 1)))])
+    (FRec n fs -> obj [("t", str "rec"), ("name", str n), ("fields", arr (L.map fieldJson fs))])
+    (FSum n c as fs -> obj [("t", str "sum"), ("name", str n), ("con", str c), ("alts", arr (L.map str as)), ("fields", arr (L.map fieldJson fs))])
+    (FChoice k ls -> obj [("t", str "choice"), ("v", T.showInt k), ("opts", arr (L.map str ls))])
+    (FChoices ks ls -> obj [("t", str "choices"), ("v", arr (L.map T.showInt ks)), ("opts", arr (L.map str ls))])
+    (FList fs -> obj [("t", str "list"), ("items", arr (L.map formJson fs))])
+
+prim t s = obj [("t", str t), ("v", str s)]
+
+fieldJson ff = case ff (FormField n f -> obj [("n", str n), ("f", formJson f)])
+
+obj kvs = T.concat ["{", T.join "," (L.map pairJson kvs), "}"]
+
+pairJson kv = case kv ((k, v) -> T.concat [str k, ":", v])
+
+arr xs = T.concat ["[", T.join "," xs, "]"]
+
+bool b = if b "true" "false"
+
+// A JSON string. No escapes in the source text: the REPL in Sapl loses the
+// names of other modules in a function with "\n" in a string (see Top.nl).
+str s = T.concat [quote, T.concat (L.map escChar (T.chars s)), quote]
+
+escChar c =
+  if (ord c == 34) (T.append backslash quote)
+  (if (ord c == 92) (T.append backslash backslash)
+  (if (ord c == 10) (T.append backslash "n")
+  (if (ord c == 9) (T.append backslash "t")
+  (if (ord c < 32) (T.append backslash (T.append "u00" (hex2 (ord c))))
+  (T.fromChar c)))))
+
+hex2 !n = T.append (T.fromChar (hexDigit (n / 16))) (T.fromChar (hexDigit (n % 16)))
+
+hexDigit !d = if (d < 10) (chr (48 + d)) (chr (87 + d))
+
+quote = T.fromChar (chr 34)
+
+backslash = T.fromChar (chr 92)

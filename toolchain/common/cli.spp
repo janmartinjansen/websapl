@@ -1,0 +1,31 @@
+// Shared CLI argument parsing helpers over sysArg (syscall 10) for Toolchain v2.
+module TcCli
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+// Strict dummy argument prevents 0-arity CAF lifting.
+readArgv !_ =
+  let !n = sysArg (0 - 1) in
+  if (n <= 0) Nil (readArgvLoop 0 n Nil)
+
+readArgvLoop !i !n accRev =
+  if (i >= n)
+    (C.reverse accRev)
+    (let !a = sysArg i in
+     readArgvLoop (i + 1) n (Cons a accRev))
+
+hasPrefix pre s = T.strStartsWith pre s
+
+dropPrefix !k s = T.charsToStr (C.drop k (T.strToChars s))
+
+optValue flagEq arg =
+  if (hasPrefix flagEq arg)
+    (C.Some (dropPrefix (strlen flagEq) arg))
+    C.None
+
+joinSpace strs = T.strJoin " " strs

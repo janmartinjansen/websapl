@@ -1,0 +1,158 @@
+#import "lib/stdlib.cfp"
+
+// ============================================================
+// stddyn.cfp  - standard library for dynamic reflection in Sapl
+// Import this file into your own program with:  #import "repl/stddyn.cfp"
+// ============================================================
+
+// Type ID constants
+TYPE_INT    = 1
+TYPE_FLOAT  = 2
+TYPE_STRING = 3
+TYPE_FUNC   = 4
+// Char (tag 11 in the VM): -1, because ADT ids start at 5 and
+// `typeId x > TYPE_FUNC` means "an ADT" everywhere.
+TYPE_CHAR   = 0 - 1
+
+// Type predicates
+isInt    !x = typeId x == TYPE_INT
+isFloat  !x = typeId x == TYPE_FLOAT
+isString !x = typeId x == TYPE_STRING
+isFunc   !x = typeId x == TYPE_FUNC
+isChar   !x = typeId x == TYPE_CHAR
+isADT    !x = typeId x > TYPE_FUNC
+
+// Dynamic string-based call
+applyDynamicByName !name !args = applyDynamic (lookup name) args
+
+// Generic pretty printer: showVal x -> prints a value
+// as a readable string representation
+showVal !x =
+  let tid = typeId x in if (tid > TYPE_FUNC) (showConstr x) (showValAux tid x)
+
+showValAux !tid !x =
+  if (tid == TYPE_INT) (list2str (itoa x))
+  (if (tid == TYPE_FLOAT) (ftoa x)
+  (if (tid == TYPE_STRING) x
+  (if (tid == TYPE_FUNC) (showFunc x)
+  (if (tid == TYPE_CHAR) (showChar x)
+  (showConstr x)))))
+
+// 'a', with the escapes the lexers know (\n \t \\ \').
+showChar !c = list2str (Cons 39 (append (showCharBody c) (Cons 39 Nil)))
+
+showCharBody !c =
+  if (c == 10) (Cons 92 (Cons 'n' Nil))
+  (if (c == 9) (Cons 92 (Cons 't' Nil))
+  (if (c == 92) (Cons 92 (Cons 92 Nil))
+  (if (c == 39) (Cons 92 (Cons 39 Nil))
+  (Cons c Nil))))
+
+showFunc !x = strcat "<fn:" (strcat (funcName x) (strcat "/" (strcat (list2str (itoa (funcArity x))) ">")))
+
+// ::list (Cons/Nil) gets a STATIC call to show_Cons/show_Nil, deliberately
+// not through the lookup+applyDynamic hook below: a module-linked REPL
+// (sapl_compiler/retaglink.cfp) prunes every function that is not STATICALLY
+// reachable from `start` (sapl_compiler/reachability.cfp's calledNamesE sees
+// only App/Ct calls, no name built with strcat that is only run through
+// `lookup`) -- otherwise show_Cons/show_Nil would be pruned silently in
+// exactly that context, and the list default would fall back unnoticed on
+// the generic rendering there.
+//
+// A specialization hook for EVERY OTHER constructor: a self-defined
+// `show_<ConstrName> !x = ...` (exactly 1 parameter, returns a packed string)
+// overrides the generic "Name(field1, ...)" rendering -- but ONLY through a
+// plain `./compile`/`./compile-sapl`; in a module-linked REPL the same
+// pruning limitation as above holds, so such a hook is silently ignored
+// there (a known limitation, not solved (yet)).
+showConstr !x =
+  let name = constrName x in
+  if (strEqual name "Cons") (show_Cons x)
+  (if (strEqual name "Nil") (show_Nil x) (showConstrDynamic x name))
+
+showConstrDynamic !x !name =
+  let h = lookup (strcat "show_" name) in
+  if (typeId h == TYPE_FUNC) (applyDynamic h (Cons x Nil)) (showConstrGeneric x name)
+
+showConstrGeneric !x !name =
+  let arity = getConstrArity x,
+      shown = displayConName name in
+  if (isTupleName name) (strcat "(" (strcat (showFields x 0 arity) ")"))
+  (if (arity == 0) shown (strcat shown (strcat "(" (strcat (showFields x 0 arity) ")"))))
+
+// Sapl+ tuples (`(a, b)`) are called `__Tuple2`, `__Tuple3`, ... under the
+// hood; shown as they are written: `(1, 2.5)`.
+isTupleName !name = if (strlen name > 7) (strEqualAt 0 "__Tuple" name) False
+
+// A constructor from a Sapl+ module is called `Module__Name` under the hood
+// (preprocess/modules.cfp, e.g. `List__Some`); shown as just `Name`, like
+// Haskell's show. Only the rendering: the show_ hook and the arity above look
+// for the full name. A name without the `Capital...__Capital` form (Cons,
+// __Tuple2, Pair) stays unchanged.
+displayConName !name =
+  let n = strlen name in
+  if (n > 0) (displayConNameFrom name n (isUpperCode (strat 0 name))) name
+
+displayConNameFrom !name !n !upper = if upper (displayConNameScan name n 1) name
+
+displayConNameScan !name !n !i =
+  if (i + 2 >= n) name
+  (if (isModuleSep name i) (substr name (i + 2) (n - i - 2)) (displayConNameScan name n (i + 1)))
+
+isModuleSep !name !i = (strat i name == '_') /\ (strat (i + 1) name == '_') /\ isUpperCode (strat (i + 2) name)
+
+isUpperCode !c = (c >= 'A') /\ (c <= 'Z')
+
+// List default: showVal/printVal show a ::list value (Cons/Nil,
+// lib/stdlib.cfp) as "[1, 2, 3]" instead of the generic
+// "Cons(1, Cons(2, ...))" -- called statically from showConstr above, so
+// this works everywhere, also in a module-linked REPL.
+show_Nil !xs = "[]"
+
+show_Cons !xs = strcat "[" (strcat (showListItems xs) "]")
+
+showListItems !xs =
+  case xs
+    (Cons x rest -> case rest (Nil -> showVal x) (_ -> strcat (showVal x) (strcat ", " (showListItems rest))))
+    (_ -> "")
+
+showFields !x !i !n =
+  if (i == n)
+    ""
+    (if (i == n - 1)
+       (showVal (getField x i))
+       (strcat (showVal (getField x i)) (strcat ", " (showFields x (i + 1) n))))
+
+getConstrArity !x =
+  let c = lookup (constrName x) in if (typeId c == TYPE_FUNC) (funcArity c) 0
+
+printVal !x = printString (showVal x)
+
+// == Rendering by type (5 October 2026) ======================================
+// Bools have no runtime tag of their own: a bool is simply 1/0 in the VM.
+// The REPL and the notebook therefore type the expression first; when the
+// type contains `Bool`, they show the result with `printValT "<type>" x`:
+// `Bool` -> True/False, `[T]` -> a list with every element at type T,
+// everything else through showVal.
+showTyped !ty x =
+  if (strEqual ty "Bool") (showBoolVal x)
+  (if (isListTy ty) (strcat "[" (strcat (showTypedItems (listElemTy ty) x) "]")) (showVal x))
+
+showBoolVal !b = if (b == 0) "False" "True"
+
+isListTy !ty = if (strlen ty < 2) 0 (isListTy2 ty)
+
+isListTy2 !ty = (strat 0 ty == '[') /\ (strat (strlen ty - 1) ty == ']')
+
+listElemTy !ty = strslice ty 1 (strlen ty - 1)
+
+showTypedItems !et !xs =
+  case xs
+    (Nil -> "")
+    (Cons y ys -> showTypedItemsC et y ys)
+
+showTypedItemsC !et y !ys =
+  case ys
+    (Nil -> showTyped et y)
+    (Cons z zs -> strcat (showTyped et y) (strcat ", " (showTypedItems et ys)))
+

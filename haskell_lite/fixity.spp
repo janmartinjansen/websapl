@@ -1,0 +1,183 @@
+// haskell_lite/fixity.spp -- resolve operator fixities (H0, step 4): the
+// parser's flat sequences (EOps, POps) become binary nodes (EBin, PBin), with
+// the algorithm of the Haskell report §10.6 (negation has precedence 6). The
+// fixities are the Prelude's; an unknown operator is infixl 9. Fixity
+// declarations take precedence (since 30 November 2026, see "Fixity
+// declarations" below).
+module Fixity
+
+import "haskell_lite/parser.spp" as P
+
+::list = Nil | Cons !x xs
+
+// A piece of a sequence: an operand, a negation, or an operator with
+// precedence p and associativity a (0 left, 1 right, 2 none).
+::FT = FE x | FN | FO o p a
+::RR = RNo | RYes e rest
+
+// == The Prelude ==================================================================
+
+fixPrec n
+  | n == "." = 9
+  | n == "!!" = 9
+  | n == "^" \/ n == "^^" \/ n == "**" = 8
+  | n == "*" \/ n == "/" \/ n == "div" \/ n == "mod" \/ n == "quot" \/ n == "rem" = 7
+  | n == "+" \/ n == "-" \/ n == "<>" = 6
+  | n == ":" \/ n == "++" = 5
+  | n == "==" \/ n == "/=" \/ n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "elem" \/ n == "notElem" = 4
+  | n == "<$>" \/ n == "<$" \/ n == "<*>" \/ n == "<*" \/ n == "*>" = 4
+  | n == "&&" = 3
+  | n == "||" = 2
+  | n == ">>" \/ n == ">>=" \/ n == "=<<" = 1
+  | n == "$" \/ n == "$!" \/ n == "seq" = 0
+  | otherwise = 9
+
+fixAssoc n
+  | n == "." \/ n == "^" \/ n == "^^" \/ n == "**" \/ n == "<>" \/ n == ":" \/ n == "++" = 1
+  | n == "&&" \/ n == "||" \/ n == "=<<" \/ n == "$" \/ n == "$!" \/ n == "seq" = 1
+  | n == "==" \/ n == "/=" \/ n == "<" \/ n == "<=" \/ n == ">" \/ n == ">=" \/ n == "elem" \/ n == "notElem" = 2
+  | otherwise = 0
+
+opTok ft (P.Op q n l c) = FO (P.Op q n l c) (precOf ft n) (assocOf ft n)
+
+// == Fixity declarations (Haskell 98, 30 November 2026) ==========================
+// ft: [(name, (prec, assoc))] from the module's `infixl`/`infixr`/`infix`
+// declarations (top level and in class bodies), with the local ones of a
+// where or let in front for their scope; otherwise the Prelude's (above).
+precOf ft n = case (lookFix n ft) (FNo -> fixPrec n) (FYes p a -> p)
+assocOf ft n = case (lookFix n ft) (FNo -> fixAssoc n) (FYes p a -> a)
+
+::FL = FNo | FYes p a
+
+lookFix n [] = FNo
+lookFix n ((m, (p, a)) : rest) = if (n == m) (FYes p a) (lookFix n rest)
+
+// The fixity declarations among ds (not inside them), in front of ft.
+localFix [] ft = ft
+localFix ((P.DFix a p ns) : ds) ft = fixNames ns p a (localFix ds ft)
+localFix (d : ds) ft = localFix ds ft
+
+fixNames [] p a rest = rest
+fixNames (n : ns) p a rest = Cons (n, (p, a)) (fixNames ns p a rest)
+
+// Top level: also the declarations in class bodies (they are global).
+topFix [] = Nil
+topFix ((P.DFix a p ns) : ds) = fixNames ns p a (topFix ds)
+topFix ((P.DClass ctx c v body) : ds) = localFix body (topFix ds)
+topFix (d : ds) = topFix ds
+
+// == The algorithm (report §10.6) =================================================
+
+// mb: makes a binary node, mn: a negation.
+resolve mb mn ts = case (parseNeg (0 - 1) 2 mb mn ts)
+  (RYes e rest -> e)
+  (RNo -> error "fixity: the operators in this sequence do not fit (same precedence, different associativity)")
+
+parseNeg p1 a1 mb mn [] = RNo
+parseNeg p1 a1 mb mn ((FE e) : rest) = parse1 p1 a1 mb mn e rest
+parseNeg p1 a1 mb mn (FN : rest) = if (p1 >= 6) RNo
+  (case (parseNeg 6 0 mb mn rest)
+     (RNo -> RNo)
+     (RYes r rest2 -> parse1 p1 a1 mb mn (mn r) rest2))
+parseNeg p1 a1 mb mn ts = RNo
+
+parse1 p1 a1 mb mn e1 [] = RYes e1 Nil
+parse1 p1 a1 mb mn e1 ((FO o p2 a2) : rest)
+  | p1 == p2 /\ (not (a1 == a2) \/ a1 == 2) = RNo
+  | p1 > p2 \/ (p1 == p2 /\ a1 == 0) = RYes e1 (Cons (FO o p2 a2) rest)
+  | otherwise = case (parseNeg p2 a2 mb mn rest)
+      (RNo -> RNo)
+      (RYes r rest2 -> parse1 p1 a1 mb mn (mb o e1 r) rest2)
+parse1 p1 a1 mb mn e1 ts = RNo
+
+not b = if b False True
+
+// == Expressions ==================================================================
+
+fxE ft (P.EApp f a) = P.EApp (fxE ft f) (fxE ft a)
+fxE ft (P.EOps e rest) = resolve (\o l r -> P.EBin o l r) (\x -> P.ENeg x) (eToks ft e (opsToks ft rest))
+fxE ft (P.ENeg e) = P.ENeg (fxE ft e)
+fxE ft (P.EParen e) = P.EParen (fxE ft e)
+fxE ft (P.ETuple es) = P.ETuple (fxEs ft es)
+fxE ft (P.EList es) = P.EList (fxEs ft es)
+fxE ft (P.EEnum a b c l k) = P.EEnum (fxE ft a) (fxE ft b) (fxE ft c) l k
+fxE ft (P.EComp e qs) = P.EComp (fxE ft e) (fxSs ft qs)
+fxE ft (P.ELam ps e) = P.ELam (fxPs ft ps) (fxE ft e)
+fxE ft (P.ELet ds e) = let ft2 = localFix ds ft in P.ELet (fxDs ft2 ds) (fxE ft2 e)
+fxE ft (P.EIf c t e) = P.EIf (fxE ft c) (fxE ft t) (fxE ft e)
+fxE ft (P.ECase e alts) = P.ECase (fxE ft e) (fxAlts ft alts)
+fxE ft (P.EDo ss l c) = P.EDo (fxSs ft ss) l c
+fxE ft (P.ESectL e o) = P.ESectL (fxE ft e) o
+fxE ft (P.ESectR o e) = P.ESectR o (fxE ft e)
+fxE ft (P.ETyped e t) = P.ETyped (fxE ft e) t
+fxE ft (P.EAs n l c e) = P.EAs n l c (fxE ft e)
+fxE ft (P.ELazy e) = P.ELazy (fxE ft e)
+fxE ft (P.EBang e) = P.EBang (fxE ft e)
+fxE ft (P.ERec e fs) = P.ERec (fxE ft e) (fxFields ft fs)
+fxE ft e = e
+
+// An operand (with a negation before it, if there is one), then the rest.
+eToks ft (P.ENeg x) rest = Cons FN (Cons (FE (fxE ft x)) rest)
+eToks ft e rest = Cons (FE (fxE ft e)) rest
+
+opsToks ft [] = Nil
+opsToks ft ((o, e) : rest) = Cons (opTok ft o) (eToks ft e (opsToks ft rest))
+
+fxFields ft [] = Nil
+fxFields ft ((f, e, l, c) : fs) = Cons (f, fxE ft e, l, c) (fxFields ft fs)
+
+fxEs ft [] = Nil
+fxEs ft (e : es) = Cons (fxE ft e) (fxEs ft es)
+
+fxSs ft [] = Nil
+fxSs ft (s : ss) = Cons (fxS ft s) (fxSs ft ss)
+
+fxS ft (P.SBind p e) = P.SBind (fxP ft p) (fxE ft e)
+fxS ft (P.SLet ds) = P.SLet (fxDs ft ds)
+fxS ft (P.SExpr e) = P.SExpr (fxE ft e)
+
+fxAlts ft [] = Nil
+fxAlts ft ((P.Alt p rhs) : rest) = Cons (P.Alt (fxP ft p) (fxRhs ft rhs)) (fxAlts ft rest)
+
+fxRhs ft (P.Rhs b wh hw) = let ft2 = localFix wh ft in P.Rhs (fxBody ft2 b) (fxDs ft2 wh) hw
+
+fxBody ft (P.BExpr e) = P.BExpr (fxE ft e)
+fxBody ft (P.BGuards gs) = P.BGuards (fxGs ft gs)
+
+fxGs ft [] = Nil
+fxGs ft ((qs, e) : rest) = Cons (fxSs ft qs, fxE ft e) (fxGs ft rest)
+
+// == Patterns =====================================================================
+
+fxP ft (P.PCon q n ps) = P.PCon q n (fxPs ft ps)
+fxP ft (P.PAs n l c p) = P.PAs n l c (fxP ft p)
+fxP ft (P.PLazy p) = P.PLazy (fxP ft p)
+fxP ft (P.PBang p) = P.PBang (fxP ft p)
+fxP ft (P.PTuple ps) = P.PTuple (fxPs ft ps)
+fxP ft (P.PList ps) = P.PList (fxPs ft ps)
+fxP ft (P.PParen p) = P.PParen (fxP ft p)
+fxP ft (P.PRec q n fps) = P.PRec q n (fxFPs ft fps)
+fxP ft (P.POps p rest) = resolve (\o l r -> P.PBin o l r) (\x -> error "negation in a pattern") (Cons (FE (fxP ft p)) (pOpsToks ft rest))
+fxP ft p = p
+
+pOpsToks ft [] = Nil
+pOpsToks ft ((o, p) : rest) = Cons (opTok ft o) (Cons (FE (fxP ft p)) (pOpsToks ft rest))
+
+fxFPs ft [] = Nil
+fxFPs ft ((f, p) : fps) = Cons (f, fxP ft p) (fxFPs ft fps)
+
+fxPs ft [] = Nil
+fxPs ft (p : ps) = Cons (fxP ft p) (fxPs ft ps)
+
+// == Declarations =================================================================
+
+fxD ft (P.DClause n l c inf args rhs) = P.DClause n l c inf (fxPs ft args) (fxRhs ft rhs)
+fxD ft (P.DPatBind p rhs) = P.DPatBind (fxP ft p) (fxRhs ft rhs)
+fxD ft (P.DClass ctx c v ds) = P.DClass ctx c v (fxDs ft ds)
+fxD ft (P.DInst ctx c t ds) = P.DInst ctx c t (fxDs ft ds)
+fxD ft d = d
+
+fxDs ft [] = Nil
+fxDs ft (d : ds) = Cons (fxD ft d) (fxDs ft ds)
+
+fixModule (P.Module nm exps ds) = P.Module nm exps (fxDs (topFix ds) ds)

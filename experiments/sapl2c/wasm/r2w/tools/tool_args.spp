@@ -1,0 +1,22 @@
+// Shared by the r2w compiler tools (tool_*.spp): the worker calls an entry
+// function with one string, its fields separated by newlines, and gets 0 back,
+// or 1 after the error message on stdout.
+module R2wToolArgs
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+
+// The fields of the argument string, as strings.
+fields arg = C.map T.charsToStr (T.charsSplit 10 (T.strToChars arg))
+
+// Field k, or "" when there are fewer.
+field !k fs = case fs (Nil -> "") (Cons x r -> if (k == 0) x (field (k - 1) r))
+
+// The space-separated paths of a field ("" gives none).
+paths s = C.map T.charsToStr (C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' (T.strToChars s)))
+
+boolNot True = False
+boolNot False = True
+
+// The handler of a failed tool: the message on stdout, result 1.
+failed msg = printString msg <#> writeChar 1 10 <#> 1

@@ -1,0 +1,65 @@
+// lib/values.spp -- pack/unpack with a type check (24 October 2026).
+// Explanation: docs/waarden_bewaren_gebruik.md, §3.
+//
+// Use:  import "lib/values.spp" as W
+//       s = W.packT "[Int]" [1, 2, 3]
+//       W.unpackT "[Int]" s            -- [1, 2, 3]
+//       W.unpackT "[Str]" s            -- error: expected [Str], found [Int]
+//
+// packT puts the type in front of the text (`@type [Int]` and a newline,
+// then what pack makes); unpackT compares that with the requested type and
+// otherwise gives an error that `try` can catch. The type checkers know both
+// (toolchain/frontend/spp_typecheck.spp, preprocess/typecheck.cfp): with a
+// literal type text the value of packT must have that type, and the result
+// of unpackT is of that type. The comparison here is on the text, without
+// spaces and with Num = Int and String = Str. Standalone: no stdlib needed.
+module Values
+
+::list = Nil | Cons !x xs
+
+header = "@type "
+
+packT t x = strappend (strappend header t) (strappend "\n" (pack x))
+
+unpackT t s = if (hasHeader s 0) (unpackAfter t s (lineEnd s 6 (strlen s))) (error "unpackT: text without a type header (made with pack instead of packT?)")
+
+// The type in the header, without unpacking (`""` without a header).
+typeOf s = if (hasHeader s 0) (strslice s 6 (lineEnd s 6 (strlen s))) ""
+
+hasHeader s !i = if (i >= 6) True (if (i >= strlen s) False (if (strat i s == strat i header) (hasHeader s (i + 1)) False))
+
+lineEnd s !i !n = if (i >= n) n (if (strat i s == '\n') i (lineEnd s (i + 1) n))
+
+unpackAfter t s !e =
+  let found = strslice s 6 e in
+  if (sameType t found) (unpack (strslice s (e + 1) (strlen s)))
+  (error (strappend "unpackT: expected " (strappend t (strappend ", found " found))))
+
+// == Comparing type texts ====================================================
+
+sameType a b = equal (norm (chars a 0)) (norm (chars b 0))
+
+chars s !i = if (i >= strlen s) Nil (Cons (strat i s) (chars s (i + 1)))
+
+equal xs ys =
+  case xs
+    (Nil -> case ys (Nil -> True) (_ -> False))
+    (Cons x r -> case ys (Nil -> False) (Cons y q -> if (x == y) (equal r q) False))
+
+// Without spaces, and the synonyms Num and String as Int and Str.
+norm cs =
+  case cs
+    (Nil -> Nil)
+    (Cons c r -> if (c == ' ') (norm r) (if (wordChar c) (normWord (takeWord cs) (afterWord cs)) (Cons c (norm r))))
+
+normWord w rest = join (synonym w) (norm rest)
+
+synonym w = if (equal w (chars "Num" 0)) (chars "Int" 0) (if (equal w (chars "String" 0)) (chars "Str" 0) w)
+
+wordChar c = ((c >= 'a') /\ (c <= 'z')) \/ ((c >= 'A') /\ (c <= 'Z')) \/ ((c >= '0') /\ (c <= '9')) \/ (c == '_') \/ (c == '.')
+
+takeWord cs = case cs (Nil -> Nil) (Cons c r -> if (wordChar c) (Cons c (takeWord r)) Nil)
+
+afterWord cs = case cs (Nil -> Nil) (Cons c r -> if (wordChar c) (afterWord r) cs)
+
+join xs ys = case xs (Nil -> ys) (Cons x r -> Cons x (join r ys))

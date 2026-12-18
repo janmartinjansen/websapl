@@ -1,0 +1,15 @@
+// r2w compiler tool: the Toolchain v2 typechecker. Argument: the source path;
+// prints the report (`name :: type` or `name: ERROR: message` per function,
+// imported functions with their module name, `List.map`).
+import "toolchain/frontend/spp_frontend_lib.spp" as FL
+import "experiments/sapl2c/wasm/r2w/tools/tool_args.spp" as A
+import "toolchain/common/text.spp" as TT
+
+::list = Nil | Cons !x xs
+
+// The runtime bridge for the ['...'] char-list literals of the v2 modules.
+str2list s = TT.strToChars s
+
+typecheckGo !inPath = FL.runFrontend inPath "" "check-only" "" "" <#> 0
+
+r2wTypecheckRun !arg = try (typecheckGo arg) A.failed

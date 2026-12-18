@@ -1,0 +1,1002 @@
+// Hindley-Milner type inference, SCC ordering, type-directed equality
+// classification, and RTB2 return-kind hints for Toolchain v2.
+module TcSppTypecheck
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/frontend/spp_ast.spp" as A
+import "toolchain/frontend/spp_parse.spp" as P
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+// == Types & Schemes =========================================================
+
+::Type = TVar !n
+       | TCon !name
+       | TFun !dom !ran
+       | TList !elem
+       | TErr !msg
+       | TData !name !args
+
+::Scheme = Scheme !nvars !ty
+
+numT    =: TCon ['Num']
+floatT  =: TCon ['Float']
+strT    =: TCon ['Str']
+charT   =: TCon ['Char']
+boolT   =: TCon ['Bool']
+numAnyT =: TCon ['Num?']
+
+isNumLikeCon c =
+  T.charsEq c ['Num'] \/ T.charsEq c ['Char'] \/ T.charsEq c ['Bool'] \/ T.charsEq c ['Num?']
+
+isNumAnyCon c = T.charsEq c ['Num?']
+isFloatCon c = T.charsEq c ['Float']
+
+tcCompat a b =
+  (isNumLikeCon a /\ isNumLikeCon b) \/
+  (isNumAnyCon a /\ isFloatCon b) \/
+  (isFloatCon a /\ isNumAnyCon b)
+
+printVarName !n =
+  if (n < 26)
+    (Cons ('a' + n) Nil)
+    (Cons 't' (T.intToChars n))
+
+printType (TVar n) = printVarName n
+printType (TCon n) = if (isNumAnyCon n) ['Num'] n
+printType (TFun d r) = C.append (printDom d) (C.append [' -> '] (printType r))
+printType (TList e) = Cons '[' (C.append (printType e) (Cons ']' Nil))
+printType (TErr m) = m
+printType (TData n args) = C.append n (C.concatMap (\a -> Cons ' ' (printDataArg a)) args)
+
+printDom (TFun d r) = Cons '(' (C.append (printType (TFun d r)) (Cons ')' Nil))
+printDom t = printType t
+
+printDataArg (TFun d r) = Cons '(' (C.append (printType (TFun d r)) (Cons ')' Nil))
+printDataArg (TData n (Cons a r)) = Cons '(' (C.append (printType (TData n (Cons a r))) (Cons ')' Nil))
+printDataArg t = printType t
+
+// == Substitution & Unification ==============================================
+
+applySub sub (TVar n) =
+  case (C.imGet n sub)
+    (C.Some t -> applySub sub t)
+    (C.None   -> TVar n)
+applySub sub (TFun d r) = TFun (applySub sub d) (applySub sub r)
+applySub sub (TList e) = TList (applySub sub e)
+applySub sub (TData n args) = TData n (C.map (applySub sub) args)
+applySub _ t = t
+
+occurs !v sub t =
+  case (applySub sub t)
+    (TVar n -> eqnum n v)
+    (TFun d r -> occurs v sub d \/ occurs v sub r)
+    (TList e -> occurs v sub e)
+    (TData _ args -> C.any (occurs v sub) args)
+    (_ -> False)
+
+::UnifyRes = UnifyOk !sub | UnifyErr !msg
+
+unify sub a b = unifyZ sub (applySub sub a) (applySub sub b)
+
+unifyZ sub (TErr _) _ = UnifyOk sub
+unifyZ sub _ (TErr _) = UnifyOk sub
+unifyZ sub (TVar u) (TVar v) =
+  if (eqnum u v) (UnifyOk sub) (UnifyOk (C.imPut u (TVar v) sub))
+unifyZ sub (TVar u) t = bindVar sub u t
+unifyZ sub t (TVar v) = bindVar sub v t
+unifyZ sub (TCon a) (TCon b) =
+  if (T.charsEq a b \/ tcCompat a b)
+    (UnifyOk sub)
+    (UnifyErr (C.append ['type mismatch: '] (C.append (printType (TCon a)) (C.append [' vs '] (printType (TCon b))))))
+unifyZ sub (TFun d1 r1) (TFun d2 r2) =
+  case (unify sub d1 d2)
+    (UnifyOk s1 -> unify s1 r1 r2)
+    (UnifyErr m -> UnifyErr m)
+unifyZ sub (TList e1) (TList e2) = unify sub e1 e2
+unifyZ sub (TData n1 a1) (TData n2 a2) =
+  if (T.charsEq n1 n2 /\ eqnum (C.length a1) (C.length a2))
+    (unifyList sub a1 a2)
+    (UnifyErr (C.append ['type mismatch: '] (C.append (printType (TData n1 a1)) (C.append [' vs '] (printType (TData n2 a2))))))
+unifyZ _ t1 t2 =
+  UnifyErr (C.append ['type mismatch: '] (C.append (printType t1) (C.append [' vs '] (printType t2))))
+
+bindVar sub !u t =
+  if (occurs u sub t)
+    (UnifyErr (C.append ['occurs check (infinite type): '] (C.append (printVarName u) (C.append [' = '] (printType t)))))
+    (UnifyOk (C.imPut u t sub))
+
+unifyList sub Nil Nil = UnifyOk sub
+unifyList sub (Cons a as) (Cons b bs) =
+  case (unify sub a b)
+    (UnifyOk s1 -> unifyList s1 as bs)
+    (UnifyErr m -> UnifyErr m)
+unifyList _ _ _ = UnifyErr ['arity mismatch']
+
+// == Generalization & Instantiation ==========================================
+
+shiftVars !off (TVar n) = TVar (n + off)
+shiftVars !off (TFun d r) = TFun (shiftVars off d) (shiftVars off r)
+shiftVars !off (TList e) = TList (shiftVars off e)
+shiftVars !off (TData n args) = TData n (C.map (shiftVars off) args)
+shiftVars _ t = t
+
+instantiate (Scheme nvars ty) !ntype = (shiftVars ntype ty, ntype + nvars)
+
+generalize ty =
+  let !(ren, next, gty) = genWalk C.imEmpty 0 ty in
+  Scheme next gty
+
+genWalk ren !next (TVar n) =
+  case (C.imGet n ren)
+    (C.Some k -> (ren, next, TVar k))
+    (C.None   -> (C.imPut n next ren, next + 1, TVar next))
+genWalk ren !next (TFun d r) =
+  let !(ren1, n1, d1) = genWalk ren next d,
+      !(ren2, n2, r1) = genWalk ren1 n1 r in
+  (ren2, n2, TFun d1 r1)
+genWalk ren !next (TList e) =
+  let !(ren1, n1, e1) = genWalk ren next e in
+  (ren1, n1, TList e1)
+genWalk ren !next (TData nm args) =
+  let !(ren1, n1, args1) = genWalkList ren next args in
+  (ren1, n1, TData nm args1)
+genWalk ren !next t = (ren, next, t)
+
+genWalkList ren !next Nil = (ren, next, Nil)
+genWalkList ren !next (Cons t rest) =
+  let !(ren1, n1, t1) = genWalk ren next t,
+      !(ren2, n2, r1) = genWalkList ren1 n1 rest in
+  (ren2, n2, Cons t1 r1)
+
+// == Built-in Primitive & Helper Schemes =====================================
+
+fn1 a b = TFun a b
+fn2 a b c = TFun a (TFun b c)
+fn3 a b c d = TFun a (TFun b (TFun c d))
+
+primSchemeList =:
+  let va = TVar 0, vb = TVar 1, vc = TVar 2,
+      sFlt1 = Scheme 0 (fn1 numAnyT floatT),
+      sFlt2 = Scheme 0 (fn2 numAnyT numAnyT floatT),
+      sFCmp = Scheme 0 (fn2 numAnyT numAnyT numT) in
+  [ (['Nil'], Scheme 1 (TList va))
+  , (['Cons'], Scheme 1 (fn2 va (TList va) (TList va)))
+  , (['sin'], sFlt1), (['cos'], sFlt1), (['tan'], sFlt1), (['asin'], sFlt1)
+  , (['acos'], sFlt1), (['atan'], sFlt1), (['log'], sFlt1), (['log10'], sFlt1)
+  , (['exp'], sFlt1), (['sqrt'], sFlt1), (['floor'], sFlt1), (['ceil'], sFlt1)
+  , (['round'], sFlt1), (['fabs'], sFlt1), (['abs'], sFlt1)
+  , (['itof'], Scheme 0 (fn1 numT floatT)), (['ftoi'], Scheme 0 (fn1 numAnyT numT))
+  , (['atof'], Scheme 0 (fn1 strT floatT)), (['ftoa'], Scheme 0 (fn1 numAnyT strT))
+  , (['fcmp'], sFCmp), (['flt'], sFCmp), (['fle'], sFCmp), (['fgt'], sFCmp)
+  , (['fge'], sFCmp), (['feq'], sFCmp), (['fneq'], sFCmp)
+  , (['atan2'], sFlt2), (['fadd'], sFlt2), (['fsub'], sFlt2)
+  , (['fmult'], sFlt2), (['fdiv'], sFlt2), (['pow'], sFlt2)
+  , (['print'], Scheme 0 (fn1 numT numT)), (['printC'], Scheme 0 (fn1 numT numT))
+  , (['printS'], Scheme 0 (fn1 strT numT)), (['printString'], Scheme 0 (fn1 strT numT))
+  , (['readFile'], Scheme 0 (fn1 strT strT)), (['writeFile'], Scheme 0 (fn2 strT strT numT))
+  , (['readLine'], Scheme 0 strT), (['openFile'], Scheme 0 (fn2 strT strT numT))
+  , (['closeFile'], Scheme 0 (fn1 numT numT)), (['readChar'], Scheme 0 (fn1 numT numT))
+  , (['writeChar'], Scheme 0 (fn2 numT numT numT)), (['sysClock'], Scheme 0 (fn1 numT numT))
+  , (['sysArg'], Scheme 1 (fn1 numT va))
+  , (['eqnum'], Scheme 1 (fn2 va va numT)), (['neqnum'], Scheme 1 (fn2 va va numT))
+  , (['typeId'], Scheme 1 (fn1 va numT)), (['constrName'], Scheme 1 (fn1 va strT))
+  , (['getField'], Scheme 2 (fn2 va numT vb)), (['setField'], Scheme 2 (fn3 va numT vb va)), (['makeConstr'], Scheme 1 va)
+  , (['funcName'], Scheme 1 (fn1 va strT)), (['funcArity'], Scheme 1 (fn1 va numT))
+  , (['funcRemaining'], Scheme 1 (fn1 va numT)), (['funcAddr'], Scheme 1 (fn1 va numT))
+  , (['fieldIsValue'], Scheme 1 (fn2 va numT numT))
+  , (['applyDynamic'], Scheme 3 (fn2 va (TList vb) vc)), (['lookup'], Scheme 1 (fn1 strT va))
+  , (['pack'], Scheme 1 (fn1 va strT)), (['packMax'], Scheme 1 (fn2 numT va strT))
+  , (['unpack'], Scheme 1 (fn1 strT va))
+  , (['newMArray'], Scheme 2 (fn2 numT va vb)), (['readMArray'], Scheme 2 (fn2 va numT vb))
+  , (['writeMArray'], Scheme 2 (fn3 va numT vb va)), (['sizeMArray'], Scheme 1 (fn1 va numT))
+  , (['strcmp'], Scheme 0 (fn2 strT strT numT))
+  , (['strcreate'], Scheme 0 (fn1 numT strT)), (['strlen'], Scheme 0 (fn1 strT numT))
+  , (['strat'], Scheme 0 (fn2 numT strT charT)), (['update'], Scheme 2 (fn3 vb numT va va))
+  , (['get'], Scheme 2 (fn2 numT va vb)), (['strappend'], Scheme 0 (fn2 strT strT strT))
+  , (['strslice'], Scheme 0 (fn3 strT numT numT strT)), (['strcpy'], Scheme 0 (fn1 strT strT))
+  , (['ord'], Scheme 0 (fn1 charT numT)), (['chr'], Scheme 0 (fn1 numT charT))
+  , (['error'], Scheme 1 (fn1 strT va))
+  , (['__fstrShow'], Scheme 1 (fn1 va strT))
+  , (['__deepEq'], Scheme 1 (fn2 va va boolT)), (['__deepNeq'], Scheme 1 (fn2 va va boolT))
+  ]
+
+baseSchemeMap =: C.cmFromList primSchemeList
+
+dynHelperSet =:
+  C.cmSetAll (Cons ['__fstrShow'] (Cons ['__deepEq'] (Cons ['__deepNeq'] Nil))) C.cmEmpty
+
+// == ADT, Record, and STy Conversion =========================================
+
+knownTypes adts =
+  C.foldl (\m (A.SAdt n ps _) -> C.cmPut n (C.length ps) m) C.cmEmpty adts
+
+styFromBuiltin n
+  | T.charsEq n ['Int'] \/ T.charsEq n ['Num'] = C.Some numT
+  | T.charsEq n ['Float'] = C.Some floatT
+  | T.charsEq n ['String'] \/ T.charsEq n ['Str'] = C.Some strT
+  | T.charsEq n ['Bool'] = C.Some boolT
+  | T.charsEq n ['Char'] = C.Some charT
+  | otherwise = C.None
+
+styToType known pvars !nv (A.STyVar v) =
+  case (C.cmGet v pvars)
+    (C.Some t -> (pvars, nv, t))
+    (C.None   -> (C.cmPut v (TVar nv) pvars, nv + 1, TVar nv))
+styToType known pvars !nv (A.STyList e) =
+  let !(pv1, nv1, et) = styToType known pvars nv e in
+  (pv1, nv1, TList et)
+styToType known pvars !nv (A.STyCon n Nil) =
+  case (styFromBuiltin n)
+    (C.Some bt -> (pvars, nv, bt))
+    (C.None ->
+      case (C.cmGet n known)
+        (C.Some ar ->
+          if (eqnum ar 0)
+            (pvars, nv, TCon n)
+            (let !(nv1, args) = freshTVarList nv ar in (pvars, nv1, TData n args)))
+        (C.None -> (C.cmPut n (TVar nv) pvars, nv + 1, TVar nv)))
+styToType known pvars !nv (A.STyCon n args) =
+  let !(pv1, nv1, targs) = styToTypeList known pvars nv args in
+  (pv1, nv1, TData n targs)
+
+styToTypeList _ pvars !nv Nil = (pvars, nv, Nil)
+styToTypeList known pvars !nv (Cons s rest) =
+  let !(pv1, nv1, t) = styToType known pvars nv s,
+      !(pv2, nv2, ts) = styToTypeList known pv1 nv1 rest in
+  (pv2, nv2, Cons t ts)
+
+freshTVarList !nv !n =
+  if (n <= 0) (nv, Nil)
+    (let !(nv1, rest) = freshTVarList (nv + 1) (n - 1) in (nv1, Cons (TVar nv) rest))
+
+initParamVars ps = initParamVarsAt 0 ps C.cmEmpty
+initParamVarsAt !i Nil m = (i, m)
+initParamVarsAt !i (Cons p rest) m = initParamVarsAt (i + 1) rest (C.cmPut p (TVar i) m)
+
+// The standard list declaration `::list = Nil | Cons x xs` (lib/stdlib.cfp,
+// lib/list.spp, many programs) is the built-in list: Nil and Cons keep their
+// schemes from primSchemeList ([a]), otherwise a declared list (untyped, so
+// `Cons :: a -> b -> list`) and a list literal or comprehension ([a]) do not
+// unify (5 December 2026).
+adtSchemes known adts =
+  C.foldl (\m (A.SAdt n ps cs) -> C.foldl (conSchemeAdd known n ps) m cs) C.cmEmpty
+    (C.filter (\a -> boolNot (isBuiltinListAdt a)) adts)
+
+isBuiltinListAdt (A.SAdt n ps cs) =
+  T.charsEq n ['list'] /\ C.isNil ps /\
+  C.all (\(A.SAdtCon cn _ _) -> T.charsEq cn ['Nil'] \/ T.charsEq cn ['Cons']) cs
+
+conSchemeAdd known adtName ps m (A.SAdtCon cn flags fields) =
+  let !(nv0, pvars) = initParamVars ps,
+      resT = if (C.isNil ps) (TCon adtName) (TData adtName (C.map (\i -> TVar i) (C.range 0 (C.length ps)))) in
+  if (C.isNil fields)
+    (let !(nv1, fts) = freshTVarList nv0 (C.length flags),
+         ty = C.foldr (\a b -> TFun a b) resT fts in
+     C.cmPut cn (generalize ty) m)
+    (let !(_, _, fts) = styToTypeList known pvars nv0 (C.map A.scfTy fields),
+         ty = C.foldr (\a b -> TFun a b) resT fts in
+     C.cmPut cn (generalize ty) m)
+
+recordAccessorSchemes known groups adts =
+  let gset = C.cmSetAll (C.map A.sfgName groups) C.cmEmpty in
+  C.foldl (\(dropAcc, schAcc) (A.SAdt tn ps cs) ->
+    case cs
+      (Cons (A.SAdtCon _ _ fields) Nil ->
+        if (C.isNil fields)
+          (dropAcc, schAcc)
+          (let !(nv0, pvars) = initParamVars ps,
+               recT = TCon tn in
+           C.foldl (\(da, sa) (A.SConField _ g st sty) ->
+             let !(_, _, fty) = styToType known pvars nv0 sty,
+                 !(da1, sa1) = if (boolNot (C.isNil g) /\ C.cmHas g gset)
+                                 (Cons g da, C.cmPut g (generalize (TFun recT fty)) sa)
+                                 (da, sa),
+                 !(da2, sa2) = if (boolNot (C.isNil st) /\ C.cmHas st gset)
+                                 (Cons st da1, C.cmPut st (generalize (TFun recT (TFun fty recT))) sa1)
+                                 (da1, sa1) in
+             (da2, sa2)) (dropAcc, schAcc) fields))
+      (_ -> (dropAcc, schAcc))) (Nil, C.cmEmpty) adts
+
+// == packT / unpackT Type Text Parsing =======================================
+
+// lib/values.spp (module Values); the old name waarden__ (lib/waarden.spp) too.
+isTyPack n = T.charsEq n ['values__packT'] \/ T.charsEq n ['waarden__packT']
+isTyPackName n = isTyPack n \/ T.charsEq n ['values__unpackT'] \/ T.charsEq n ['waarden__unpackT']
+
+tyTextToks Nil = Nil
+tyTextToks (Cons c rest)
+  | T.isSpace c = tyTextToks rest
+  | eqnum c '[' = Cons '[' (Cons ' ' (tyTextToks rest))
+  | eqnum c ']' = Cons ']' (Cons ' ' (tyTextToks rest))
+  | eqnum c '(' = Cons '(' (Cons ' ' (tyTextToks rest))
+  | eqnum c ')' = Cons ')' (Cons ' ' (tyTextToks rest))
+  | T.isIdentChar c \/ eqnum c '.' =
+    let !(w, r2) = takeTyWord (Cons c Nil) rest in
+    C.append w (Cons ' ' (tyTextToks r2))
+  | otherwise = Cons ',' (tyTextToks rest)
+
+takeTyWord acc (Cons c rest) =
+  if (T.isIdentChar c \/ eqnum c '.') (takeTyWord (Cons c acc) rest) (C.reverse acc, Cons c rest)
+takeTyWord acc Nil = (C.reverse acc, Nil)
+
+parseTyText words = parseTyTextExpr words
+
+splitSpWords cs = C.filter (\w -> boolNot (C.isNil w)) (T.charsSplit ' ' cs)
+
+parseTyTextExpr (Cons w rest)
+  | T.charsEq w ['('] =
+    case (parseTyTextExpr rest)
+      (C.Some pair ->
+        case pair
+          ((t, r1) ->
+            case r1
+              (Cons r r2 -> if (T.charsEq r [')']) (C.Some (t, r2)) C.None)
+              (_ -> C.None)))
+      (_ -> C.None)
+  | T.charsEq w ['['] =
+    case (parseTyTextExpr rest)
+      (C.Some pair ->
+        case pair
+          ((t, r1) ->
+            case r1
+              (Cons r r2 -> if (T.charsEq r [']']) (C.Some (A.STyList t, r2)) C.None)
+              (_ -> C.None)))
+      (_ -> C.None)
+  | T.charsEq w [')'] \/ T.charsEq w [']'] \/ T.charsEq w [','] = C.None
+  | P.isUpperStart w = parseTyTextArgs w Nil rest
+  | otherwise = C.Some (A.STyVar w, rest)
+parseTyTextExpr Nil = C.None
+
+parseTyTextArgs n acc Nil = C.Some (A.STyCon n (C.reverse acc), Nil)
+parseTyTextArgs n acc (Cons w rest)
+  | T.charsEq w [')'] \/ T.charsEq w [']'] = C.Some (A.STyCon n (C.reverse acc), Cons w rest)
+  | T.charsEq w ['('] \/ T.charsEq w ['['] =
+    case (parseTyTextExpr (Cons w rest))
+      (C.Some (a, r2) -> parseTyTextArgs n (Cons a acc) r2)
+      (C.None -> C.None)
+  | T.charsEq w [','] = C.None
+  | P.isUpperStart w = parseTyTextArgs n (Cons (A.STyCon w Nil) acc) rest
+  | otherwise = parseTyTextArgs n (Cons (A.STyVar w) acc) rest
+
+styConNames (A.STyCon n args) = Cons n (C.concatMap styConNames args)
+styConNames (A.STyList e) = styConNames e
+styConNames (A.STyVar _) = Nil
+
+schemeRetName (TFun _ r) = schemeRetName r
+schemeRetName (TCon n) = C.Some n
+schemeRetName (TData n args) = C.Some n
+schemeRetName _ = C.None
+
+typeExistsInSchemes schemes name =
+  T.charsHas '.' name \/ C.isSome (styFromBuiltin name) \/
+  C.any (\(Scheme _ ty) -> case (schemeRetName ty) (C.Some rn -> T.charsEq rn name) (C.None -> False)) (C.cmVals schemes)
+
+// The type of a packT/unpackT type text, with its type variables (and an
+// unknown dotted type from another program, `D.Event`) numbered from `nt`, the
+// next free variable of the inference: from 0 they captured variables already
+// in use (`W.unpackT "D.Event" s` came out as `[[Str]]`, 5 December 2026).
+::TyText = TyTextOk !ty !nt | TyTextErr !msg
+
+typeFromText known schemes !nt txt =
+  let ws = splitSpWords (tyTextToks txt),
+      quoted = C.append ['type text "'] (C.append txt ['": ']) in
+  case (parseTyTextExpr ws)
+    (C.Some (sty, Nil) ->
+      case (C.filter (\c -> boolNot (typeExistsInSchemes schemes c)) (styConNames sty))
+        (Nil -> let !(_, nt1, ty) = styToType known C.cmEmpty nt sty in TyTextOk ty nt1)
+        (Cons c _ -> TyTextErr (C.append quoted (C.append ['unknown type '] c))))
+    (_ -> TyTextErr (C.append quoted ['not a valid type']))
+
+// == Inference State & Helpers ===============================================
+
+::InfSt = InfSt !ok !err !sub !nt !eqs
+
+infOk (InfSt ok _ _ _ _) = ok
+infErr (InfSt _ er _ _ _) = er
+infSub (InfSt _ _ s _ _) = s
+infNt (InfSt _ _ _ n _) = n
+infEqs (InfSt _ _ _ _ eqs) = eqs
+
+infFail msg (InfSt _ _ s nt eqs) = InfSt False msg s nt eqs
+
+unifyInto st a b =
+  if (boolNot (infOk st))
+    st
+    (case (unify (infSub st) a b)
+      (UnifyOk s2 -> case st (InfSt _ _ _ nt eqs -> InfSt True Nil s2 nt eqs))
+      (UnifyErr m -> infFail m st))
+
+// == Binary numeric join (+ - * / % < <= > >= /\ \/) ========================
+
+isArithOp o =
+  T.charsEq o ['+'] \/ T.charsEq o ['-'] \/ T.charsEq o ['*'] \/
+  T.charsEq o ['/'] \/ T.charsEq o ['%']
+
+isRelOp o =
+  T.charsEq o ['<'] \/ T.charsEq o ['<='] \/ T.charsEq o ['>'] \/
+  T.charsEq o ['>='] \/ T.charsEq o A.slashBackslash \/ T.charsEq o A.backslashSlash
+
+binNumCon c =
+  T.charsEq c ['Num'] \/ T.charsEq c ['Float'] \/ T.charsEq c ['Num?'] \/
+  T.charsEq c ['Char'] \/ T.charsEq c ['Bool']
+
+binLooseCon c t = if (T.charsEq c ['Num'] \/ T.charsEq c ['Float']) numAnyT t
+
+binJoinCons a b =
+  if (T.charsEq a ['Float'] \/ T.charsEq b ['Float'])
+    floatT
+    (if (T.charsEq a ['Num?'] /\ T.charsEq b ['Num?']) numAnyT numT)
+
+inferBinOp schemes known env st o a b expected =
+  let nt0 = infNt st,
+      ta = TVar nt0,
+      tb = TVar (nt0 + 1),
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 2) eqs),
+      st1 = inferExpr schemes known env st0 a ta,
+      st2 = inferExpr schemes known env st1 b tb in
+  if (boolNot (infOk st2))
+    st2
+    (let za = applySub (infSub st2) ta,
+         zb = applySub (infSub st2) tb,
+         !(st3, joined) = binJoinOperands st2 za zb in
+     if (boolNot (infOk st3))
+       st3
+       (let resT = if (isRelOp o) boolT joined in unifyInto st3 resT expected))
+
+binJoinOperands st (TErr _) _ = (st, numAnyT)
+binJoinOperands st _ (TErr _) = (st, numAnyT)
+binJoinOperands st ta tb = binJoinZonked st ta tb
+
+binJoinZonked st (TVar n) (TVar m) =
+  let st1 = unifyInto st (TVar n) numAnyT,
+      st2 = unifyInto st1 (TVar m) numAnyT in
+  (st2, numAnyT)
+binJoinZonked st (TVar n) (TCon b) =
+  if (binNumCon b)
+    (unifyInto st (TVar n) (binLooseCon b (TCon b)), binJoinCons b b)
+    (infFail (C.append ['numeric operator on non-numeric type '] (printType (TCon b))) st, numAnyT)
+binJoinZonked st (TCon a) (TVar n) =
+  if (binNumCon a)
+    (unifyInto st (TVar n) (binLooseCon a (TCon a)), binJoinCons a a)
+    (infFail (C.append ['numeric operator on non-numeric type '] (printType (TCon a))) st, numAnyT)
+binJoinZonked st (TCon a) (TCon b) =
+  if (binNumCon a /\ binNumCon b)
+    (st, binJoinCons a b)
+    (infFail (C.append ['numeric operator on '] (C.append (printType (TCon a)) (C.append [' and '] (printType (TCon b))))) st, numAnyT)
+binJoinZonked st ta tb =
+  (infFail (C.append ['numeric operator on non-numeric types '] (C.append (printType ta) (C.append [' and '] (printType tb)))) st, numAnyT)
+
+// == Expression Type Inference ===============================================
+
+inferExpr _ _ _ st (A.SNum _) expected = unifyInto st numT expected
+inferExpr _ _ _ st (A.SChar _) expected = unifyInto st charT expected
+inferExpr _ _ _ st (A.SBool _) expected = unifyInto st boolT expected
+inferExpr _ _ _ st (A.SFloatLit _) expected = unifyInto st floatT expected
+inferExpr _ _ _ st (A.SStr _) expected = unifyInto st strT expected
+inferExpr _ _ _ st A.SNoMatch _ = st
+inferExpr _ _ env st (A.SVar v) expected =
+  case (C.cmGet v env)
+    (C.Some t -> unifyInto st t expected)
+    (C.None -> infFail (C.append ['unbound variable '] v) st)
+inferExpr schemes known env st (A.SIf c t e) expected =
+  let st1 = inferExpr schemes known env st c numT,
+      st2 = inferExpr schemes known env st1 t expected in
+  inferExpr schemes known env st2 e expected
+inferExpr schemes known env st (A.SApp n args) expected =
+  if (isTyPackName n)
+    (inferPackAnnotated schemes known env st n args expected)
+    (inferCall schemes known env st n args expected)
+inferExpr schemes known env st (A.SCt n args) expected =
+  inferCall schemes known env st n args expected
+inferExpr schemes known env st (A.SEq _ eqId a b) expected =
+  let nt0 = infNt st,
+      tv = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs ->
+              let eqs2 = if (eqId > 0) (Cons (eqId, tv) eqs) eqs in
+              InfSt ok er sub (nt0 + 1) eqs2),
+      st1 = inferExpr schemes known env st0 a tv,
+      st2 = inferExpr schemes known env st1 b tv in
+  unifyInto st2 boolT expected
+inferExpr schemes known env st (A.SPrim o (Cons a (Cons b _))) expected
+  | isArithOp o \/ isRelOp o = inferBinOp schemes known env st o a b expected
+  | T.charsEq o ['<#>'] =
+    let nt0 = infNt st,
+        st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+        st1 = inferExpr schemes known env st0 a (TVar nt0) in
+    inferExpr schemes known env st1 b expected
+  | T.charsEq o A.eqOp \/ T.charsEq o A.neqOp =
+    let nt0 = infNt st,
+        tv = TVar nt0,
+        st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+        st1 = inferExpr schemes known env st0 a tv,
+        st2 = inferExpr schemes known env st1 b tv in
+    unifyInto st2 boolT expected
+  | otherwise = infFail (C.append ['unknown primitive operator '] o) st
+inferExpr schemes known env st (A.SCase sc bs) expected =
+  let nt0 = infNt st,
+      scT = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+      st1 = inferExpr schemes known env st0 sc scT in
+  inferBranches schemes known env st1 bs scT expected
+inferExpr schemes known env st (A.SLet lbs body) expected =
+  let !(env2, st1, binds) = allocLetVars env st lbs Nil,
+      st2 = inferLetBinds schemes known env2 st1 binds in
+  inferExpr schemes known env2 st2 body expected
+inferExpr schemes known env st (A.STry b h) expected =
+  let nt0 = infNt st,
+      plT = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+      st1 = inferExpr schemes known env st0 b expected in
+  inferExpr schemes known env st1 h (TFun plT expected)
+inferExpr schemes known env st (A.SThrow nr p) _ =
+  let nt0 = infNt st,
+      plT = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+      st1 = inferExpr schemes known env st0 nr numT in
+  inferExpr schemes known env st1 p plT
+inferExpr schemes known env st (A.SLambda ps body) expected =
+  let !(nt1, pTs) = freshTVarList (infNt st) (C.length ps),
+      resT = TVar nt1,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt1 + 1) eqs),
+      lamT = C.foldr (\a b -> TFun a b) resT pTs,
+      st1 = unifyInto st0 lamT expected,
+      env2 = extendEnvList ps pTs env in
+  inferExpr schemes known env2 st1 body resT
+inferExpr schemes known env st (A.SListComp hd qs) expected =
+  let nt0 = infNt st,
+      elT = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+      st1 = unifyInto st0 (TList elT) expected,
+      !(st2, env2) = inferQuals schemes known env st1 qs in
+  inferExpr schemes known env2 st2 hd elT
+inferExpr _ _ _ st _ _ = st
+
+extendEnvList Nil _ env = env
+extendEnvList (Cons p ps) (Cons t ts) env = extendEnvList ps ts (C.cmPut p t env)
+extendEnvList _ _ env = env
+
+inferPackAnnotated schemes known env st n args expected =
+  case args
+    (Cons (A.SStr txt) _ ->
+      case (typeFromText known schemes (infNt st) txt)
+        (TyTextOk ty nt1 ->
+          let annTy = if (isTyPack n)
+                        (TFun strT (TFun ty strT))
+                        (TFun strT (TFun strT ty)),
+              st1 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub nt1 eqs) in
+          applyCallArgs schemes known env st1 annTy args expected)
+        (TyTextErr msg -> infFail msg st))
+    (_ -> inferCall schemes known env st n args expected)
+
+inferCall schemes known env st n args expected =
+  case (C.cmGet n env)
+    (C.Some t -> applyCallArgs schemes known env st t args expected)
+    (C.None ->
+      case (C.cmGet n schemes)
+        (C.Some sch ->
+          let !(t, nt1) = instantiate sch (infNt st),
+              st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub nt1 eqs) in
+          applyCallArgs schemes known env st0 t args expected)
+        (C.None -> infFail (C.append ['unknown name '] n) st))
+
+applyCallArgs _ _ _ st fTy Nil expected = unifyInto st fTy expected
+applyCallArgs schemes known env st fTy (Cons arg rest) expected =
+  if (boolNot (infOk st))
+    st
+    (let nt0 = infNt st,
+         argT = TVar nt0,
+         ranT = TVar (nt0 + 1),
+         st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 2) eqs),
+         st1 = unifyInto st0 fTy (TFun argT ranT),
+         st2 = inferExpr schemes known env st1 arg argT in
+     applyCallArgs schemes known env st2 ranT rest expected)
+
+inferBranches _ _ _ st Nil _ _ = st
+inferBranches schemes known env st (Cons (A.SCaseBranch con vs body) rest) scT expected =
+  if (boolNot (infOk st))
+    st
+    (if (T.charsEq con ['_'])
+       (let st1 = inferExpr schemes known env st body expected in
+        inferBranches schemes known env st1 rest scT expected)
+       (case (C.cmGet con schemes)
+         (C.None -> infFail (C.append ['unknown constructor '] con) st)
+         (C.Some sch ->
+           let !(cty, nt1) = instantiate sch (infNt st),
+               st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub nt1 eqs),
+               !(st1, vTs, resT) = peelConArrow st0 cty (C.length vs),
+               st2 = unifyInto st1 scT resT,
+               env2 = extendEnvList vs vTs env,
+               st3 = inferExpr schemes known env2 st2 body expected in
+           inferBranches schemes known env st3 rest scT expected)))
+
+peelConArrow st ty 0 = (st, Nil, ty)
+peelConArrow st ty !k =
+  let nt0 = infNt st,
+      at = TVar nt0,
+      rt = TVar (nt0 + 1),
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 2) eqs),
+      st1 = unifyInto st0 ty (TFun at rt),
+      !(st2, restTs, finT) = peelConArrow st1 rt (k - 1) in
+  (st2, Cons at restTs, finT)
+
+allocLetVars env st Nil acc = (env, st, C.reverse acc)
+allocLetVars env st (Cons (A.SLetBinding n _ rhs) rest) acc =
+  let nt0 = infNt st,
+      tv = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs) in
+  allocLetVars (C.cmPut n tv env) st0 rest (Cons (tv, rhs) acc)
+
+inferLetBinds _ _ _ st Nil = st
+inferLetBinds schemes known env st (Cons (t, rhs) rest) =
+  let st1 = inferExpr schemes known env st rhs t in
+  inferLetBinds schemes known env st1 rest
+
+inferQuals _ _ env st Nil = (st, env)
+inferQuals schemes known env st (Cons (A.SFilter cond) rest) =
+  let st1 = inferExpr schemes known env st cond numT in
+  inferQuals schemes known env st1 rest
+inferQuals schemes known env st (Cons (A.SGen pat genExpr) rest) =
+  let nt0 = infNt st,
+      patT = TVar nt0,
+      st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt0 + 1) eqs),
+      st1 = inferExpr schemes known env st0 genExpr (TList patT),
+      !(st2, env2) = checkPattern schemes env st1 pat patT in
+  inferQuals schemes known env2 st2 rest
+
+checkPattern _ env st (A.PVar n _) patT = (st, C.cmPut n patT env)
+checkPattern _ env st A.PWild _ = (st, env)
+checkPattern _ env st (A.PLit _) patT = (unifyInto st numT patT, env)
+checkPattern schemes env st (A.PCon con args) patT =
+  case (C.cmGet con schemes)
+    (C.None -> (infFail (C.append ['unknown constructor in pattern: '] con) st, env))
+    (C.Some sch ->
+      let !(cty, nt1) = instantiate sch (infNt st),
+          st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub nt1 eqs),
+          !(st1, aTs, resT) = peelConArrow st0 cty (C.length args),
+          st2 = unifyInto st1 patT resT in
+      checkPatArgs schemes env st2 args aTs)
+
+checkPatArgs _ env st Nil _ = (st, env)
+checkPatArgs schemes env st (Cons p ps) (Cons t ts) =
+  let !(st1, env1) = checkPattern schemes env st p t in
+  checkPatArgs schemes env1 st1 ps ts
+checkPatArgs _ env st _ _ = (st, env)
+
+// == Clean up unused applyArgs duplicate above ==
+
+// == Call Graph & Kosaraju SCC + Kahn Topological Sort =======================
+
+// The calls of a function to other top-level functions (`gset`), for the
+// call graph. A name bound locally (parameter, case or lambda variable, let,
+// generator) shadows a function of the same name, as in inferExpr: `mymap f xs
+// = ... f x ...` does not call a top-level `f` (otherwise mymap and f would be
+// one SCC and be typed monomorphically together; 5 December 2026).
+collectCallsExpr gset bound acc (A.SApp n as) =
+  let acc1 = if (C.cmHas n gset /\ boolNot (C.cmHas n bound)) (Cons n acc) acc in
+  C.foldl (collectCallsExpr gset bound) acc1 as
+collectCallsExpr gset bound acc (A.SCt n as) =
+  let acc1 = if (C.cmHas n gset /\ boolNot (C.cmHas n bound)) (Cons n acc) acc in
+  C.foldl (collectCallsExpr gset bound) acc1 as
+collectCallsExpr gset bound acc (A.SIf c t e) =
+  collectCallsExpr gset bound (collectCallsExpr gset bound (collectCallsExpr gset bound acc c) t) e
+collectCallsExpr gset bound acc (A.SPrim _ as) = C.foldl (collectCallsExpr gset bound) acc as
+collectCallsExpr gset bound acc (A.SEq _ _ a b) = collectCallsExpr gset bound (collectCallsExpr gset bound acc a) b
+collectCallsExpr gset bound acc (A.SCase sc bs) =
+  C.foldl (\a (A.SCaseBranch _ vs b) -> collectCallsExpr gset (C.cmSetAll vs bound) a b) (collectCallsExpr gset bound acc sc) bs
+collectCallsExpr gset bound acc (A.SLet lbs b) =
+  let bound1 = C.cmSetAll (C.map (\(A.SLetBinding nm _ _) -> nm) lbs) bound in
+  collectCallsExpr gset bound1 (C.foldl (\a (A.SLetBinding _ _ r) -> collectCallsExpr gset bound1 a r) acc lbs) b
+collectCallsExpr gset bound acc (A.STry b h) = collectCallsExpr gset bound (collectCallsExpr gset bound acc b) h
+collectCallsExpr gset bound acc (A.SThrow nr p) = collectCallsExpr gset bound (collectCallsExpr gset bound acc nr) p
+collectCallsExpr gset bound acc (A.SLambda ps b) = collectCallsExpr gset (C.cmSetAll ps bound) acc b
+collectCallsExpr gset bound acc (A.SListComp hd qs) = collectCallsQuals gset bound acc hd qs
+collectCallsExpr _ _ acc _ = acc
+
+collectCallsQuals gset bound acc hd Nil = collectCallsExpr gset bound acc hd
+collectCallsQuals gset bound acc hd (Cons q rest) =
+  case q
+    (A.SGen pat e -> collectCallsQuals gset (C.cmSetAll (A.patVars pat) bound) (collectCallsExpr gset bound acc e) hd rest)
+    (A.SFilter e -> collectCallsQuals gset bound (collectCallsExpr gset bound acc e) hd rest)
+
+collectCallsGroup gset (A.SFuncGroup _ cs _) =
+  C.foldl (\acc (A.SClause _ ps rhs) ->
+    let bound = C.cmSetAll (A.patVarsList ps) C.cmEmpty in
+    case rhs
+      (A.SPlain b -> collectCallsExpr gset bound acc b)
+      (A.SGuardedClosed gs eb -> collectCallsExpr gset bound (C.foldl (\a (A.SGuard c b) -> collectCallsExpr gset bound (collectCallsExpr gset bound a c) b) acc gs) eb)
+      (A.SGuardedOpen gs -> C.foldl (\a (A.SGuard c b) -> collectCallsExpr gset bound (collectCallsExpr gset bound a c) b) acc gs)) Nil cs
+
+nubInts xs = nubIntsAcc C.imEmpty xs Nil
+nubIntsAcc _ Nil acc = C.reverse acc
+nubIntsAcc seen (Cons x r) acc =
+  if (C.imHas x seen) (nubIntsAcc seen r acc) (nubIntsAcc (C.imPut x True seen) r (Cons x acc))
+
+buildGraphs groups =
+  let n = C.length groups,
+      idxMap = C.foldl (\m (i, g) -> C.cmPut (A.sfgName g) i m) C.cmEmpty (C.zipIdx groups),
+      gset = C.cmSetAll (C.map A.sfgName groups) C.cmEmpty,
+      !(adj, rev) = C.foldl (\(af, rf) (i, g) ->
+        let cs = nubInts (C.map (\nm -> C.cmGetOr nm (0 - 1) idxMap) (collectCallsGroup gset g)),
+            af1 = C.imPut i cs af,
+            rf1 = C.foldl (\rm c -> C.imPut c (Cons i (C.optOr Nil (C.imGet c rm))) rm) rf cs in
+        (af1, rf1)) (C.imEmpty, C.imEmpty) (C.zipIdx groups) in
+  (n, adj, rev)
+
+dfs1 !n adj !i (vis, order) =
+  if (i >= n)
+    order
+    (if (C.imHas i vis)
+       (dfs1 n adj (i + 1) (vis, order))
+       (let !(vis1, ord1) = dfsVisit adj i vis order in
+        dfs1 n adj (i + 1) (vis1, ord1)))
+
+dfsVisit adj !u vis order =
+  let vis1 = C.imPut u True vis,
+      nbrs = C.optOr Nil (C.imGet u adj),
+      !(vis2, ord2) = C.foldl (\(v, o) w -> if (C.imHas w v) (v, o) (dfsVisit adj w v o)) (vis1, order) nbrs in
+  (vis2, Cons u ord2)
+
+dfs2 _ Nil vis acc = C.reverse acc
+dfs2 rev (Cons u rest) vis acc =
+  if (C.imHas u vis)
+    (dfs2 rev rest vis acc)
+    (let !(vis1, comp) = dfsVisit rev u vis Nil in
+     dfs2 rev rest vis1 (Cons comp acc))
+
+kosaraju !n adj rev =
+  let order = dfs1 n adj 0 (C.imEmpty, Nil) in
+  dfs2 rev order C.imEmpty Nil
+
+// Topological sort on condensed SCC DAG (callees before callers)
+topoOrderSccs adj sccs =
+  let k = C.length sccs,
+      compOf = C.foldl (\m (cid, cs) -> C.foldl (\m2 u -> C.imPut u cid m2) m cs) C.imEmpty (C.zipIdx sccs),
+      !(needMap, rdepMap) = C.foldl (\(nm, rm) (cid, cs) ->
+        let deps = nubInts (C.filter (\dc -> neqnum dc cid /\ dc >= 0)
+                     (C.concatMap (\u -> C.map (\w -> C.optOr (0 - 1) (C.imGet w compOf)) (C.optOr Nil (C.imGet u adj))) cs)),
+            nm1 = C.imPut cid (C.length deps) nm,
+            rm1 = C.foldl (\m d -> C.imPut d (Cons cid (C.optOr Nil (C.imGet d m))) m) rm deps in
+        (nm1, rm1)) (C.imEmpty, C.imEmpty) (C.zipIdx sccs),
+      ready = C.filter (\cid -> eqnum (C.optOr 0 (C.imGet cid needMap)) 0) (C.range 0 k),
+      ord = kahnLoop needMap rdepMap ready C.imEmpty Nil,
+      sccArr = C.foldl (\m (cid, cs) -> C.imPut cid cs m) C.imEmpty (C.zipIdx sccs) in
+  C.map (\cid -> C.optOr Nil (C.imGet cid sccArr)) ord
+
+kahnLoop _ _ Nil _ acc = C.reverse acc
+kahnLoop needMap rdepMap (Cons cid q) done acc =
+  if (C.imHas cid done)
+    (kahnLoop needMap rdepMap q done acc)
+    (let done1 = C.imPut cid True done,
+         users = C.optOr Nil (C.imGet cid rdepMap),
+         !(need1, q1) = C.foldl (\(nm, qq) u ->
+           let !c = C.optOr 0 (C.imGet u nm) - 1,
+               nm2 = C.imPut u c nm in
+           (nm2, if (eqnum c 0) (Cons u qq) qq)) (needMap, q) users in
+     kahnLoop need1 rdepMap q1 done1 (Cons cid acc))
+
+// == Per-SCC Inference =======================================================
+
+inferGroup clausesKnown schemes known phEnv st (A.SFuncGroup fname cs _) =
+  let !ar = case cs (Cons (A.SClause _ ps _) _ -> C.length ps) (Nil -> 0),
+      !sameAr = C.all (\(A.SClause _ ps _) -> eqnum (C.length ps) ar) cs in
+  if (boolNot sameAr)
+    (infFail ['clauses have different parameter counts'] st, TCon ['_'])
+    (let !(nt1, pTs) = freshTVarList (infNt st) ar,
+         resT = TVar nt1,
+         ownTy = C.foldr (\a b -> TFun a b) resT pTs,
+         st0 = case st (InfSt ok er sub _ eqs -> InfSt ok er sub (nt1 + 1) eqs),
+         st1 = C.foldl (\s (A.SClause _ ps rhs) ->
+           let !(s1, env1) = checkPatArgs schemes phEnv s ps pTs in
+           inferRhs schemes known env1 s1 rhs resT) st0 cs,
+         phT = C.cmGetOr fname resT phEnv,
+         st2 = unifyInto st1 phT ownTy in
+     (st2, ownTy))
+
+inferRhs schemes known env st (A.SPlain b) expected =
+  inferExpr schemes known env st b expected
+inferRhs schemes known env st (A.SGuardedClosed gs eb) expected =
+  let st1 = C.foldl (\s (A.SGuard c b) ->
+              let s1 = inferExpr schemes known env s c numT in
+              inferExpr schemes known env s1 b expected) st gs in
+  inferExpr schemes known env st1 eb expected
+inferRhs schemes known env st (A.SGuardedOpen gs) expected =
+  C.foldl (\s (A.SGuard c b) ->
+    let s1 = inferExpr schemes known env s c numT in
+    inferExpr schemes known env s1 b expected) st gs
+
+// Classify zonked operand type into eqClassMap code:
+// 0 = EqPrim (Num, Num?, Char, Bool, Float -> raw VM ==/!=)
+// 1 = EqStr  (Str -> strcmp)
+// 2 = EqDeep (ADTs, Lists, Tuples, TVar, TErr -> __deepEq/__deepNeq)
+classifyEqType (TCon c)
+  | isNumLikeCon c \/ isFloatCon c = 0
+  | T.charsEq c ['Str'] = 1
+  | otherwise = 2
+classifyEqType _ = 2
+
+// The return-kind hint of a function of arity `n` with type `ty`, in the code
+// of the hints file and RTB2 (core_lib decodeKind, rtb_read decodeHint):
+// 3 = KhNonPtr when the result after exactly n arguments is a number, char,
+// bool or float, 0 = no hint. Never KhInt (1): tcCompat lets Num, Char and
+// Bool unify, so a "Num" function can return a char (tag 11, not an int), and
+// with fewer arrows than parameters the result is a closure (5 December 2026).
+retKindHint !n ty =
+  if (n > 0)
+    (case ty (TFun _ r -> retKindHint (n - 1) r) (_ -> 0))
+    (case ty
+      (TCon c -> if (isNumLikeCon c \/ isFloatCon c) 3 0)
+      (_ -> 0))
+
+groupArity g =
+  case (A.sfgClauses g) (Cons (A.SClause _ ps _) _ -> C.length ps) (Nil -> 0)
+
+inferSccs _ _ _ Nil sub _ schemes eqMap khAcc resAcc = (schemes, eqMap, khAcc, resAcc)
+inferSccs grpArr known dynDrop (Cons comp rest) sub !nt schemes eqMap khAcc resAcc =
+  let !(phEnv, nt1) = C.foldl (\(env, n) idx ->
+        let nm = A.sfgName (C.optOr (A.SFuncGroup Nil Nil False) (C.imGet idx grpArr)) in
+        (C.cmPut nm (TVar n) env, n + 1)) (C.cmEmpty, nt) comp,
+      !(sub2, nt2, schemes2, eqs2, kh2, res2) =
+        inferCompMembers grpArr known schemes phEnv sub nt1 comp Nil khAcc resAcc,
+      !(schemes3, kh3, res3) =
+        if (C.length comp > 1) (regeneralizeComp grpArr phEnv sub2 schemes2 kh2 res2) (schemes2, kh2, res2),
+      // the == of the whole SCC with its final substitution (a later member can
+      // still fix the type of an earlier member's comparison)
+      eqMap3 = C.foldl (\m (eid, tv) -> C.imPut eid (classifyEqType (applySub sub2 tv)) m) eqMap eqs2 in
+  inferSccs grpArr known dynDrop rest sub2 nt2 schemes3 eqMap3 kh3 res3
+
+// Mutually recursive functions (an SCC with more than one member): each member
+// was generalized right after its own inference, before the later members
+// constrained the shared placeholders, so `take` in `take n xs = ... takePos n xs`
+// / `takePos ... take (n - 1) ys` came out as `Num -> a -> [b]`. Generalize
+// every successful member again with the substitution of the whole SCC
+// (5 December 2026). A member that failed keeps its error.
+regeneralizeComp grpArr phEnv sub schemes khAcc resAcc =
+  let isMember nm = C.cmHas nm phEnv,
+      final nm = applySub sub (C.cmGetOr nm (TCon ['_']) phEnv),
+      res1 = C.map (\(idx, fname, ok, sch) ->
+               if (ok /\ isMember fname) (idx, fname, ok, generalize (final fname)) (idx, fname, ok, sch)) resAcc,
+      schemes1 = C.foldl (\m (_, fname, ok, sch) -> if (ok /\ isMember fname) (C.cmPut fname sch m) m) schemes res1,
+      arityOf idx = groupArity (C.optOr (A.SFuncGroup Nil Nil False) (C.imGet idx grpArr)),
+      khOthers = C.filter (\(fname, _) -> boolNot (isMember fname)) khAcc,
+      kh1 = C.foldl (\acc (idx, fname, ok, _) ->
+              let !rk = if (ok /\ isMember fname) (retKindHint (arityOf idx) (final fname)) 0 in
+              if (rk > 0) (Cons (fname, rk) acc) acc) khOthers res1 in
+  (schemes1, kh1, res1)
+
+// eqs: the (eqId, type) of the == of the members so far; inferSccs classifies
+// them with the substitution of the whole SCC.
+inferCompMembers _ _ schemes _ sub !nt Nil eqs khAcc resAcc = (sub, nt, schemes, eqs, khAcc, resAcc)
+inferCompMembers grpArr known schemes phEnv sub !nt (Cons idx rest) eqs khAcc resAcc =
+  let g = C.optOr (A.SFuncGroup Nil Nil False) (C.imGet idx grpArr),
+      fname = A.sfgName g,
+      st0 = InfSt True Nil sub nt Nil,
+      !(st1, ty1) = inferGroup (C.cmEmpty) schemes known phEnv st0 g in
+  if (infOk st1)
+    (let sub1 = infSub st1,
+         zonked = applySub sub1 ty1,
+         sch = generalize zonked,
+         rk = retKindHint (groupArity g) zonked,
+         kh1 = if (rk > 0) (Cons (fname, rk) khAcc) khAcc,
+         eqs1 = if (A.sfgIsCfp g) eqs (C.append (infEqs st1) eqs),
+         schemes1 = C.cmPut fname sch schemes in
+     inferCompMembers grpArr known schemes1 phEnv sub1 (infNt st1) rest eqs1 kh1 (Cons (idx, fname, True, sch) resAcc))
+    (let sch = Scheme 0 (TErr (infErr st1)),
+         schemes1 = C.cmPut fname sch schemes in
+     // On failure, discard partially-bound substitution changes for subsequent SCCs.
+     inferCompMembers grpArr known schemes1 phEnv sub (infNt st1) rest eqs khAcc (Cons (idx, fname, False, sch) resAcc))
+
+// == .cfp Compatibility Warnings =============================================
+
+conFieldWarnSet adts =
+  let m0 = C.cmSetAll (Cons ['Nil'] (Cons ['Cons'] (Cons ['True'] (Cons ['False'] Nil)))) C.cmEmpty in
+  C.foldl (\m (A.SAdt _ _ cs) -> C.foldl (\m2 (A.SAdtCon cn _ _) -> C.cmPut cn True m2) m cs) m0 adts
+
+unmarkCfp (Cons '%' rest) = rest
+unmarkCfp cs = cs
+
+cfpWarnings (A.SProgram gs adts _) schemes =
+  let cset = conFieldWarnSet adts in
+  C.concatMap (cfpWarnGroup cset) gs
+
+cfpWarnGroup cset (A.SFuncGroup fname cs isCfp) =
+  if (T.charsStartsWith ['__'] fname)
+    Nil
+    (C.concatMap (cfpWarnClause cset fname isCfp) cs)
+
+cfpWarnClause cset fname !isCfp (A.SClause _ ps rhs) =
+  let wHead = if isCfp (cfpWarnHeadPats fname ps) Nil,
+      wRhs = cfpWarnRhs cset fname rhs in
+  C.append wHead wRhs
+
+cfpWarnHeadPats _ Nil = Nil
+cfpWarnHeadPats fname (Cons (A.PCon con _) rest) =
+  Cons (fname, C.append ['warning: constructor '] (C.append con [' in clause head is a parameter name in .cfp']))
+       (cfpWarnHeadPats fname rest)
+cfpWarnHeadPats fname (Cons _ rest) = cfpWarnHeadPats fname rest
+
+cfpWarnRhs cset fname (A.SPlain b) = cfpWarnExpr cset fname b
+cfpWarnRhs cset fname (A.SGuardedClosed gs eb) =
+  C.append (C.concatMap (\(A.SGuard c b) -> C.append (cfpWarnExpr cset fname c) (cfpWarnExpr cset fname b)) gs)
+           (cfpWarnExpr cset fname eb)
+cfpWarnRhs cset fname (A.SGuardedOpen gs) =
+  C.concatMap (\(A.SGuard c b) -> C.append (cfpWarnExpr cset fname c) (cfpWarnExpr cset fname b)) gs
+
+cfpWarnExpr cset fname (A.SCase sc bs) =
+  C.append (cfpWarnExpr cset fname sc)
+    (C.concatMap (\(A.SCaseBranch con vs b) ->
+      let wVars = C.concatMap (\v ->
+            let uv = unmarkCfp v in
+            if (C.cmHas uv cset)
+              (Cons (fname, C.append ['warning: '] (C.append uv (C.append [' in branch '] (C.append con [' binds everything as a variable'])))) Nil)
+              Nil) vs in
+      C.append wVars (cfpWarnExpr cset fname b)) bs)
+cfpWarnExpr cset fname (A.SIf c t e) =
+  C.append (cfpWarnExpr cset fname c) (C.append (cfpWarnExpr cset fname t) (cfpWarnExpr cset fname e))
+cfpWarnExpr cset fname (A.SApp _ as) = C.concatMap (cfpWarnExpr cset fname) as
+cfpWarnExpr cset fname (A.SPrim _ as) = C.concatMap (cfpWarnExpr cset fname) as
+cfpWarnExpr cset fname (A.SEq _ _ a b) = C.append (cfpWarnExpr cset fname a) (cfpWarnExpr cset fname b)
+cfpWarnExpr cset fname (A.SCt _ as) = C.concatMap (cfpWarnExpr cset fname) as
+cfpWarnExpr cset fname (A.SLet lbs b) =
+  C.append (C.concatMap (\(A.SLetBinding _ _ r) -> cfpWarnExpr cset fname r) lbs) (cfpWarnExpr cset fname b)
+cfpWarnExpr cset fname (A.STry b h) = C.append (cfpWarnExpr cset fname b) (cfpWarnExpr cset fname h)
+cfpWarnExpr cset fname (A.SThrow nr p) = C.append (cfpWarnExpr cset fname nr) (cfpWarnExpr cset fname p)
+cfpWarnExpr cset fname (A.SLambda _ b) = cfpWarnExpr cset fname b
+cfpWarnExpr cset fname (A.SListComp hd qs) =
+  C.append (cfpWarnExpr cset fname hd)
+    (C.concatMap (\q -> case q (A.SGen _ e -> cfpWarnExpr cset fname e) (A.SFilter e -> cfpWarnExpr cset fname e)) qs)
+cfpWarnExpr _ _ _ = Nil
+
+// == Sort Results & Format Output ============================================
+
+sortResults xs = C.foldl insertRes Nil xs
+insertRes Nil item = Cons item Nil
+insertRes (Cons y ys) item =
+  let i1 = case item ((idx, _, _, _) -> idx),
+      i2 = case y ((idx, _, _, _) -> idx) in
+  if (i1 <= i2) (Cons item (Cons y ys)) (Cons y (insertRes ys item))
+
+::TcResult = TcResult !reportText !hasErrors !eqClassMap !kindHints !schemeLines
+
+tcReport (TcResult r _ _ _ _) = r
+tcHasErrors (TcResult _ e _ _ _) = e
+tcEqClassMap (TcResult _ _ m _ _) = m
+tcKindHints (TcResult _ _ _ k _) = k
+tcSchemeLines (TcResult _ _ _ _ s) = s
+
+formatResults Nil = (Nil, False)
+formatResults (Cons (_, fname, ok, sch) rest) =
+  let ty = case sch (Scheme _ t -> t),
+      !(rRest, hasErr) = formatResults rest,
+      line = if ok
+               (C.append fname (C.append [' :: '] (printType ty)))
+               (C.append fname (C.append [': ERROR: '] (printType ty))) in
+  (Cons line rRest, hasErr \/ boolNot ok)
+
+formatWarnings ws =
+  C.map (\(fname, msg) -> C.append fname (C.append [': WARNING: '] msg)) ws
+
+typecheckProgram (A.SProgram gs adts cafs) =
+  let known = knownTypes adts,
+      cSchemes = adtSchemes known adts,
+      !(accDrop, accSchemes) = recordAccessorSchemes known gs adts,
+      base0 = C.foldl (\m (k, v) -> C.cmPut k v m) baseSchemeMap (C.cmToList cSchemes),
+      base1 = C.foldl (\m (k, v) -> C.cmPut k v m) base0 (C.cmToList accSchemes),
+      dropSet = C.cmSetAll accDrop dynHelperSet,
+      workGs = C.filter (\g -> boolNot (C.cmHas (A.sfgName g) dropSet)) gs,
+      !(n, adj, rev) = buildGraphs workGs,
+      sccs = topoOrderSccs adj (kosaraju n adj rev),
+      grpArr = C.foldl (\m (i, g) -> C.imPut i g m) C.imEmpty (C.zipIdx workGs),
+      !(_, eqMap, khs, rawRes) = inferSccs grpArr known dropSet sccs C.imEmpty 0 base1 C.imEmpty Nil Nil,
+      sorted = sortResults rawRes,
+      !(resLines, hasErr) = formatResults sorted,
+      warnLines = formatWarnings (cfpWarnings (A.SProgram gs adts cafs) base1),
+      allLines = C.append resLines warnLines,
+      report = T.charsJoin (Cons 10 Nil) allLines in
+  TcResult report hasErr eqMap (C.reverse khs) resLines

@@ -1,0 +1,22 @@
+// lib/task_clock.spp -- time as a source of events on a share, for a task in
+// a notebook cell (the local driver of lib/task.spp).
+//
+//   import "lib/task_clock.spp" as Clock
+//   Clock.cell layout ms sh tick task
+//
+// Every ms milliseconds the event `tick` goes to the share sh (one that takes
+// events, K.shareWithEvents), as if from a sensor outside the tasks. Time is
+// not a task: the tasks only see the new versions of that share. Inputs and
+// buttons work as in K.cellWith. Kept out of lib/task.spp: the kernel has no
+// clock, only the driver does.
+module TaskClock
+import "lib/display.spp" as D
+import "lib/task.spp" as K
+
+cell layout !ms sh tick t = D.animated ms (K.run t) (clockStep sh tick) (K.cellViewRunning layout)
+
+clockStep sh tick ev r = case ev (D.Tick n -> emitNow sh tick r) (_ -> K.cellStep ev r)
+
+// An event for a share from outside the tasks: apply it to the store, then
+// let the tasks see the new version.
+emitNow sh e r = case r (K.Running t o -> K.settle 50 t (K.writtenStore (K.writeAll [K.Emit sh e ""] o Nil)))

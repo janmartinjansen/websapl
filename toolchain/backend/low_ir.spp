@@ -1,0 +1,1412 @@
+// Structured low-level IR, lowering, liveness analysis, and heap-check
+// coalescing for Toolchain v2. Zero C syntax strings in the IR.
+// All literals stay within 32 bits.
+module TcLowIr
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as A
+
+::list = Nil | Cons !x xs
+
+// == Operands & Typed Low-Level Expressions ==================================
+
+// kind: 0 = proven int, 1 = proven non-pointer (int/char/float), 2 = any cell
+::Op
+  = OpVar !id !name !kind !callee
+  | OpInt !val
+  | OpChar !code
+  | OpFloat !str
+  | OpCon0 !conIdx
+  | OpZero
+
+opIsVar (OpVar _ _ _ _) = True
+opIsVar _ = False
+
+opId (OpVar i _ _ _) = i
+opId _ = 0
+
+opName (OpVar _ n _ _) = n
+opName _ = Nil
+
+opKind (OpVar _ _ k _) = k
+opKind _ = 2
+
+opCallee (OpVar _ _ _ c) = c
+opCallee _ = Nil
+
+::LowExpr
+  = LeOp !op
+  | LeCaf !cafIdx
+  | LeField !scrut !fieldIdx
+  | LeFastArith !op !lhs !rhs
+  | LeSlowArith !op !lhs !rhs !mask
+  | LeFastCmp !op !lhs !rhs
+  | LeSlowEq !isNe !lhs !rhs
+  | LeSlowOrd !op !lhs !rhs !mask
+  | LePurePrim !name !args
+
+::LowCond
+  = LcExpr !op !provenInt
+  | LcCmp !op !lhs !rhs !cmpMode
+
+::AllocPrim
+  = ApMkStr !rawBytes
+  | ApRuntime !name !args
+
+::NodeAdm
+  = AdmConstr !typeId !conTag !nFields
+  | AdmThunk !fnName !nArgs
+  | AdmCurried !fnName !nArgs
+
+::LowNode = LowNode !dst !adm !fields
+
+::LowAlt = LowAlt !idx !conName !stmts
+
+::PV = PV !provInts !nonPtrs
+
+::LowStm
+  = LsAssign !dst !expr !uses !effect !dead
+  | LsPrint !val !fmt
+  | LsPrim !dst !prim !vals !pv !after
+  | LsEval !dst !src !pv !after
+  | LsCall !dst !fnCName !vals !pv !after
+  | LsDynCall !dst !fnName !vals !pv !after
+  | LsApply !dst !fn !vals !pv !after
+  | LsAlloc !nodes !pv !liveIn !size !needCheck
+  | LsIf !cond !uses !thn !els
+  | LsSwitch !scrut !alts
+  | LsRet !val
+  | LsGoto !vals
+  | LsTail !fnCName !vals
+  | LsTailDyn !fnName !vals
+  | LsTailAp !fn !vals
+  | LsFail
+  | LsRaiseError !msg
+  | LsRaiseThrow !nr !payload
+  | LsTry !nr !body !tval !handler !payload !pv !hsave
+
+::RetKind = RkInt | RkNon | RkAny | RkCall !callee
+
+// == Program Tables & Global Context =========================================
+
+::AdtInfo = AdtInfo !tid !idx !ar !stricts
+::ConInfo = ConInfo !cname !cinfo !ctype
+
+::FnInfo = FnInfo !fname !fparams !fbody !farity !fcname !fcaf !fcafk
+
+::ProgCtx = ProgCtx
+  !funcs !fmap !cons !cmap !ncons !cafs
+  !usesLookup !usesDyn !isMod !ntid !extArities
+  !entryName !isMain !kindHints
+
+// Primitive metadata: arity, kind (0 pure, 1 side-effect, 2 alloc/GC), result kind (0 int, 1 non-ptr, 2 any, 3 lazy)
+::PrimSpec = PrimSpec !par !pkind !pres
+
+// == Built-in Primitive Table ================================================
+
+primSpecTab =: buildPrimTab
+
+buildPrimTab =
+  C.cmPut ['strlen'] (PrimSpec 1 0 0)
+  (C.cmPut ['strat'] (PrimSpec 2 0 1)
+  (C.cmPut ['get'] (PrimSpec 2 0 1)
+  (C.cmPut ['update'] (PrimSpec 3 1 2)
+  (C.cmPut ['strappend'] (PrimSpec 2 2 2)
+  (C.cmPut ['strslice'] (PrimSpec 3 2 2)
+  (C.cmPut ['strcpy'] (PrimSpec 1 2 2)
+  (C.cmPut ['strcreate'] (PrimSpec 1 2 2)
+  (C.cmPut ['readFile'] (PrimSpec 1 2 2)
+  (C.cmPut ['writeFile'] (PrimSpec 2 1 0)
+  (C.cmPut ['readLine'] (PrimSpec 0 2 2)
+  (C.cmPut ['printString'] (PrimSpec 1 1 0)
+  (C.cmPut ['openFile'] (PrimSpec 2 1 0)
+  (C.cmPut ['closeFile'] (PrimSpec 1 1 0)
+  (C.cmPut ['readChar'] (PrimSpec 1 1 0)
+  (C.cmPut ['writeChar'] (PrimSpec 2 1 0)
+  (C.cmPut ['sysClock'] (PrimSpec 1 1 0)
+  (C.cmPut ['sysArg'] (PrimSpec 1 2 2)
+  (C.cmPut ['itof'] (PrimSpec 1 0 1)
+  (C.cmPut ['ftoi'] (PrimSpec 1 0 0)
+  (C.cmPut ['atof'] (PrimSpec 1 0 1)
+  (C.cmPut ['ftoa'] (PrimSpec 1 2 2)
+  (C.cmPut ['atan2'] (PrimSpec 2 0 1)
+  (C.cmPut ['ord'] (PrimSpec 1 0 0)
+  (C.cmPut ['chr'] (PrimSpec 1 0 1)
+  (C.cmPut ['typeId'] (PrimSpec 1 0 0)
+  (C.cmPut ['constrName'] (PrimSpec 1 2 2)
+  (C.cmPut ['funcName'] (PrimSpec 1 2 2)
+  (C.cmPut ['funcArity'] (PrimSpec 1 0 0)
+  (C.cmPut ['funcRemaining'] (PrimSpec 1 0 0)
+  (C.cmPut ['getField'] (PrimSpec 2 0 3)
+  (C.cmPut ['setField'] (PrimSpec 3 1 2)
+  (C.cmPut ['fieldIsValue'] (PrimSpec 2 0 0)
+  (C.cmPut ['applyDynamic'] (PrimSpec 2 2 2)
+  (C.cmPut ['lookup'] (PrimSpec 1 2 2)
+  (C.cmPut ['newMArray'] (PrimSpec 2 2 2)
+  (C.cmPut ['readMArray'] (PrimSpec 2 0 3)
+  (C.cmPut ['writeMArray'] (PrimSpec 3 1 2)
+  (C.cmPut ['pack'] (PrimSpec 1 2 2)
+  (C.cmPut ['packMax'] (PrimSpec 2 2 2)
+  (C.cmPut ['unpack'] (PrimSpec 1 2 3)
+  (C.cmPut ['sizeMArray'] (PrimSpec 1 0 0)
+  (C.cmPut ['strcmp'] (PrimSpec 2 0 0)
+  (addFloatPrims
+    (Cons ['sin'] (Cons ['cos'] (Cons ['tan'] (Cons ['asin'] (Cons ['acos']
+    (Cons ['atan'] (Cons ['log'] (Cons ['log10'] (Cons ['exp'] (Cons ['sqrt']
+    (Cons ['floor'] (Cons ['ceil'] (Cons ['round'] (Cons ['fabs'] Nil))))))))))))))
+    (C.cmPut ['abs'] (PrimSpec 1 0 1) C.cmEmpty))))))))))))))))))))))))))))))))))))))))))))
+
+addFloatPrims Nil m = m
+addFloatPrims (Cons n r) m = addFloatPrims r (C.cmPut n (PrimSpec 1 0 1) m)
+
+lookupPrim n = C.cmGet n primSpecTab
+
+isBuiltinName n =
+  if (C.cmHas n primSpecTab)
+    True
+    (T.charsEq n ['eval'] \/ T.charsEq n ['thunk'] \/ T.charsEq n ['closure'] \/
+     T.charsEq n ['error'] \/ T.charsEq n ['throw'] \/ T.charsEq n ['try'] \/
+     T.charsEq n ['print'] \/ T.charsEq n ['printC'] \/ T.charsEq n ['printS'] \/
+     T.charsEq n ['__Char'])
+
+// == Program Context Construction ============================================
+
+shownName n =
+  if (T.charsStartsWith ['__user_'] n)
+    (C.drop 7 n)
+    (if (T.charsStartsWith ['__con_'] n) (C.drop 6 n) n)
+
+shownUser n = if (T.charsStartsWith ['__user_'] n) (C.drop 7 n) n
+
+defName n = if (isBuiltinName n) (C.append ['__user_'] n) n
+refName n = if (A.isMarkerName n) (C.append ['__user_'] n) n
+
+resolveProg cmap fs =
+  let topSet = C.cmSetAll (C.map A.funcName fs) C.cmEmpty in
+  C.map (resolveFn topSet cmap) fs
+
+resolveFn topSet cmap (A.Func n ps body) =
+  let locs = C.cmSetAll (C.map A.paramName ps) C.cmEmpty in
+  A.Func (defName n) ps (resExpr topSet cmap locs body)
+
+resExpr topSet cmap locs (A.EVar v) =
+  if (C.cmHas v locs) (A.EVar v) (if (C.cmHas v topSet) (A.EApp (refName v) Nil) (A.EVar v))
+resExpr topSet cmap locs (A.EIf a b c) =
+  A.EIf (resExpr topSet cmap locs a) (resExpr topSet cmap locs b) (resExpr topSet cmap locs c)
+resExpr topSet cmap locs (A.EApp n as) =
+  A.EApp (refName n) (C.map (resExpr topSet cmap locs) as)
+resExpr topSet cmap locs (A.EPrim o as) =
+  A.EPrim o (C.map (resExpr topSet cmap locs) as)
+resExpr topSet cmap locs (A.ECt n as) =
+  let as2 = C.map (resExpr topSet cmap locs) as in
+  if (C.cmHas n cmap) (A.ECt n as2) (if (C.cmHas n topSet) (A.EApp (refName n) as2) (A.ECt n as2))
+resExpr topSet cmap locs (A.ECase sc bs) =
+  A.ECase (resExpr topSet cmap locs sc) (C.map (resBranch topSet cmap locs) bs)
+resExpr topSet cmap locs (A.ELet bs body) =
+  let locs2 = C.cmSetAll (C.map A.bindName bs) locs in
+  A.ELet (C.map (resBind topSet cmap locs2) bs) (resExpr topSet cmap locs2 body)
+resExpr topSet cmap locs (A.ELazy i) = A.ELazy (resExpr topSet cmap locs i)
+resExpr topSet cmap locs (A.EThunk i) = A.EThunk (resExpr topSet cmap locs i)
+resExpr topSet cmap locs (A.EClosure i) = A.EClosure (resExpr topSet cmap locs i)
+resExpr topSet cmap locs (A.EEval i) = A.EEval (resExpr topSet cmap locs i)
+resExpr topSet cmap locs (A.ETry b h) = A.ETry (resExpr topSet cmap locs b) (resExpr topSet cmap locs h)
+resExpr topSet cmap locs (A.EThrow a b) = A.EThrow (resExpr topSet cmap locs a) (resExpr topSet cmap locs b)
+resExpr topSet cmap locs (A.ESeq a b) = A.ESeq (resExpr topSet cmap locs a) (resExpr topSet cmap locs b)
+resExpr _ _ _ e = e
+
+resBranch topSet cmap locs (A.CaseBranch c vs b) =
+  A.CaseBranch c vs (resExpr topSet cmap (C.cmSetAll vs locs) b)
+
+resBind topSet cmap locs (A.LetBind n s e) =
+  A.LetBind n s (resExpr topSet cmap locs e)
+
+buildConInfos Nil _ = Nil
+buildConInfos (Cons (A.Adt tn cons) rest) !tid =
+  buildConInfosOf cons tn (tid + 1) 0 (buildConInfos rest (tid + 1))
+
+buildConInfosOf Nil _ _ _ rest = rest
+buildConInfosOf (Cons (A.AdtCon cn fs) cs) tn !tid !i rest =
+  if (T.charsEq cn ['__Char'])
+    (buildConInfosOf cs tn tid i rest)
+    (Cons (ConInfo cn (AdtInfo tid i (C.length fs) fs) tn) (buildConInfosOf cs tn tid (i + 1) rest))
+
+buildNcons Nil _ m = m
+buildNcons (Cons (A.Adt _ cs) rest) !tid m = buildNcons rest (tid + 1) (C.imPut (tid + 1) (C.length cs) m)
+
+mkFnInfo cafSet (A.Func n ps body) =
+  FnInfo n ps body (C.length ps) (C.append ['f_'] (T.mangleIdent n)) (C.cmHas n cafSet) 0
+
+mkConFuncs Nil = Nil
+mkConFuncs (Cons (ConInfo cn (AdtInfo _ _ ar ss) _) rest) =
+  if (ar > 0)
+    (let ps = mkConParams ss 0,
+         nm = C.append ['__con_'] cn in
+     Cons (FnInfo nm ps (A.ECt cn (C.map (\p -> A.EVar (A.paramName p)) ps)) ar (C.append ['f_'] (T.mangleIdent nm)) False 0) (mkConFuncs rest))
+    (mkConFuncs rest)
+
+mkConParams Nil _ = Nil
+mkConParams (Cons s r) !i = Cons (A.Param (C.append ['x'] (T.intToChars i)) s) (mkConParams r (i + 1))
+
+mergeConFuncs fs cfs =
+  let cmap = C.cmFromList (C.map (\f -> (fnName f, f)) cfs),
+      have = C.cmSetAll (C.map fnName fs) C.cmEmpty in
+  C.append (C.map (\f -> C.cmGetOr (fnName f) f cmap) fs) (C.filter (\f -> if (C.cmHas (fnName f) have) False True) cfs)
+
+numberCafs Nil _ = Nil
+numberCafs (Cons (FnInfo n p b a c isCaf _) rest) !k =
+  if isCaf
+    (Cons (FnInfo n p b a c True k) (numberCafs rest (k + 1)))
+    (Cons (FnInfo n p b a c False k) (numberCafs rest k))
+
+fnName (FnInfo n _ _ _ _ _ _) = n
+fnParams (FnInfo _ p _ _ _ _ _) = p
+fnBody (FnInfo _ _ b _ _ _ _) = b
+fnArity (FnInfo _ _ _ a _ _ _) = a
+fnCName (FnInfo _ _ _ _ c _ _) = c
+fnIsCaf (FnInfo _ _ _ _ _ i _) = i
+fnCafIdx (FnInfo _ _ _ _ _ _ k) = k
+
+// External thunk stubs for incremental Wasm module mode.
+isExtName known cmap locs f =
+  if (C.cmHas f locs \/ C.cmHas f known \/ C.cmHas f cmap \/ isBuiltinName f)
+    False
+    (if (T.charsStartsWith ['__Flt_'] f \/ T.charsEq f ['nomatch'] \/ T.charsEq f ['True'] \/ T.charsEq f ['False'])
+      False
+      True)
+
+addExtStubs cmap fs0 =
+  let known = C.cmSetAll (C.map fnName fs0) C.cmEmpty,
+      !(fs1, (_, stubs)) = rewFuncs known cmap fs0 (C.cmEmpty, Nil) in
+  C.append fs1 (C.reverse stubs)
+
+rewFuncs known cmap Nil ew = (Nil, ew)
+rewFuncs known cmap (Cons (FnInfo n ps b ar c isCaf k) rest) ew =
+  let locs = C.cmSetAll (C.map A.paramName ps) C.cmEmpty,
+      !(b2, ew2) = rewE known cmap locs b ew,
+      !(rest2, ew3) = rewFuncs known cmap rest ew2 in
+  (Cons (FnInfo n ps b2 ar c isCaf k) rest2, ew3)
+
+regExtStub f !k (seen, stubs) =
+  let key = C.append f (C.append [':'] (T.intToChars k)),
+      snm = C.append ['__extt_'] (C.append (T.mangleIdent f) (C.append ['_'] (T.intToChars k))) in
+  if (C.cmHas key seen)
+    (snm, (seen, stubs))
+    (let ps = extParams 0 k,
+         fi = FnInfo snm ps (A.EApp f (C.map (\p -> A.EVar (A.paramName p)) ps)) k (C.append ['f_'] (T.mangleIdent snm)) False 0 in
+     (snm, (C.cmPut key snm seen, Cons fi stubs)))
+
+extParams !i !n = if (i >= n) Nil (Cons (A.Param (C.append ['p'] (T.intToChars i)) False) (extParams (i + 1) n))
+
+rewE known cmap locs (A.EThunk inner) ew = rewThunk known cmap locs inner ew
+rewE known cmap locs (A.EClosure i) ew = let !(i2, ew2) = rewE known cmap locs i ew in (A.EClosure i2, ew2)
+rewE known cmap locs (A.EApp f as) ew = let !(as2, ew2) = rewEL known cmap locs as ew in (A.EApp f as2, ew2)
+rewE known cmap locs (A.ECt c as) ew = let !(as2, ew2) = rewEL known cmap locs as ew in (A.ECt c as2, ew2)
+rewE known cmap locs (A.EPrim o as) ew = let !(as2, ew2) = rewEL known cmap locs as ew in (A.EPrim o as2, ew2)
+rewE known cmap locs (A.EIf a b c) ew =
+  let !(a2, ew1) = rewE known cmap locs a ew,
+      !(b2, ew2) = rewE known cmap locs b ew1,
+      !(c2, ew3) = rewE known cmap locs c ew2 in
+  (A.EIf a2 b2 c2, ew3)
+rewE known cmap locs (A.ECase sc bs) ew =
+  let !(sc2, ew1) = rewE known cmap locs sc ew,
+      !(bs2, ew2) = rewBs known cmap locs bs ew1 in
+  (A.ECase sc2 bs2, ew2)
+rewE known cmap locs (A.ELet ls b) ew =
+  let locs2 = C.cmSetAll (C.map A.bindName ls) locs,
+      !(ls2, ew1) = rewBinds known cmap locs2 ls ew,
+      !(b2, ew2) = rewE known cmap locs2 b ew1 in
+  (A.ELet ls2 b2, ew2)
+rewE known cmap locs (A.ELazy i) ew = let !(i2, ew2) = rewE known cmap locs i ew in (A.ELazy i2, ew2)
+rewE known cmap locs (A.EEval i) ew = let !(i2, ew2) = rewE known cmap locs i ew in (A.EEval i2, ew2)
+rewE known cmap locs (A.ETry a b) ew =
+  let !(a2, ew1) = rewE known cmap locs a ew, !(b2, ew2) = rewE known cmap locs b ew1 in (A.ETry a2 b2, ew2)
+rewE known cmap locs (A.EThrow a b) ew =
+  let !(a2, ew1) = rewE known cmap locs a ew, !(b2, ew2) = rewE known cmap locs b ew1 in (A.EThrow a2 b2, ew2)
+rewE known cmap locs (A.ESeq a b) ew =
+  let !(a2, ew1) = rewE known cmap locs a ew, !(b2, ew2) = rewE known cmap locs b ew1 in (A.ESeq a2 b2, ew2)
+rewE _ _ _ e ew = (e, ew)
+
+rewThunk known cmap locs (A.EApp f gargs) ew =
+  if (isExtName known cmap locs f)
+    (let !(snm, ew1) = regExtStub f (C.length gargs) ew,
+         !(as2, ew2) = rewEL known cmap locs gargs ew1 in
+     (A.EThunk (A.EApp snm as2), ew2))
+    (let !(i2, ew1) = rewE known cmap locs (A.EApp f gargs) ew in (A.EThunk i2, ew1))
+rewThunk known cmap locs (A.EVar f) ew =
+  if (isExtName known cmap locs f)
+    (let !(snm, ew1) = regExtStub f 0 ew in (A.EThunk (A.EApp snm Nil), ew1))
+    (A.EThunk (A.EVar f), ew)
+rewThunk known cmap locs inner ew =
+  let !(i2, ew1) = rewE known cmap locs inner ew in (A.EThunk i2, ew1)
+
+rewEL known cmap locs Nil ew = (Nil, ew)
+rewEL known cmap locs (Cons e r) ew =
+  let !(e2, ew1) = rewE known cmap locs e ew,
+      !(r2, ew2) = rewEL known cmap locs r ew1 in
+  (Cons e2 r2, ew2)
+
+rewBs known cmap locs Nil ew = (Nil, ew)
+rewBs known cmap locs (Cons (A.CaseBranch c vs bd) r) ew =
+  let !(bd2, ew1) = rewE known cmap (C.cmSetAll vs locs) bd ew,
+      !(r2, ew2) = rewBs known cmap locs r ew1 in
+  (Cons (A.CaseBranch c vs bd2) r2, ew2)
+
+rewBinds known cmap locs Nil ew = (Nil, ew)
+rewBinds known cmap locs (Cons (A.LetBind n s rhs) r) ew =
+  let !(rhs2, ew1) = rewE known cmap locs rhs ew,
+      !(r2, ew2) = rewBinds known cmap locs r ew1 in
+  (Cons (A.LetBind n s rhs2) r2, ew2)
+
+exprUsesAny ns (A.EApp n as) = C.elemBy T.charsEq n ns \/ C.any (exprUsesAny ns) as
+exprUsesAny ns (A.ECt _ as) = C.any (exprUsesAny ns) as
+exprUsesAny ns (A.EPrim _ as) = C.any (exprUsesAny ns) as
+exprUsesAny ns (A.EIf a b c) = exprUsesAny ns a \/ exprUsesAny ns b \/ exprUsesAny ns c
+exprUsesAny ns (A.ECase sc bs) = exprUsesAny ns sc \/ C.any (\(A.CaseBranch _ _ b) -> exprUsesAny ns b) bs
+exprUsesAny ns (A.ELet ls b) = C.any (\(A.LetBind _ _ r) -> exprUsesAny ns r) ls \/ exprUsesAny ns b
+exprUsesAny ns (A.ELazy i) = exprUsesAny ns i
+exprUsesAny ns (A.EThunk i) = exprUsesAny ns i
+exprUsesAny ns (A.EClosure i) = exprUsesAny ns i
+exprUsesAny ns (A.EEval i) = exprUsesAny ns i
+exprUsesAny ns (A.ETry a b) = exprUsesAny ns a \/ exprUsesAny ns b
+exprUsesAny ns (A.EThrow a b) = exprUsesAny ns a \/ exprUsesAny ns b
+exprUsesAny ns (A.ESeq a b) = exprUsesAny ns a \/ exprUsesAny ns b
+exprUsesAny _ _ = False
+
+anyFuncUses ns fs = C.any (\f -> exprUsesAny ns (fnBody f)) fs
+
+buildProgCtx mod extMap (A.RetagProg rfs adts cafs rtbEas khs) =
+  let cis = buildConInfos adts 4,
+      cmap = C.cmFromList (C.map (\ci -> (conName ci, ci)) cis),
+      cafSet = C.cmSetAll cafs C.cmEmpty,
+      fs0 = C.map (mkFnInfo cafSet) (resolveProg cmap rfs),
+      fs1 = if mod (addExtStubs cmap fs0) fs0,
+      fs = numberCafs (mergeConFuncs fs1 (mkConFuncs cis)) 0,
+      fmap = C.cmFromList (C.map (\f -> (fnName f, f)) fs),
+      extAll = mergeExtArities rtbEas extMap,
+      khMap = C.cmFromList khs,
+      hasStart = C.cmHas ['start'] fmap,
+      hasMain = C.cmHas ['main'] fmap in
+  if (if mod True (hasStart \/ hasMain))
+    (let entryName = if hasStart ['start'] ['main'],
+         isMain = if hasStart False (if hasMain True False) in
+     ProgCtx fs fmap cis cmap (buildNcons adts 4 C.imEmpty) (C.filter fnIsCaf fs)
+       (if mod True (anyFuncUses (Cons ['lookup'] Nil) fs))
+       (if mod True (anyFuncUses (Cons ['pack'] (Cons ['packMax'] (Cons ['unpack'] Nil))) fs))
+       mod (C.length adts) extAll entryName isMain khMap)
+    (error "lowIr: program defines neither 'start' nor 'main'\n")
+
+mergeExtArities Nil m = m
+mergeExtArities (Cons (nm, ar) rest) m = mergeExtArities rest (C.cmPut nm ar m)
+
+ctxFuncs (ProgCtx fs _ _ _ _ _ _ _ _ _ _ _ _ _) = fs
+ctxFmap (ProgCtx _ fmap _ _ _ _ _ _ _ _ _ _ _ _) = fmap
+ctxCons (ProgCtx _ _ cis _ _ _ _ _ _ _ _ _ _ _) = cis
+ctxCmap (ProgCtx _ _ _ cmap _ _ _ _ _ _ _ _ _ _) = cmap
+ctxNcons (ProgCtx _ _ _ _ nc _ _ _ _ _ _ _ _ _) = nc
+ctxCafs (ProgCtx _ _ _ _ _ cafs _ _ _ _ _ _ _ _) = cafs
+ctxUsesLookup (ProgCtx _ _ _ _ _ _ ul _ _ _ _ _ _ _) = ul
+ctxUsesDyn (ProgCtx _ _ _ _ _ _ _ ud _ _ _ _ _ _) = ud
+ctxIsMod (ProgCtx _ _ _ _ _ _ _ _ m _ _ _ _ _) = m
+ctxNtid (ProgCtx _ _ _ _ _ _ _ _ _ n _ _ _ _) = n
+ctxExtArities (ProgCtx _ _ _ _ _ _ _ _ _ _ ea _ _ _) = ea
+ctxEntryName (ProgCtx _ _ _ _ _ _ _ _ _ _ _ en _ _) = en
+ctxIsMain (ProgCtx _ _ _ _ _ _ _ _ _ _ _ _ im _) = im
+ctxKindHints (ProgCtx _ _ _ _ _ _ _ _ _ _ _ _ _ kh) = kh
+
+ctxFunc ctx n = C.cmGet n (ctxFmap ctx)
+ctxCon ctx n = C.cmGet n (ctxCmap ctx)
+ctxNullaryCons ctx =
+  C.filter (\(ConInfo _ (AdtInfo _ _ ar _) _) -> eqnum ar 0) (ctxCons ctx)
+
+conNullaryIdx ctx c = conNullaryIdxLoop (ctxCons ctx) c 0
+conNullaryIdxLoop Nil _ !k = k
+conNullaryIdxLoop (Cons (ConInfo cn (AdtInfo _ _ ar _) _) rest) c !k =
+  if (eqnum ar 0) (if (T.charsEq cn c) k (conNullaryIdxLoop rest c (k + 1))) (conNullaryIdxLoop rest c k)
+
+// == Lowering State ==========================================================
+
+::FnWork = FnWork !curFn !nextId !temps !evald !rets !tails !needT !needA !hasTry !dyns
+::Scope = Scope !env !prov !nonp !stmtsRev
+::St = St !fw !sc
+
+stCur (St (FnWork c _ _ _ _ _ _ _ _ _) _) = c
+stEvald (St (FnWork _ _ _ e _ _ _ _ _ _) _) = e
+stEnv (St _ (Scope e _ _ _)) = e
+stProv (St _ (Scope _ p _ _)) = p
+stNonp (St _ (Scope _ _ q _)) = q
+stStmts (St _ (Scope _ _ _ ss)) = C.reverse ss
+stPv st = PV (stProv st) (stNonp st)
+
+stSub (St fw (Scope e p q _)) = St fw (Scope e p q Nil)
+stBack (St _ scParent) (St fwChild _) = St fwChild scParent
+
+stEmit (St fw (Scope e p q ss)) s = St fw (Scope e p q (Cons s ss))
+stEnvSet (St fw (Scope e p q ss)) v o = St fw (Scope (C.cmPut v o e) p q ss)
+stEnvGet st v = C.cmGet v (stEnv st)
+
+stTmp (St (FnWork c n ts ev rs tl nt na ht dy) sc) base !kind callee =
+  let !id = 2 * (n + 1) + 1,
+      nm = C.append ['v'] (C.append (T.intToChars (n + 1)) (C.append ['_'] (C.take 20 (T.mangleIdent base)))),
+      op = OpVar id nm kind callee in
+  (op, St (FnWork c (n + 1) (Cons op ts) ev rs tl nt na ht dy) sc)
+
+stAddEvald st op =
+  if (opIsVar op)
+    (case st (St (FnWork c n ts ev rs tl nt na ht dy) sc -> St (FnWork c n ts (C.imPut (opId op) True ev) rs tl nt na ht dy) sc))
+    st
+
+stIsEvald st op = C.imHas (opId op) (stEvald st)
+
+stAddProv st op =
+  if (opIsVar op)
+    (case st (St fw (Scope e p q ss) -> St fw (Scope e (C.imPut (opId op) True p) q ss)))
+    st
+
+stAddNonp st op =
+  if (opIsVar op)
+    (case st (St fw (Scope e p q ss) -> St fw (Scope e p (C.imPut (opId op) True q) ss)))
+    st
+
+stAddNonpList st Nil = st
+stAddNonpList st (Cons o r) = stAddNonpList (stAddNonp st o) r
+
+stAddRet (St (FnWork c n ts ev rs tl nt na ht dy) sc) rk =
+  St (FnWork c n ts ev (Cons rk rs) tl nt na ht dy) sc
+
+stAddTail (St (FnWork c n ts ev rs tl nt na ht dy) sc) a b =
+  St (FnWork c n ts ev rs (Cons (a, b) tl) nt na ht dy) sc
+
+stNeedT (St (FnWork c n ts ev rs tl nt na ht dy) sc) nm =
+  St (FnWork c n ts ev rs tl (Cons nm nt) na ht dy) sc
+
+stNeedA (St (FnWork c n ts ev rs tl nt na ht dy) sc) nm =
+  St (FnWork c n ts ev rs tl nt (Cons nm na) ht dy) sc
+
+stSetTry (St (FnWork c n ts ev rs tl nt na _ dy) sc) =
+  St (FnWork c n ts ev rs tl nt na True dy) sc
+
+stAddDyn (St (FnWork c n ts ev rs tl nt na ht dy) sc) nm =
+  let dy2 = if (C.elemBy T.charsEq nm dy) dy (Cons nm dy) in
+  St (FnWork c n ts ev rs tl nt na ht dy2) sc
+
+stFault st msg =
+  error (T.charsToStr (C.append ['lowIr: '] (C.append (fnName (stCur st)) (C.append [': '] (C.append msg (Cons 10 Nil))))))
+
+opIsProvenInt _ (OpInt _) = True
+opIsProvenInt _ OpZero = True
+opIsProvenInt st (OpVar id _ k _) = eqnum k 0 \/ C.imHas id (stProv st)
+opIsProvenInt _ _ = False
+
+opIsNonPtr st (OpVar id _ k _) = neqnum k 2 \/ C.imHas id (stProv st) \/ C.imHas id (stNonp st)
+opIsNonPtr _ _ = True
+
+boolNot True = False
+boolNot False = True
+
+// == Expression Lowering =====================================================
+
+compRet st !tail op =
+  if tail
+    (compRetTail st op)
+    (C.Some op, st)
+
+compRetTail st op =
+  if (opIsVar op /\ (if (stIsEvald st op) False True) /\ eqnum (opKind op) 2 /\ (if (C.imHas (opId op) (stProv st)) False True))
+    (let !(d, st1) = stTmp st ['res'] 2 Nil,
+         st2 = stAddEvald (stEmit st1 (LsEval d op (stPv st1) C.imEmpty)) d in
+     compRetFinal st2 d)
+    (compRetFinal st op)
+
+compRetFinal st op =
+  let rk = if (opIsProvenInt st op) RkInt (if (opIsNonPtr st op) RkNon (if (C.isNil (opCallee op)) RkAny (RkCall (opCallee op)))) in
+  (C.None, stAddRet (stEmit st (LsRet op)) rk)
+
+compVal ctx st e =
+  let !(mb, st2) = comp ctx st e False in
+  case mb
+    (C.Some o -> (o, st2))
+    (C.None -> stFault st2 ['internal: missing value'])
+
+compArgs ctx st es = compArgsAcc ctx st es Nil
+compArgsAcc ctx st Nil acc = (C.reverse acc, st)
+compArgsAcc ctx st (Cons e r) acc =
+  let !(o, st2) = compVal ctx st e in
+  compArgsAcc ctx st2 r (Cons o acc)
+
+comp ctx st (A.ENum n) !tail = compRet st tail (OpInt n)
+comp ctx st (A.EStr s) !tail = compStr st s tail
+comp ctx st (A.EFloat s) !tail = compRet st tail (OpFloat s)
+comp ctx st (A.EVar v) !tail =
+  case (stEnvGet st v)
+    (C.Some o -> compRet st tail o)
+    (C.None -> compRef ctx st v tail)
+comp ctx st (A.EPrim o as) !tail = compBin ctx st o as tail
+comp ctx st (A.EIf c a b) !tail = compIf ctx st c a b tail
+comp ctx st (A.ECase sc bs) !tail = compCase ctx st sc bs tail
+comp ctx st (A.ELet bs b) !tail = compLet ctx st bs b tail
+comp ctx st (A.EApp n as) !tail =
+  if (C.isNil as) (compRef ctx st n tail) (compCall ctx st n as tail)
+comp ctx st (A.ECt n as) !tail = compCt ctx st n as tail
+comp ctx st (A.EThunk i) !tail = allocRet ctx st (A.EThunk i) tail
+comp ctx st (A.EClosure i) !tail = compClosure ctx st (A.EClosure i) i tail
+comp ctx st (A.EEval x) !tail = compEval ctx st x tail
+comp ctx st (A.ETry b h) !tail = compTry ctx st b h tail
+comp ctx st (A.EThrow nr p) !tail = compThrow ctx st nr p tail
+comp ctx st (A.ESeq a b) !tail =
+  let !(_, st1) = compVal ctx st a in comp ctx st1 b tail
+comp _ st A.ENoMatch !tail = compFail st tail
+comp _ st (A.ELazy _) _ = stFault st ['lazy is not supported in Retag IR']
+
+compClosure ctx st e i !tail =
+  if (ctxIsMod ctx)
+    (case i
+      (A.EApp f gargs -> if (isExtClos ctx st f) (compExtClos ctx st f gargs tail) (allocRet ctx st e tail))
+      (A.EVar f -> if (isExtClos ctx st f) (compExtClos ctx st f Nil tail) (allocRet ctx st e tail))
+      (_ -> allocRet ctx st e tail))
+    (allocRet ctx st e tail)
+
+isExtClos ctx st f =
+  if (C.isSome (stEnvGet st f)) False
+    (if (C.isSome (ctxFunc ctx f)) False
+      (boolNot (C.isSome (ctxCon ctx f))))
+
+compExtClos ctx st f gargs !tail =
+  let shown = shownUser f in
+  if (C.isNil gargs)
+    (compCall ctx st ['lookup'] (Cons (A.EStr shown) Nil) tail)
+    (let !(mb, st1) = compCall ctx st ['lookup'] (Cons (A.EStr shown) Nil) False,
+         v = expectOp st1 mb,
+         !(ops, st2) = compArgs ctx st1 gargs in
+     compApply st2 v ops tail)
+
+expectOp st (C.Some o) = o
+expectOp st C.None = stFault st ['internal: expected value']
+
+compStr st s !tail =
+  let !(d, st1) = stTmp st ['str'] 2 Nil,
+      st2 = stAddEvald (stEmit st1 (LsPrim d (ApMkStr s) Nil (stPv st1) C.imEmpty)) d in
+  compRet st2 tail d
+
+// Global reference without arguments
+compRef ctx st n !tail =
+  case (lookupPrim n)
+    (C.Some (PrimSpec par _ _) ->
+      if (eqnum par 0)
+        (compCall ctx st n Nil tail)
+        (stFault st (C.append ['unknown name '] n)))
+    (C.None ->
+      case (ctxFunc ctx n)
+        (C.Some f -> compRefF ctx st f tail)
+        (C.None ->
+          if (ctxIsMod ctx)
+            (compDynCall ctx st n Nil tail)
+            (stFault st (C.append ['unknown name '] n))))
+
+compRefF ctx st f !tail =
+  if (fnIsCaf f)
+    (let !(d, st1) = compCafValue st f in compRet st1 tail d)
+    (if (eqnum (fnArity f) 0)
+      (compDirectCall st f Nil tail)
+      (allocRet ctx st (A.EClosure (A.EApp (fnName f) Nil)) tail))
+
+compCt ctx st n as !tail =
+  if (T.charsEq n ['__Char'])
+    (compChar st as tail)
+    (if (C.isNil as) (compCon0 ctx st n tail) (compCall ctx st n as tail))
+
+compChar st (Cons (A.ENum k) _) !tail = compRet st tail (OpChar k)
+compChar st _ _ = stFault st ['__Char requires an integer literal']
+
+compCon0 ctx st n !tail =
+  case (stEnvGet st n)
+    (C.Some o -> compRet st tail o)
+    (C.None ->
+      case (ctxCon ctx n)
+        (C.Some (ConInfo _ (AdtInfo _ _ ar _) _) ->
+          if (neqnum ar 0)
+            (allocRet ctx st (A.EClosure (A.EApp (C.append ['__con_'] n) Nil)) tail)
+            (allocRet ctx st (A.ECt n Nil) tail))
+        (C.None -> stFault st (C.append ['unknown constructor '] n)))
+
+compCafLoad st f =
+  let !(d, st1) = stTmp st (fnName f) 2 Nil in
+  (d, stEmit st1 (LsAssign d (LeCaf (fnCafIdx f)) Nil False False))
+
+compCafValue st f =
+  let !(v, st1) = compCafLoad st f,
+      !(d, st2) = stTmp st1 (fnName f) 2 Nil in
+  (d, stAddEvald (stEmit st2 (LsEval d v (stPv st2) C.imEmpty)) d)
+
+// == Operators & Conditions ==================================================
+
+isArithOp o = T.charsEq o ['+'] \/ T.charsEq o ['-'] \/ T.charsEq o ['*'] \/ T.charsEq o ['/'] \/ T.charsEq o ['%']
+isOrderOp o = T.charsEq o ['<'] \/ T.charsEq o ['>'] \/ T.charsEq o ['<='] \/ T.charsEq o ['>=']
+isEqOp o = T.charsEq o ['=='] \/ T.charsEq o ['!=']
+
+needMask st a b =
+  let !m1 = if (opIsProvenInt st a) 0 1,
+      !m2 = if (opIsProvenInt st b) 0 2 in
+  m1 + m2
+
+compBin ctx st o (Cons a (Cons b _)) !tail =
+  if (isArithOp o \/ isOrderOp o \/ isEqOp o)
+    (let !(va, st1) = compVal ctx st a,
+         !(vb, st2) = compVal ctx st1 b in
+     compBinOps st2 o va vb tail)
+    (stFault st (C.append ['unsupported operator '] o))
+compBin _ st o _ _ = stFault st (C.append ['invalid arity for operator '] o)
+
+compBinOps st o a b !tail =
+  let !m = needMask st a b in
+  if (isArithOp o)
+    (if (eqnum m 0)
+      (let !(d, st1) = stTmp st ['r'] 0 Nil,
+           st2 = stAddProv (stEmit st1 (LsAssign d (LeFastArith o a b) (Cons a (Cons b Nil)) False False)) d in
+       compRet st2 tail d)
+      (let st1 = stAddNonpMasked m st a b,
+           !(d, st2) = stTmp st1 ['r'] 1 Nil in
+       compRet (stEmit st2 (LsAssign d (LeSlowArith o a b m) (Cons a (Cons b Nil)) False False)) tail d))
+    (if (isEqOp o)
+      (let !isNe = T.charsEq o ['!='],
+           ex = if (eqnum m 0) (LeFastCmp o a b) (LeSlowEq isNe a b),
+           !(d, st1) = stTmp st ['r'] 0 Nil,
+           st2 = stAddProv (stEmit st1 (LsAssign d ex (Cons a (Cons b Nil)) False False)) d in
+       compRet st2 tail d)
+      (let ex = if (eqnum m 0) (LeFastCmp o a b) (LeSlowOrd o a b m),
+           st1 = if (eqnum m 0) st (stAddNonpMasked m st a b),
+           !(d, st2) = stTmp st1 ['r'] 0 Nil,
+           st3 = stAddProv (stEmit st2 (LsAssign d ex (Cons a (Cons b Nil)) False False)) d in
+       compRet st3 tail d))
+
+stAddNonpMasked !m st a b =
+  let st1 = if (eqnum (m % 2) 1) (stAddNonp st a) st in
+  if (m >= 2) (stAddNonp st1 b) st1
+
+// == Control Flow (if / case) ================================================
+
+compCond ctx st (A.EPrim o as) =
+  if (isOrderOp o \/ isEqOp o)
+    (compCondCmp ctx st o as)
+    (compCondExpr ctx st (A.EPrim o as))
+compCond ctx st e = compCondExpr ctx st e
+
+compCondExpr ctx st e =
+  let !(v, st1) = compVal ctx st e,
+      !pi = opIsProvenInt st1 v in
+  (LcExpr v pi, Cons v Nil, st1)
+
+compCondCmp ctx st o (Cons a (Cons b _)) =
+  let !(va, st1) = compVal ctx st a,
+      !(vb, st2) = compVal ctx st1 b,
+      !m = needMask st2 va vb in
+  if (eqnum m 0)
+    (LcCmp o va vb 0, Cons va (Cons vb Nil), st2)
+    (if (isEqOp o)
+      (LcCmp o va vb 1, Cons va (Cons vb Nil), st2)
+      (let st3 = stAddNonpMasked m st2 va vb in
+       (LcCmp o va vb (1 + m), Cons va (Cons vb Nil), st3)))
+compCondCmp _ st _ _ = stFault st ['invalid arity for comparison']
+
+notTailFault st what =
+  stFault st (C.append what [' in non-tail position (Retag should lift it)'])
+
+compIf ctx st c a b !tail =
+  if (boolNot tail) (notTailFault st ['if'])
+    (let !(cond, uses, st1) = compCond ctx st c,
+         !(_, stA) = comp ctx (stSub st1) a True,
+         !(_, stB) = comp ctx (stSub (stBack st1 stA)) b True,
+         stEnd = stEmit (stBack st1 stB) (LsIf cond uses (stStmts stA) (stStmts stB)) in
+     (C.None, stEnd))
+
+compCase ctx st sc bs !tail =
+  if (boolNot tail) (notTailFault st ['case'])
+    (let !(scrut, st1) = compVal ctx st sc in
+     caseAlts ctx scrut st1 bs 0 C.imEmpty Nil)
+
+caseAlts ctx scrut st Nil !tid idxs acc =
+  let !ncons = if (eqnum tid 0) 0 (C.optOr 0 (C.imGet tid (ctxNcons ctx))) in
+  if (eqnum tid 0 \/ neqnum (C.imCount idxs) ncons)
+    (stFault st ['incomplete case alternatives'])
+    (C.None, stEmit st (LsSwitch scrut (C.reverse acc)))
+caseAlts ctx scrut st (Cons (A.CaseBranch con vs body) rest) !tid idxs acc =
+  case (ctxCon ctx con)
+    (C.None -> stFault st (C.append ['unknown case constructor '] con))
+    (C.Some (ConInfo _ (AdtInfo ctid cidx car _) _) ->
+      if (neqnum tid 0 /\ neqnum ctid tid)
+        (stFault st ['case branches mix different ADTs'])
+        (if (neqnum (C.length vs) car)
+          (stFault st (C.append ['constructor field count mismatch in case: '] con))
+          (let stFields = caseFields (stSub st) scrut vs 1,
+               !(_, stBody) = comp ctx stFields body True,
+               stNext = stBack st stBody,
+               idxs2 = C.imPut cidx True idxs,
+               alt = LowAlt cidx con (stStmts stBody) in
+           caseAlts ctx scrut stNext rest ctid idxs2 (Cons alt acc))))
+
+caseFields st _ Nil _ = st
+caseFields st scrut (Cons v r) !i =
+  let !(t, st1) = stTmp st v 2 Nil,
+      st2 = stEnvSet (stEmit st1 (LsAssign t (LeField scrut i) (Cons scrut Nil) False False)) v t in
+  caseFields st2 scrut r (i + 1)
+
+// == Let & Heap Allocation DAG ===============================================
+
+isAlloc ctx (A.EThunk _) = True
+isAlloc ctx (A.EClosure i) =
+  if (ctxIsMod ctx) (boolNot (isExtCall ctx i)) True
+isAlloc ctx (A.ECt n as) =
+  case (ctxCon ctx n)
+    (C.Some (ConInfo _ (AdtInfo _ _ ar _) _) -> eqnum ar (C.length as))
+    (C.None -> False)
+isAlloc _ _ = False
+
+isExtCall ctx (A.EApp f _) = isNoFuncCon ctx f
+isExtCall ctx (A.EVar f) = isNoFuncCon ctx f
+isExtCall _ _ = False
+
+isNoFuncCon ctx f =
+  if (C.isSome (ctxFunc ctx f)) False (boolNot (C.isSome (ctxCon ctx f)))
+
+collectNames (A.EVar v) acc = Cons v acc
+collectNames (A.EApp n as) acc = Cons n (collectNamesList as acc)
+collectNames (A.ECt n as) acc = Cons n (collectNamesList as acc)
+collectNames (A.EPrim _ as) acc = collectNamesList as acc
+collectNames (A.EIf a b c) acc = collectNames a (collectNames b (collectNames c acc))
+collectNames (A.ECase sc bs) acc = collectNames sc (collectNamesBranches bs acc)
+collectNames (A.ELet ls b) acc = collectNamesBinds ls (collectNames b acc)
+collectNames (A.ELazy i) acc = collectNames i acc
+collectNames (A.EThunk i) acc = collectNames i acc
+collectNames (A.EClosure i) acc = collectNames i acc
+collectNames (A.EEval i) acc = collectNames i acc
+collectNames (A.ETry a b) acc = collectNames a (collectNames b acc)
+collectNames (A.EThrow a b) acc = collectNames a (collectNames b acc)
+collectNames (A.ESeq a b) acc = collectNames a (collectNames b acc)
+collectNames _ acc = acc
+
+collectNamesList Nil acc = acc
+collectNamesList (Cons e r) acc = collectNames e (collectNamesList r acc)
+
+collectNamesBranches Nil acc = acc
+collectNamesBranches (Cons (A.CaseBranch _ _ b) r) acc = collectNames b (collectNamesBranches r acc)
+
+collectNamesBinds Nil acc = acc
+collectNamesBinds (Cons (A.LetBind _ _ rhs) r) acc = collectNames rhs (collectNamesBinds r acc)
+
+eagerNames ctx (A.ELazy i) acc = eagerNames ctx i acc
+eagerNames ctx e acc =
+  if (boolNot (isAlloc ctx e))
+    (case e (A.EVar _ -> acc) (_ -> collectNames e acc))
+    (case e
+      (A.EThunk i -> eagerNamesInner ctx i acc)
+      (A.EClosure i -> eagerNamesInner ctx i acc)
+      (A.ECt _ as -> eagerNamesList ctx as acc)
+      (_ -> acc))
+
+eagerNamesInner ctx (A.ECt _ gargs) acc = eagerNamesList ctx gargs acc
+eagerNamesInner ctx (A.EApp _ gargs) acc = eagerNamesList ctx gargs acc
+eagerNamesInner _ _ acc = acc
+
+eagerNamesList _ Nil acc = acc
+eagerNamesList ctx (Cons e r) acc = eagerNames ctx e (eagerNamesList ctx r acc)
+
+::LetItem = LetItem !liName !liStrict !liRhs !liDeps !liEager !liIsAlloc
+
+liName (LetItem n _ _ _ _ _) = n
+liRhs (LetItem _ _ r _ _ _) = r
+liDeps (LetItem _ _ _ d _ _) = d
+liEager (LetItem _ _ _ _ e _) = e
+liIsAlloc (LetItem _ _ _ _ _ a) = a
+
+mkLetItem ctx names (A.LetBind n s e) =
+  let deps = C.filter (\x -> C.cmHas x names) (collectNames e Nil),
+      eg = C.filter (\x -> C.cmHas x names) (eagerNames ctx e Nil),
+      !al = if s False (isAlloc ctx e) in
+  LetItem n s e deps eg al
+
+allDone _ Nil = True
+allDone done (Cons d r) = if (C.cmHas d done) (allDone done r) False
+
+compLet ctx st binds body !tail =
+  let names = C.cmSetAll (C.map A.bindName binds) C.cmEmpty,
+      lis = C.map (mkLetItem ctx names) binds,
+      allocs = C.filter liIsAlloc lis,
+      others = C.filter (\l -> boolNot (liIsAlloc l)) lis in
+  letLoop ctx st others allocs C.cmEmpty body tail
+
+letLoop ctx st Nil Nil _ body !tail = comp ctx st body tail
+letLoop ctx st pending pendA done body !tail =
+  letSweep ctx st pending done Nil False False pendA body tail
+
+letSweep ctx st Nil done keep !moved !prog pendA body !tail =
+  if (moved /\ boolNot (C.isNil keep))
+    (letSweep ctx st (C.reverse keep) done Nil False True pendA body tail)
+    (letTryAllocs ctx st (C.reverse keep) done pendA prog body tail)
+letSweep ctx st (Cons l rest) done keep !moved !prog pendA body !tail =
+  if (allDone done (liDeps l))
+    (let !(v, st1) = compVal ctx st (liRhs l),
+         st2 = stEnvSet st1 (liName l) v in
+     letSweep ctx st2 rest (C.cmPut (liName l) True done) keep True True pendA body tail)
+    (letSweep ctx st rest done (Cons l keep) moved prog pendA body tail)
+
+letPrune done ready =
+  let doneOrR = C.cmSetAll (C.map liName ready) done,
+      next = C.filter (\l -> allDone doneOrR (liDeps l)) ready in
+  if (eqnum (C.length next) (C.length ready)) ready (letPrune done next)
+
+letTryAllocs ctx st pending done pendA !prog body !tail =
+  let ready0 = C.filter (\l -> allDone done (liEager l)) pendA,
+      ready = letPrune done ready0 in
+  if (boolNot (C.isNil ready))
+    (let st1 = letAllocNames st ready,
+         !(nodes, st2) = letAllocInto ctx st1 ready Nil,
+         done2 = C.cmSetAll (C.map liName ready) done,
+         rset = C.cmSetAll (C.map liName ready) C.cmEmpty,
+         pendA2 = C.filter (\l -> boolNot (C.cmHas (liName l) rset)) pendA in
+     letLoop ctx (emitAlloc st2 nodes) pending pendA2 done2 body tail)
+    (if prog
+      (letLoop ctx st pending pendA done body tail)
+      (stFault st ['cyclic computed let binding']))
+
+letAllocNames st Nil = st
+letAllocNames st (Cons l r) =
+  let !(d, st1) = stTmp st (liName l) 2 Nil in
+  letAllocNames (stEnvSet st1 (liName l) d) r
+
+letAllocInto _ st Nil nodes = (nodes, st)
+letAllocInto ctx st (Cons l r) nodes =
+  let !(_, nodes2, st1) = allocInto ctx st (liRhs l) nodes (stEnvGet st (liName l)) in
+  letAllocInto ctx st1 r nodes2
+
+nodeSize (LowNode _ (AdmConstr _ _ _) fs) = C.length fs + 1
+nodeSize (LowNode _ _ fs) = C.length fs + 2
+
+nodesSize Nil = 0
+nodesSize (Cons n r) = nodeSize n + nodesSize r
+
+emitAlloc st Nil = st
+emitAlloc st nodesRev =
+  let ns = C.reverse nodesRev in
+  stEmit st (LsAlloc ns (stPv st) C.imEmpty (nodesSize ns) 0)
+
+allocExpr ctx st e =
+  let !(o, nodes, st1) = allocInto ctx st e Nil C.None in
+  (o, emitAlloc st1 nodes)
+
+allocRet ctx st e !tail =
+  let !(o, st1) = allocExpr ctx st e in
+  compRet st1 tail o
+
+isLocalCon st (A.ECt n as) = C.isNil as /\ C.isSome (stEnvGet st n)
+isLocalCon _ _ = False
+
+allocArg ctx st a nodes =
+  if (isAlloc ctx a /\ boolNot (isLocalCon st a))
+    (allocInto ctx st a nodes C.None)
+    (let !(o, st1) = compVal ctx st a in (o, nodes, st1))
+
+allocArgsK _ st Nil nodes acc = (C.reverse acc, nodes, st)
+allocArgsK ctx st (Cons a r) nodes acc =
+  let !(o, nodes1, st1) = allocArg ctx st a nodes in
+  allocArgsK ctx st1 r nodes1 (Cons o acc)
+
+allocInto ctx st (A.EThunk i) nodes dst = allocFn ctx st True i nodes dst
+allocInto ctx st (A.EClosure i) nodes dst = allocFn ctx st False i nodes dst
+allocInto ctx st (A.ECt c as) nodes dst = allocCon ctx st c as nodes dst
+allocInto _ st _ _ _ = stFault st ['cannot allocate non-thunk/closure/constructor expression']
+
+allocFn ctx st !isThunk (A.ECt c gargs) nodes dst =
+  case (ctxCon ctx c)
+    (C.Some (ConInfo _ (AdtInfo _ _ ar _) _) ->
+      if (isThunk /\ eqnum (C.length gargs) ar)
+        (allocCon ctx st c gargs nodes dst)
+        (allocFnByName ctx st isThunk (C.append ['__con_'] c) gargs nodes dst))
+    (C.None -> stFault st (C.append (kindLabel isThunk) (C.append [' of unknown constructor '] c)))
+allocFn ctx st !isThunk (A.EApp f gargs) nodes dst =
+  if (C.isSome (stEnvGet st f))
+    (stFault st (C.append (kindLabel isThunk) (C.append [' of local variable '] f)))
+    (allocFnByName ctx st isThunk f gargs nodes dst)
+allocFn ctx st !isThunk (A.EVar f) nodes dst =
+  if (C.isSome (stEnvGet st f))
+    (stFault st (C.append (kindLabel isThunk) (C.append [' of local variable '] f)))
+    (allocFnByName ctx st isThunk f Nil nodes dst)
+allocFn _ st !isThunk _ _ _ =
+  stFault st (C.append (kindLabel isThunk) [' of non-function'])
+
+kindLabel True = ['thunk']
+kindLabel False = ['closure']
+
+allocFnByName ctx st !isThunk fname gargs nodes dst =
+  case (ctxFunc ctx fname)
+    (C.None -> stFault st (C.append (kindLabel isThunk) (C.append [' of unknown function '] fname)))
+    (C.Some f ->
+      if (fnIsCaf f /\ C.isNil gargs /\ isThunk)
+        (allocCaf st f nodes dst)
+        (let !nar = C.length gargs,
+             !far = fnArity f in
+         if isThunk
+           (if (neqnum nar far)
+             (stFault st (C.append ['thunk arity mismatch for '] fname))
+             (allocFnNode ctx (stNeedT st fname) True f (AdmThunk (fnName f) nar) gargs nodes dst))
+           (if (nar >= far \/ eqnum far 0)
+             (stFault st (C.append ['closure arity mismatch for '] fname))
+             (allocFnNode ctx (stNeedA st fname) False f (AdmCurried (fnName f) nar) gargs nodes dst))))
+
+allocCaf st f nodes dst =
+  let !(d, st1) = compCafLoad st f in
+  case dst
+    (C.Some x -> (x, nodes, stEmit st1 (LsAssign x (LeOp d) (Cons d Nil) False False)))
+    (C.None -> (d, nodes, st1))
+
+allocFnNode ctx st !isThunk f adm gargs nodes dst =
+  let !(fields, nodes2, st2) = allocArgsK ctx st gargs nodes Nil,
+      !whnf = boolNot isThunk in
+  allocFinish st2 (kindLabel isThunk) whnf adm fields nodes2 dst
+
+allocCon ctx st c as nodes dst =
+  case (ctxCon ctx c)
+    (C.None -> stFault st (C.append ['unknown constructor '] c))
+    (C.Some (ConInfo _ (AdtInfo tid idx ar _) _) ->
+      if (neqnum (C.length as) ar)
+        (stFault st (C.append ['constructor field count mismatch: '] c))
+        (if (eqnum ar 0)
+          (allocShared st c (conNullaryIdx ctx c) nodes dst)
+          (let !(fields, nodes2, st2) = allocArgsK ctx st as nodes Nil in
+           allocFinish st2 c True (AdmConstr tid idx (ar + 1)) fields nodes2 dst)))
+
+allocShared st c !conIdx nodes (C.Some d) =
+  (d, nodes, stAddEvald (stEmit st (LsAssign d (LeOp (OpCon0 conIdx)) Nil False False)) d)
+allocShared st c !conIdx nodes C.None =
+  let !(d, st1) = stTmp st c 2 Nil in
+  allocShared st1 c conIdx nodes (C.Some d)
+
+allocFinish st base !whnf adm fields nodes (C.Some d) =
+  let st1 = if whnf (stAddEvald st d) st in
+  (d, Cons (LowNode d adm fields) nodes, st1)
+allocFinish st base !whnf adm fields nodes C.None =
+  let !(d, st1) = stTmp st base 2 Nil in
+  allocFinish st1 base whnf adm fields nodes (C.Some d)
+
+// == Calls, Primitives, Exceptions, Eval =====================================
+
+compDirectCall st f ops !tail =
+  let cur = stCur st in
+  if (tail /\ T.charsEq (fnName f) (fnName cur))
+    (C.None, stEmit st (LsGoto ops))
+    (if tail
+      (let st1 = stAddTail (stEmit st (LsTail (fnCName f) ops)) (fnCName cur) (fnCName f),
+           st2 = stAddRet st1 (RkCall (fnName f)) in
+       (C.None, st2))
+      (let !(d, st1) = stTmp st (fnName f) 2 (fnName f),
+           st2 = stEmit st1 (LsCall d (fnCName f) ops (stPv st1) C.imEmpty) in
+       (C.Some d, st2)))
+
+compApply st f ops !tail =
+  if tail
+    (let cur = stCur st,
+         st1 = stAddTail (stEmit (stAddRet st RkAny) (LsTailAp f ops)) (fnCName cur) ['*'] in
+     (C.None, st1))
+    (let !(d, st1) = stTmp st ['ap'] 2 Nil in
+     (C.Some d, stEmit st1 (LsApply d f ops (stPv st1) C.imEmpty)))
+
+isPrintName n = T.charsEq n ['print'] \/ T.charsEq n ['printC'] \/ T.charsEq n ['printS']
+printFmt n = if (T.charsEq n ['printS']) 2 (if (T.charsEq n ['printC']) 1 0)
+
+compCall ctx st name args !tail =
+  if (C.isSome (stEnvGet st name))
+    (stFault st (C.append ['cannot apply local variable '] (C.append name [' without eval'])))
+    (if (T.charsEq name ['error'])
+      (compError ctx st args tail)
+      (case (lookupPrim name)
+        (C.Some p -> compPrim ctx st name p args tail)
+        (C.None ->
+          if (isPrintName name)
+            (compPrint ctx st name args tail)
+            (compCallFunc ctx st name args tail))))
+
+compCallFunc ctx st name args !tail =
+  case (ctxFunc ctx name)
+    (C.Some f ->
+      if (fnIsCaf f)
+        (let !(v, st1) = compCafValue st f,
+             !(ops, st2) = compArgs ctx st1 args in
+         compApply st2 v ops tail)
+        (if (C.length args < fnArity f)
+          (stFault st (C.append ['under-saturated call to '] name))
+          (let !(ops, st1) = compArgs ctx st args,
+               !ar = fnArity f in
+           if (eqnum (C.length args) ar)
+             (compDirectCall st1 f ops tail)
+             (let !(mb, st2) = compDirectCall st1 f (C.take ar ops) False,
+                  v = expectOp st2 mb in
+              compApply st2 v (C.drop ar ops) tail))))
+    (C.None ->
+      case (ctxCon ctx name)
+        (C.Some (ConInfo _ (AdtInfo _ _ ar _) _) ->
+          if (C.length args < ar)
+            (allocRet ctx st (A.EClosure (A.EApp (C.append ['__con_'] name) args)) tail)
+            (allocRet ctx st (A.ECt name args) tail))
+        (C.None ->
+          if (ctxIsMod ctx)
+            (compDynCall ctx st name args tail)
+            (stFault st (C.append ['unknown function '] name))))
+
+compDynCall ctx st name args !tail =
+  let st1 = stAddDyn st name in
+  case (C.cmGet name (ctxExtArities ctx))
+    (C.Some k ->
+      if (k < C.length args)
+        (let !(ops, st2) = compArgs ctx st1 args,
+             !(mb, st3) = compDynEmit name (C.take k ops) st2 False,
+             v = expectOp st3 mb in
+         compApply st3 v (C.drop k ops) tail)
+        (let !(ops, st2) = compArgs ctx st1 args in compDynEmit name ops st2 tail))
+    (C.None ->
+      let !(ops, st2) = compArgs ctx st1 args in compDynEmit name ops st2 tail)
+
+compDynEmit name ops st !tail =
+  if (C.length ops > 6)
+    (stFault st (C.append ['external dynamic call with > 6 arguments: '] name))
+    (if tail
+      (C.None, stAddRet (stEmit st (LsTailDyn name ops)) RkAny)
+      (let !(d, st1) = stTmp st ['dy'] 2 Nil in
+       (C.Some d, stAddEvald (stEmit st1 (LsDynCall d name ops (stPv st1) C.imEmpty)) d)))
+
+compError ctx st (Cons a Nil) !tail =
+  let !(m, st1) = compVal ctx st a,
+      st2 = stEmit st1 (LsRaiseError m) in
+  if tail (C.None, st2) (C.Some OpZero, st2)
+compError _ st _ _ = stFault st ['error expects 1 argument']
+
+compThrow ctx st nr p !tail =
+  let !(vnr, st1) = compVal ctx st nr,
+      !(vpl, st2) = compVal ctx st1 p,
+      st3 = stEmit st2 (LsRaiseThrow vnr vpl) in
+  if tail (C.None, st3) (C.Some OpZero, st3)
+
+compFail st !tail =
+  let st1 = stEmit st LsFail in
+  if tail (C.None, st1) (C.Some OpZero, st1)
+
+compPrint ctx st name (Cons a r) !tail =
+  if (C.isNil r \/ T.charsEq name ['printS'])
+    (let !(v, st1) = compVal ctx st a,
+         st2 = stEmit st1 (LsPrint v (printFmt name)) in
+     compRet st2 tail OpZero)
+    (stFault st (C.append ['too many arguments for '] name))
+compPrint _ st name Nil _ = stFault st (C.append ['missing argument for '] name)
+
+compPrim ctx st name (PrimSpec par pkind pres) args !tail =
+  if (neqnum (C.length args) par)
+    (stFault st (C.append ['primitive arity mismatch for '] name))
+    (let !(ops, st1) = compArgs ctx st args,
+         !dkind = if (eqnum pres 0) 0 (if (eqnum pres 1) 1 2),
+         !(d, st2) = stTmp st1 name dkind Nil,
+         st3 = if (eqnum pres 1)
+                 (stAddEvald (stAddNonp st2 d) d)
+                 (if (eqnum pres 2) (stAddEvald st2 d) st2),
+         st4 = if (eqnum pkind 2)
+                 (stEmit st3 (LsPrim d (ApRuntime name ops) ops (stPv st3) C.imEmpty))
+                 (stEmit st3 (LsAssign d (LePurePrim name ops) ops (eqnum pkind 1) False)) in
+     compRet st4 tail d)
+
+compTry ctx st b h !tail =
+  if (boolNot tail) (notTailFault st ['try'])
+    (let stTry = stSetTry st,
+         !(vb0, stB0) = compVal ctx (stSub stTry) b,
+         !(vb, stB) = if (opIsVar vb0 /\ boolNot (stIsEvald stB0 vb0) /\ eqnum (opKind vb0) 2)
+                        (let !(d, s1) = stTmp stB0 ['res'] 2 Nil in
+                         (d, stEmit s1 (LsEval d vb0 (stPv s1) C.imEmpty)))
+                        (vb0, stB0),
+         sh0 = stSub (stBack stTry stB),
+         !(pl, sh1) = stTmp sh0 ['payload'] 2 Nil,
+         !(vh, sh2) = compVal ctx sh1 h,
+         sh3 = stEmit sh2 (LsTailAp vh (Cons pl Nil)),
+         st2 = stAddRet (stBack stTry sh3) RkAny in
+     (C.None, stEmit st2 (LsTry (catchNr h) (stStmts stB) vb (stStmts sh3) pl (stPv st2) C.imEmpty)))
+
+catchNr (A.EClosure i) = catchNrArgs i
+catchNr (A.EThunk i) = catchNrArgs i
+catchNr e = catchNrArgs e
+
+catchNrArgs (A.EApp _ as) = catchNrOne as
+catchNrArgs (A.ECt _ as) = catchNrOne as
+catchNrArgs _ = 0
+
+catchNrOne (Cons (A.ENum n) Nil) = n
+catchNrOne _ = 0
+
+compEval ctx st (A.EVar v) !tail =
+  case (stEnvGet st v)
+    (C.Some o -> compEvalVar st v o tail)
+    (C.None -> markEvald (comp ctx st (A.EVar v) tail))
+compEval ctx st (A.EApp f as) !tail =
+  case (stEnvGet st f)
+    (C.Some fo ->
+      if (C.isNil as)
+        (markEvald (comp ctx st (A.EApp f as) tail))
+        (let !(ops, st1) = compArgs ctx st as in
+         markEvald (compApply st1 fo ops tail)))
+    (C.None -> markEvald (comp ctx st (A.EApp f as) tail))
+compEval ctx st x !tail = markEvald (comp ctx st x tail)
+
+compEvalVar st v o !tail =
+  if (boolNot (opIsVar o) \/ stIsEvald st o \/ neqnum (opKind o) 2)
+    (compRet st tail o)
+    (let !(d, st1) = stTmp st v 2 Nil,
+         st2 = stEnvSet (stAddEvald (stEmit st1 (LsEval d o (stPv st1) C.imEmpty)) d) v d in
+     compRet st2 tail d)
+
+markEvald (C.Some o, st) = (C.Some o, stAddEvald st o)
+markEvald (C.None, st) = (C.None, st)
+
+// == Function Lowering, Liveness, Heap Coalescing ============================
+
+paramOpds Nil _ = Nil
+paramOpds (Cons (A.Param nm _) r) !i =
+  Cons (OpVar (2 * i) (C.append ['p_'] (T.mangleIdent nm)) 2 Nil) (paramOpds r (i + 1))
+
+envParams Nil _ m = m
+envParams (Cons (A.Param nm _) r) (Cons o ro) m = envParams r ro (C.cmPut nm o m)
+envParams _ _ m = m
+
+evaldParams Nil _ m = m
+evaldParams (Cons (A.Param _ s) r) (Cons o ro) m =
+  evaldParams r ro (if s (C.imPut (opId o) True m) m)
+evaldParams _ _ m = m
+
+::BuiltFunc = BuiltFunc !bfFn !bfParams !bfStmts !bfFw
+
+bfFn (BuiltFunc f _ _ _) = f
+bfParams (BuiltFunc _ ps _ _) = ps
+bfStmts (BuiltFunc _ _ ss _) = ss
+bfFw (BuiltFunc _ _ _ fw) = fw
+
+fwTemps (FnWork _ _ ts _ _ _ _ _ _ _) = ts
+fwRets (FnWork _ _ _ _ rs _ _ _ _ _) = rs
+fwTails (FnWork _ _ _ _ _ tl _ _ _ _) = tl
+fwNeedT (FnWork _ _ _ _ _ _ nt _ _ _) = nt
+fwNeedA (FnWork _ _ _ _ _ _ _ na _ _) = na
+fwHasTry (FnWork _ _ _ _ _ _ _ _ ht _) = ht
+fwDyns (FnWork _ _ _ _ _ _ _ _ _ dy) = dy
+
+lowerFunc ctx f =
+  let ps = fnParams f,
+      pos = paramOpds ps 0,
+      st0 = St (FnWork f 0 Nil (evaldParams ps pos C.imEmpty) Nil Nil Nil Nil False Nil)
+               (Scope (envParams ps pos C.cmEmpty) C.imEmpty C.imEmpty Nil),
+      !(_, stEnd) = comp ctx st0 (fnBody f) True,
+      fw = case stEnd (St w _ -> w) in
+  BuiltFunc f pos (stStmts stEnd) fw
+
+addLiveOp o live = if (opIsVar o) (C.imPut (opId o) o live) live
+addLiveOps Nil live = live
+addLiveOps (Cons o r) live = addLiveOps r (addLiveOp o live)
+
+livePass stmts out = liveRev (C.reverse stmts) out Nil
+
+liveRev Nil live acc = (acc, live)
+liveRev (Cons s rest) live acc = liveStep s rest live acc
+
+liveStep (LsAssign d ex us eff _) rest live acc =
+  if (boolNot (C.imHas (opId d) live) /\ boolNot eff)
+    (liveRev rest live (Cons (LsAssign d ex us eff True) acc))
+    (liveRev rest (addLiveOps us (C.imDel (opId d) live)) (Cons (LsAssign d ex us eff False) acc))
+liveStep (LsPrint v fmt) rest live acc =
+  liveRev rest (addLiveOp v live) (Cons (LsPrint v fmt) acc)
+liveStep (LsEval d src pv _) rest live acc =
+  let af = C.imDel (opId d) live in
+  liveRev rest (addLiveOp src af) (Cons (LsEval d src pv af) acc)
+liveStep (LsPrim d prim vs pv _) rest live acc =
+  let af = C.imDel (opId d) live in
+  liveRev rest (addLiveOps vs af) (Cons (LsPrim d prim vs pv af) acc)
+liveStep (LsCall d fc vs pv _) rest live acc =
+  let af = C.imDel (opId d) live in
+  liveRev rest (addLiveOps vs af) (Cons (LsCall d fc vs pv af) acc)
+liveStep (LsDynCall d nm vs pv _) rest live acc =
+  let af = C.imDel (opId d) live in
+  liveRev rest (addLiveOps vs af) (Cons (LsDynCall d nm vs pv af) acc)
+liveStep (LsApply d f vs pv _) rest live acc =
+  let af = C.imDel (opId d) live in
+  liveRev rest (addLiveOp f (addLiveOps vs af)) (Cons (LsApply d f vs pv af) acc)
+liveStep (LsAlloc ns pv _ sz ck) rest live acc =
+  let defs = nodeDefs ns C.imEmpty,
+      live2 = addNodeUses ns defs (delNodeDefs ns live) in
+  liveRev rest live2 (Cons (LsAlloc ns pv live2 sz ck) acc)
+liveStep (LsIf c us thn els) rest live acc =
+  let !(thn2, lt) = livePass thn live,
+      !(els2, le) = livePass els live in
+  liveRev rest (addLiveOps us (C.imUnion lt le)) (Cons (LsIf c us thn2 els2) acc)
+liveStep (LsSwitch sc alts) rest live acc =
+  let !(alts2, ls) = liveAlts alts live Nil C.imEmpty in
+  liveRev rest (addLiveOp sc ls) (Cons (LsSwitch sc alts2) acc)
+liveStep (LsRet v) rest _ acc = liveRev rest (addLiveOp v C.imEmpty) (Cons (LsRet v) acc)
+liveStep (LsGoto vs) rest _ acc = liveRev rest (addLiveOps vs C.imEmpty) (Cons (LsGoto vs) acc)
+liveStep (LsTail fc vs) rest _ acc = liveRev rest (addLiveOps vs C.imEmpty) (Cons (LsTail fc vs) acc)
+liveStep (LsTailDyn nm vs) rest _ acc = liveRev rest (addLiveOps vs C.imEmpty) (Cons (LsTailDyn nm vs) acc)
+liveStep (LsTailAp f vs) rest _ acc = liveRev rest (addLiveOp f (addLiveOps vs C.imEmpty)) (Cons (LsTailAp f vs) acc)
+liveStep LsFail rest _ acc = liveRev rest C.imEmpty (Cons LsFail acc)
+liveStep (LsRaiseError m) rest _ acc = liveRev rest (addLiveOp m C.imEmpty) (Cons (LsRaiseError m) acc)
+liveStep (LsRaiseThrow nr pl) rest _ acc = liveRev rest (addLiveOp nr (addLiveOp pl C.imEmpty)) (Cons (LsRaiseThrow nr pl) acc)
+liveStep (LsTry nr b v h pl pv _) rest _ acc =
+  let !(h2, lh) = livePass h C.imEmpty,
+      hs = C.imDel (opId pl) lh,
+      !(b2, lb) = livePass b (addLiveOp v C.imEmpty) in
+  liveRev rest (C.imUnion lb hs) (Cons (LsTry nr b2 v h2 pl pv hs) acc)
+
+nodeDefs Nil m = m
+nodeDefs (Cons (LowNode d _ _) r) m = nodeDefs r (C.imPut (opId d) True m)
+
+delNodeDefs Nil live = live
+delNodeDefs (Cons (LowNode d _ _) r) live = delNodeDefs r (C.imDel (opId d) live)
+
+addNodeUses Nil _ live = live
+addNodeUses (Cons (LowNode _ _ fs) r) defs live = addNodeUses r defs (addFieldUses fs defs live)
+
+addFieldUses Nil _ live = live
+addFieldUses (Cons f r) defs live =
+  if (opIsVar f /\ boolNot (C.imHas (opId f) defs))
+    (addFieldUses r defs (C.imPut (opId f) f live))
+    (addFieldUses r defs live)
+
+liveAlts Nil _ acc ls = (C.reverse acc, ls)
+liveAlts (Cons (LowAlt i c b) r) live acc ls =
+  let !(b2, lb) = livePass b live in
+  liveAlts r live (Cons (LowAlt i c b2) acc) (C.imUnion ls lb)
+
+mergeHeapChecks stmts = mergeFwd (mergeBwd (C.reverse stmts) 0 Nil) False
+
+mergeBwd Nil _ out = out
+mergeBwd (Cons s rest) !acc out =
+  case s
+    (LsAlloc ns pv li sz _ -> mergeBwd rest (sz + acc) (Cons (LsAlloc ns pv li sz (sz + acc)) out))
+    (LsAssign _ _ _ _ _ -> mergeBwd rest acc (Cons s out))
+    (LsPrint _ _ -> mergeBwd rest acc (Cons s out))
+    (_ -> mergeBwd rest 0 (Cons (mergeKids s) out))
+
+mergeFwd Nil _ = Nil
+mergeFwd (Cons s rest) !inRun =
+  case s
+    (LsAlloc ns pv li sz ck -> Cons (LsAlloc ns pv li sz (if inRun 0 ck)) (mergeFwd rest True))
+    (LsAssign _ _ _ _ _ -> Cons s (mergeFwd rest inRun))
+    (LsPrint _ _ -> Cons s (mergeFwd rest inRun))
+    (_ -> Cons s (mergeFwd rest False))
+
+mergeKids (LsIf c us t e) = LsIf c us (mergeHeapChecks t) (mergeHeapChecks e)
+mergeKids (LsSwitch sc alts) = LsSwitch sc (C.map (\(LowAlt i c b) -> LowAlt i c (mergeHeapChecks b)) alts)
+mergeKids (LsTry nr b v h pl pv hs) = LsTry nr (mergeHeapChecks b) v (mergeHeapChecks h) pl pv hs
+mergeKids s = s
+
+// == Return-Kind Fixed Point & Program Output =================================
+
+::LowFunc = LowFunc !lfInfo !lfParams !lfStmts !lfTemps !lfHasTry !lfDyns !lfRetKind
+::LowProg = LowProg !lpCtx !lpFuncs !lpKinds !lpNeedT !lpNeedA !lpTails
+
+lfInfo (LowFunc fi _ _ _ _ _ _) = fi
+lfParams (LowFunc _ ps _ _ _ _ _) = ps
+lfStmts (LowFunc _ _ ss _ _ _ _) = ss
+lfTemps (LowFunc _ _ _ ts _ _ _) = ts
+lfHasTry (LowFunc _ _ _ _ ht _ _) = ht
+lfDyns (LowFunc _ _ _ _ _ dy _) = dy
+lfRetKind (LowFunc _ _ _ _ _ _ rk) = rk
+
+lpCtx (LowProg ctx _ _ _ _ _) = ctx
+lpFuncs (LowProg _ fs _ _ _ _) = fs
+lpKinds (LowProg _ _ ks _ _ _) = ks
+lpNeedT (LowProg _ _ _ nt _ _) = nt
+lpNeedA (LowProg _ _ _ _ na _) = na
+lpTails (LowProg _ _ _ _ _ ts) = ts
+
+conName (ConInfo n _ _) = n
+conInfo (ConInfo _ i _) = i
+conType (ConInfo _ _ t) = t
+aiTid (AdtInfo t _ _ _) = t
+aiIdx (AdtInfo _ i _ _) = i
+aiAr (AdtInfo _ _ a _) = a
+aiStricts (AdtInfo _ _ _ s) = s
+
+pvInts (PV p _) = p
+pvNonPtrs (PV _ q) = q
+
+rkBase RkInt = 0
+rkBase RkNon = 1
+rkBase RkAny = 2
+rkBase (RkCall _) = 0
+
+maxBase Nil !k = k
+maxBase (Cons r rest) !k =
+  let !b = rkBase r in
+  maxBase rest (if (b > k) b k)
+
+addCallers _ Nil m = m
+addCallers f (Cons (RkCall g) rest) m =
+  addCallers f rest (C.cmPut g (Cons f (C.cmGetOr g Nil m)) m)
+addCallers f (Cons _ rest) m = addCallers f rest m
+
+collectCallers Nil m = m
+collectCallers (Cons bf rest) m =
+  collectCallers rest (addCallers (fnName (bfFn bf)) (fwRets (bfFw bf)) m)
+
+// A return-kind hint (RTB2, from the typechecker) caps the kind of a function:
+// the analysis joins its returns (0 int < 1 non-pointer < 2 any), the hint
+// says the result is at most that, also when a return is a call whose kind
+// the analysis raises later (fixCallers). The hints map holds KindHint values,
+// not ints (6 December 2026: comparing them with > trapped in the Wasm and C
+// builds of this generator and gave nonsense kinds on the JMVM).
+hintCap khMap nm =
+  case (C.cmGetOr nm A.KhUnknown khMap)
+    (A.KhInt -> 0)
+    (A.KhFloat -> 1)
+    (A.KhNonPtr -> 1)
+    (A.KhUnknown -> 2)
+
+initKinds _ Nil m = m
+initKinds khMap (Cons bf rest) m =
+  let nm = fnName (bfFn bf),
+      !b0 = maxBase (fwRets (bfFw bf)) 0,
+      !cap = hintCap khMap nm,
+      !k = if (cap < b0) cap b0 in
+  initKinds khMap rest (C.cmPut nm k m)
+
+fixpoint _ _ kinds Nil = kinds
+fixpoint khMap callers kinds (Cons f rest) =
+  fixCallers khMap callers (C.cmGetOr f 0 kinds) (C.cmGetOr f Nil callers) kinds rest
+
+fixCallers khMap callers !k Nil kinds work = fixpoint khMap callers kinds work
+fixCallers khMap callers !k (Cons c rest) kinds work =
+  let !cap = hintCap khMap c,
+      !kc = if (cap < k) cap k in
+  if (C.cmGetOr c 0 kinds < kc)
+    (fixCallers khMap callers k rest (C.cmPut c kc kinds) (Cons c work))
+    (fixCallers khMap callers k rest kinds work)
+
+finalizeFunc kinds (BuiltFunc f ps stmts fw) =
+  let !(stmtsL, _) = livePass stmts C.imEmpty,
+      stmtsM = mergeHeapChecks stmtsL,
+      !rk = C.cmGetOr (fnName f) 2 kinds in
+  LowFunc f ps stmtsM (C.reverse (fwTemps fw)) (fwHasTry fw) (C.reverse (fwDyns fw)) rk
+
+compileProgram !mod extMap rprog =
+  let ctx = buildProgCtx mod extMap rprog,
+      bfs = C.map (lowerFunc ctx) (ctxFuncs ctx),
+      fs = ctxFuncs ctx,
+      needT0 = if (ctxUsesDyn ctx)
+                 (C.cmSetAll (C.map fnName fs) C.cmEmpty)
+                 (if (ctxUsesLookup ctx)
+                   (C.cmSetAll (C.map fnName (C.filter (\f -> eqnum (fnArity f) 0) fs)) C.cmEmpty)
+                   C.cmEmpty),
+      needT1 = C.cmSetAll (C.map fnName (ctxCafs ctx)) needT0,
+      needT = C.cmSetAll (C.concatMap (\bf -> fwNeedT (bfFw bf)) bfs) needT1,
+      needA0 = if (ctxUsesLookup ctx \/ ctxUsesDyn ctx)
+                 (C.cmSetAll (C.map fnName (C.filter (\f -> fnArity f > 0) fs)) C.cmEmpty)
+                 C.cmEmpty,
+      needA = C.cmSetAll (C.concatMap (\bf -> fwNeedA (bfFw bf)) bfs) needA0,
+      callers = collectCallers bfs C.cmEmpty,
+      kinds0 = initKinds (ctxKindHints ctx) bfs C.cmEmpty,
+      work = C.filter (\nm -> C.cmGetOr nm 0 kinds0 > 0) (C.map fnName fs),
+      kinds = fixpoint (ctxKindHints ctx) callers kinds0 work,
+      lfs = C.map (finalizeFunc kinds) bfs,
+      tails = C.concatMap (\bf -> C.reverse (fwTails (bfFw bf))) bfs in
+  LowProg ctx lfs kinds needT needA tails
+
+

@@ -1,0 +1,171 @@
+// Direct structured VmProgram -> .jmvm text emitter in O(n) via T.Buf.
+module TcVmText
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+import "toolchain/compiler/vm_tables.spp" as VT
+import "toolchain/compiler/vm_ir.spp" as VI
+
+::list = Nil | Cons !x xs
+
+nl =: Cons 10 Nil
+
+str2list s = T.strToChars s
+
+buildBlockIdxMap blocks = buildBlockIdxAcc 0 blocks C.cmEmpty
+
+buildBlockIdxAcc _ Nil m = m
+buildBlockIdxAcc !i (Cons (VI.VmBlock n instrs) rest) m =
+  case instrs
+    (Nil -> buildBlockIdxAcc i rest m)
+    (_   -> buildBlockIdxAcc (i + 1) rest (C.cmPut n i m))
+
+buildExtIdxMap !startIdx names = buildExtIdxAcc startIdx names C.cmEmpty
+
+buildExtIdxAcc _ Nil m = m
+buildExtIdxAcc !i (Cons n rest) m = buildExtIdxAcc (i + 1) rest (C.cmPut n i m)
+
+lookupLabelIdx idxMap lbl =
+  C.optOr (error (T.charsToStr (C.append ['vm_text: unknown label '] lbl))) (C.cmGet lbl idxMap)
+
+emitEscapeStr Nil b = b
+emitEscapeStr (Cons c rest) b
+  | eqnum c 10 = emitEscapeStr rest (T.bufAdd "\\n" b)
+  | eqnum c 9  = emitEscapeStr rest (T.bufAdd "\\t" b)
+  | eqnum c 92 = emitEscapeStr rest (T.bufAdd "\\\\" b)
+  | eqnum c 34 = emitEscapeStr rest (T.bufAdd "\\\"" b)
+  | eqnum c 39 = emitEscapeStr rest (T.bufAdd "\\'" b)
+  | otherwise  = emitEscapeStr rest (T.bufAddChars (Cons c Nil) b)
+
+emitLabelList _ Nil b = b
+emitLabelList idxMap (Cons lbl rest) b =
+  emitLabelList idxMap rest (T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b))
+
+emitInstr idxMap (VI.ViOp0 op) b = T.bufAdd (VT.opName op) b
+emitInstr _ (VI.ViOp1 op a) b =
+  let b1 = T.bufAdd (VT.opName op) b in
+  T.bufAddInt a (T.bufAdd " " b1)
+emitInstr _ (VI.ViOp2 op a a2) b =
+  let b1 = T.bufAdd (VT.opName op) b,
+      b2 = T.bufAddInt a (T.bufAdd " " b1) in
+  T.bufAddInt a2 (T.bufAdd " " b2)
+emitInstr idxMap (VI.ViRel op lbl) b =
+  let b1 = T.bufAdd (VT.opName op) b in
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b1)
+emitInstr idxMap (VI.ViIfltlv slot k lbl) b =
+  let b1 = T.bufAdd (VT.opName VT.op_IFLTLV) b,
+      b2 = T.bufAddInt slot (T.bufAdd " " b1),
+      b3 = T.bufAddInt k (T.bufAdd " " b2) in
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b3)
+emitInstr idxMap (VI.ViCall lbl) b =
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd "call " b)
+emitInstr idxMap (VI.ViTailCall nargs lbl) b =
+  let b1 = T.bufAddInt nargs (T.bufAdd "tailcall " b) in
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b1)
+emitInstr idxMap (VI.ViPushFunc arity lbl) b =
+  let b1 = T.bufAddInt arity (T.bufAdd "pushfunc " b) in
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b1)
+emitInstr _ (VI.ViCCreate sz mtype tid tag) b =
+  let b1 = T.bufAddInt sz (T.bufAdd "ccreatet " b),
+      b2 = T.bufAddInt mtype (T.bufAdd " " b1),
+      b3 = T.bufAddInt tid (T.bufAdd " " b2) in
+  T.bufAddInt tag (T.bufAdd " " b3)
+emitInstr idxMap (VI.ViJmpt ls) b =
+  let b1 = T.bufAddInt (C.length ls) (T.bufAdd "jmpt " b) in
+  emitLabelList idxMap ls b1
+emitInstr _ (VI.ViPushStr _ text) b =
+  T.bufAdd "\"" (emitEscapeStr text (T.bufAdd "push \"" b))
+emitInstr _ (VI.ViPushFloat text) b =
+  T.bufAddChars text (T.bufAdd "push " b)
+emitInstr _ (VI.ViFloatOp sub) b =
+  T.bufAddInt sub (T.bufAdd "floatop " b)
+emitInstr _ (VI.ViAux0 sub) b = T.bufAdd (VT.auxName sub) b
+emitInstr _ (VI.ViAux1 sub a) b =
+  T.bufAddInt a (T.bufAdd " " (T.bufAdd (VT.auxName sub) b))
+emitInstr _ (VI.ViAux2 sub a a2) b =
+  let b1 = T.bufAddInt a (T.bufAdd " " (T.bufAdd (VT.auxName sub) b)) in
+  T.bufAddInt a2 (T.bufAdd " " b1)
+emitInstr idxMap (VI.ViAuxRel sub lbl) b =
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " (T.bufAdd (VT.auxName sub) b))
+emitInstr idxMap (VI.ViAux1Rel sub a lbl) b =
+  let b1 = T.bufAddInt a (T.bufAdd " " (T.bufAdd (VT.auxName sub) b)) in
+  T.bufAddInt (lookupLabelIdx idxMap lbl) (T.bufAdd " " b1)
+emitInstr idxMap (VI.ViAuxJmptable ls) b =
+  let b1 = T.bufAddInt (C.length ls) (T.bufAdd "jmptable " b) in
+  emitLabelList idxMap ls b1
+
+emitInstrsIndent _ Nil b = b
+emitInstrsIndent idxMap (Cons i rest) b =
+  let b1 = T.bufAdd "\n" (emitInstr idxMap i (T.bufAdd "  " b)) in
+  emitInstrsIndent idxMap rest b1
+
+emitHeaderBlocks Nil b = b
+emitHeaderBlocks (Cons (VI.VmBlock n instrs) rest) b =
+  case instrs
+    (Nil -> emitHeaderBlocks rest b)
+    (_   -> emitHeaderBlocks rest (T.bufAdd " " (T.bufAddChars n b)))
+
+emitHeaderExts Nil b = b
+emitHeaderExts (Cons n rest) b =
+  emitHeaderExts rest (T.bufAdd " " (T.bufAddChars n b))
+
+emitBlocks _ _ Nil b = b
+emitBlocks idxMap !i (Cons (VI.VmBlock _ instrs) rest) b =
+  case instrs
+    (Nil -> emitBlocks idxMap i rest b)
+    (_ ->
+      let b1 = T.bufAdd "\n" (T.bufAddInt i b),
+          b2 = emitInstrsIndent idxMap instrs b1 in
+      emitBlocks idxMap (i + 1) rest b2)
+
+emitCons _ Nil b = b
+emitCons !tag (Cons (R.AdtCon cn ss) rest) b =
+  let b1 = T.bufAddInt tag (T.bufAdd "  constr " b),
+      b2 = T.bufAddChars cn (T.bufAdd " " b1),
+      b3 = T.bufAdd "\n" (T.bufAddInt (C.length ss) (T.bufAdd " " b2)) in
+  emitCons (tag + 1) rest b3
+
+emitTypes _ Nil b = b
+emitTypes adtIdMap (Cons (R.Adt n cs) rest) b =
+  let tid = VI.adtTypeId n adtIdMap,
+      b1 = T.bufAddInt tid (T.bufAdd "type " b),
+      b2 = T.bufAddChars n (T.bufAdd " " b1),
+      b3 = T.bufAdd "\n" (T.bufAddInt (C.length cs) (T.bufAdd " " b2)),
+      b4 = emitCons 0 cs b3 in
+  emitTypes adtIdMap rest b4
+
+resolveFnMetaIdx idxMap lbl =
+  C.optOr 0 (C.cmGet lbl idxMap)
+
+emitFuncsMeta _ Nil b = b
+emitFuncsMeta idxMap (Cons (VI.VmFuncMeta n ar st entryLbl lazyLbl) rest) b =
+  let eIdx = resolveFnMetaIdx idxMap entryLbl,
+      lIdx = resolveFnMetaIdx idxMap lazyLbl,
+      b1 = T.bufAddInt eIdx (T.bufAdd "  func " b),
+      b2 = T.bufAddChars n (T.bufAdd " " b1),
+      b3 = T.bufAddInt ar (T.bufAdd " " b2),
+      b4 = T.bufAdd "\n" (T.bufAddChars st (T.bufAdd " " b3)),
+      b5 = T.bufAddInt lIdx (T.bufAdd "  func " b4),
+      b6 = T.bufAddChars n (T.bufAdd " " b5),
+      b7 = T.bufAddInt ar (T.bufAdd " " b6),
+      b8 = T.bufAdd "\n" (T.bufAddChars st (T.bufAdd " " b7)) in
+  emitFuncsMeta idxMap rest b8
+
+// Emit .jmvm text matching stage5_codegen / chunk_codegen conventions.
+emitJmvmText (VI.VmProgram pre blocks extNames funcsMeta _ allAdts) =
+  let bMap = buildBlockIdxMap blocks,
+      !numBlocks = C.cmCount bMap,
+      eMap = buildExtIdxMap numBlocks extNames,
+      idxMap = C.foldl (\acc (k, v) -> C.cmPut k v acc) bMap (C.cmToList eMap),
+      adtIdMap = VI.buildAdtIdMap allAdts,
+      b1 = emitHeaderBlocks blocks T.bufEmpty,
+      b2 = T.bufAdd "#\n" (emitHeaderExts extNames b1),
+      b3 = emitInstrsIndent idxMap pre b2,
+      b4 = emitBlocks idxMap 0 blocks b3,
+      b5 = T.bufAdd "\n" (T.bufAddInt (C.length allAdts) (T.bufAdd ".metadata\ntypes " b4)),
+      b6 = emitTypes adtIdMap allAdts b5,
+      b7 = T.bufAdd "\n" (T.bufAddInt (2 * C.length funcsMeta) (T.bufAdd "functions " b6)),
+      b8 = emitFuncsMeta idxMap funcsMeta b7,
+      b9 = T.bufAdd ".endmetadata\n" b8 in
+  T.bufFinish b9

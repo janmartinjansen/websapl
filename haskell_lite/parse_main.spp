@@ -1,0 +1,10 @@
+// haskell_lite/parse_main.spp -- reads a path from stdin, parses the file
+// (lexer, layout, parser) and prints the AST as source again (pretty.spp).
+//   ./compile-spp haskell_lite/parse_main.spp
+//   echo X.hs | ./runfast haskell_lite/parse_main.jmvm
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/pretty.spp" as D
+
+start = printString (D.printModule (P.parseModule (Ly.layout (Lx.lexText (readFile readLine)))))

@@ -1,0 +1,145 @@
+// lib/plot.spp -- charts with axes and numbers (26 September 2026).
+// Plan: docs/2026-09-25_notebook_en_bibliotheken_plan.md, part 2.3.
+//
+// Use:  import "lib/plot.spp" as P
+//       P.line [1, 2, 3] [1, 4, 9]
+//
+// Every function gives a Display value (lib/display.spp), which the notebook
+// shows as a picture. Unlike D.bar/D.lineChart, these functions draw axes
+// with the smallest and largest value, and they work with real x values.
+// Numbers may be Int or Float.
+module Plot
+import "lib/display.spp" as D
+import "grafisch/graphics.cfp" as G
+import "lib/text.spp" as T
+import "lib/stats.spp" as S
+
+::list = Nil | Cons !x xs
+
+// == Plot area ===============================================================
+// The canvas runs from -1 to 1; the plot area leaves room on the left and at
+// the bottom for the numbers.
+
+x0 = 0.0 - 0.72
+x1 = 0.92
+y0 = 0.0 - 0.78
+y1 = 0.9
+
+toF v = if (typeId v == 2) v (itof v)
+
+// A value v from [lo, hi] to the interval [a, b].
+scale lo hi a b v = if (hi > lo) (a + ((b - a) * ((toF v - lo) / (hi - lo)))) ((a + b) / 2.0)
+
+// Room around the data, so points do not fall on the edge; for an empty range
+// (all values equal) one unit around it.
+padLo lo hi = if (hi > lo) lo (lo - 1.0)
+padHi lo hi = if (hi > lo) hi (hi + 1.0)
+
+// A number short enough for an axis label.
+label v = if (fabs v >= 1000.0) (T.showFixed 0 v) (if (fabs v >= 10.0) (T.showFixed 1 v) (T.showFixed 2 v))
+
+axisColor = 7
+textColor = 15
+
+axes xlo xhi ylo yhi =
+  Cons (G.GraphText textColor (G.Pt x0 (y0 - 0.1)) (label xlo))
+  (Cons (G.GraphText textColor (G.Pt (x1 - (0.04 * itof (T.length (label xhi)))) (y0 - 0.1)) (label xhi))
+  (axesY ylo yhi))
+
+// Only the axes and the y numbers (bar charts have their own labels under
+// the x axis).
+axesY ylo yhi =
+  Cons (G.GraphPolyLine axisColor (Cons (G.Pt x0 y1) (Cons (G.Pt x0 y0) (Cons (G.Pt x1 y0) Nil))))
+  (Cons (G.GraphText textColor (G.Pt (x0 - 0.05 - (0.04 * itof (T.length (label ylo)))) y0) (label ylo))
+  (Cons (G.GraphText textColor (G.Pt (x0 - 0.05 - (0.04 * itof (T.length (label yhi)))) (y1 - 0.03)) (label yhi)) Nil))
+
+// == Line and scatter ========================================================
+
+// Line chart through the points (x, y), in the order of the lists.
+line xs ys = lineColored 11 xs ys
+
+lineColored c xs ys =
+  let xlo = padLo (S.minimum xs) (S.maximum xs),
+      xhi = padHi (S.minimum xs) (S.maximum xs),
+      ylo = padLo (S.minimum ys) (S.maximum ys),
+      yhi = padHi (S.minimum ys) (S.maximum ys) in
+  D.picture (appendL (axes xlo xhi ylo yhi) (Cons (G.GraphPolyLine c (points xlo xhi ylo yhi xs ys)) Nil))
+
+// Only y values: x is then 0, 1, 2, ...
+lineY ys = line (indices 0 ys) ys
+
+// Scatter plot: a dot per point.
+scatter xs ys =
+  let xlo = padLo (S.minimum xs) (S.maximum xs),
+      xhi = padHi (S.minimum xs) (S.maximum xs),
+      ylo = padLo (S.minimum ys) (S.maximum ys),
+      yhi = padHi (S.minimum ys) (S.maximum ys) in
+  D.picture (appendL (axes xlo xhi ylo yhi) (dots xlo xhi ylo yhi xs ys))
+
+// Scatter plus the least-squares line.
+scatterFit xs ys =
+  let xlo = padLo (S.minimum xs) (S.maximum xs),
+      xhi = padHi (S.minimum xs) (S.maximum xs),
+      ylo = padLo (S.minimum ys) (S.maximum ys),
+      yhi = padHi (S.minimum ys) (S.maximum ys) in
+  D.picture (appendL (axes xlo xhi ylo yhi) (appendL (dots xlo xhi ylo yhi xs ys) (Cons (fitLine xlo xhi ylo yhi (S.linearRegression xs ys)) Nil)))
+
+fitLine xlo xhi ylo yhi (b, a) =
+  G.GraphPolyLine 12 (Cons (G.Pt x0 (scale ylo yhi y0 y1 (a + (b * xlo)))) (Cons (G.Pt x1 (scale ylo yhi y0 y1 (a + (b * xhi)))) Nil))
+
+points xlo xhi ylo yhi xs ys =
+  case xs
+    (Nil -> Nil)
+    (Cons x xr -> case ys (Nil -> Nil) (Cons y yr -> Cons (G.Pt (scale xlo xhi x0 x1 x) (scale ylo yhi y0 y1 y)) (points xlo xhi ylo yhi xr yr)))
+
+dots xlo xhi ylo yhi xs ys = mapL dot (points xlo xhi ylo yhi xs ys)
+
+dot p = case p (G.Pt x y -> G.GraphDisc 14 (G.Pt (x - 0.018) (y - 0.018)) (G.Pt (x + 0.018) (y + 0.018)))
+
+// == Bars ====================================================================
+
+// Bar chart with a label under each bar (labels are strings).
+bars labels values =
+  let hi = padHi 0.0 (maxZero values),
+      n = listLen values in
+  D.picture (appendL (axesY 0.0 hi) (barsFrom 0 n hi labels values))
+
+maxZero xs = case xs (Nil -> 0.0) (Cons y ys -> maxF (toF y) (maxZero ys))
+
+maxF a b = if (a > b) a b
+
+barsFrom !i n hi labels values =
+  case values
+    (Nil -> Nil)
+    (Cons v rest -> appendL (barAt i n hi (headOr "" labels) v) (barsFrom (i + 1) n hi (tailOr labels) rest))
+
+barAt i n hi lbl v =
+  let w = (x1 - x0) / itof n,
+      bx0 = x0 + (itof i * w) + (w * 0.15),
+      bx1 = bx0 + (w * 0.7),
+      top = scale 0.0 hi y0 y1 v in
+  Cons (G.GraphPolygon 9 (Cons (G.Pt bx0 y0) (Cons (G.Pt bx1 y0) (Cons (G.Pt bx1 top) (Cons (G.Pt bx0 top) Nil)))))
+  (Cons (G.GraphText textColor (G.Pt bx0 (y0 - 0.1)) lbl) Nil)
+
+// Histogram: k equally wide bins (lib/stats.spp's histogram), with the lower
+// bound of each bin under it.
+histogram k xs = histogramBins (S.histogram k xs)
+
+histogramBins bins = bars (mapL (\b -> label (binLo b)) bins) (mapL binCount bins)
+
+binLo (lo, c) = lo
+binCount (lo, c) = c
+
+// == List helpers ============================================================
+
+appendL xs ys = case xs (Nil -> ys) (Cons z zs -> Cons z (appendL zs ys))
+
+mapL f xs = case xs (Nil -> Nil) (Cons y ys -> Cons (f y) (mapL f ys))
+
+listLen xs = case xs (Nil -> 0) (Cons y ys -> 1 + listLen ys)
+
+indices !i xs = case xs (Nil -> Nil) (Cons y ys -> Cons i (indices (i + 1) ys))
+
+headOr d xs = case xs (Nil -> d) (Cons y ys -> y)
+
+tailOr xs = case xs (Nil -> Nil) (Cons y ys -> ys)

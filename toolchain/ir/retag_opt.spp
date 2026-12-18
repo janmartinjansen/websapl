@@ -1,0 +1,857 @@
+// In-memory Stage-4 Retag optimizer for Toolchain v2.
+// Ports sapl_compiler/retag_opt.cfp directly onto TcRetagAst.RetagProg
+// using balanced CharsMap / IntMap containers and O(B log B) let analysis.
+module TcRetagOpt
+
+import "toolchain/common/containers.spp" as C
+import "toolchain/common/text.spp" as T
+import "toolchain/ir/retag_ast.spp" as R
+
+::list = Nil | Cons !x xs
+
+str2list s = T.strToChars s
+
+boolNot True = False
+boolNot False = True
+
+max32 =: 2147483647
+min32 =: 0 - 2147483647 - 1
+fits32 !n = n >= min32 /\ n <= max32
+
+// == Configuration ===========================================================
+
+::OptConfig = OptConfig !fold !strict !letOpt !params !eager
+
+cfgFold   (OptConfig f _ _ _ _) = f
+cfgStrict (OptConfig _ s _ _ _) = s
+cfgLet    (OptConfig _ _ l _ _) = l
+cfgParams (OptConfig _ _ _ p _) = p
+cfgEager  (OptConfig _ _ _ _ e) = e
+
+defaultOptConfig =: OptConfig True False True True True
+allOptConfig     =: OptConfig True True True True True
+
+parseDisabledConfig csv
+  | T.charsEq csv Nil \/ T.charsEq csv ['-'] = allOptConfig
+  | T.charsEq csv ['all'] \/ T.charsEq csv ['alles'] = OptConfig False False False False False
+  | otherwise =
+    let toks = T.charsSplit ',' csv,
+        offSet = C.cmSetAll toks C.cmEmpty in
+    OptConfig (boolNot (C.cmHas ['fold'] offSet))
+              (boolNot (C.cmHas ['strict'] offSet))
+              (boolNot (C.cmHas ['let'] offSet))
+              (boolNot (C.cmHas ['params'] offSet))
+              (boolNot (C.cmHas ['eager'] offSet))
+
+// == Known WHNF primitives & constructor/function tables =====================
+
+primWhnfSet =:
+  C.cmSetAll
+    (Cons ['strlen'] (Cons ['strat'] (Cons ['update'] (Cons ['strappend']
+    (Cons ['strcreate'] (Cons ['strslice'] (Cons ['strcpy']
+    (Cons ['readLine'] (Cons ['readFile'] (Cons ['writeFile']
+    (Cons ['openFile'] (Cons ['closeFile'] (Cons ['readChar']
+    (Cons ['writeChar'] (Cons ['sysClock'] (Cons ['sysArg']
+    (Cons ['print'] (Cons ['printString'] (Cons ['printC'] (Cons ['printS']
+    (Cons ['error'] (Cons ['ord'] (Cons ['chr'] (Cons ['strcmp']
+    (Cons ['typeId'] (Cons ['constrName'] (Cons ['funcName'] (Cons ['funcArity']
+    (Cons ['funcRemaining'] (Cons ['funcAddr'] (Cons ['fieldIsValue'] (Cons ['setField']
+    (Cons ['pack'] (Cons ['packMax'] (Cons ['sizeMArray']
+    (Cons ['sin'] (Cons ['cos'] (Cons ['tan'] (Cons ['asin'] (Cons ['acos'] (Cons ['atan']
+    (Cons ['log'] (Cons ['log10'] (Cons ['exp'] (Cons ['sqrt'] (Cons ['floor'] (Cons ['ceil']
+    (Cons ['round'] (Cons ['fabs'] (Cons ['abs'] (Cons ['itof'] (Cons ['ftoi']
+    (Cons ['atof'] (Cons ['ftoa'] (Cons ['atan2'] Nil)))))))))))))))))))))))))))))))))))))))))))))))))))))))
+    C.cmEmpty
+
+isPrimWhnf n = C.cmHas n primWhnfSet
+
+::ConMeta = ConMeta !cid !fields !arity
+
+buildConMap adts = buildConMapAdts 0 adts C.cmEmpty
+
+buildConMapAdts _ Nil m = m
+buildConMapAdts !cid (Cons (R.Adt _ cs) rest) m =
+  let !(cid2, m2) = buildConMapCons cid cs m in
+  buildConMapAdts cid2 rest m2
+
+buildConMapCons !cid Nil m = (cid, m)
+buildConMapCons !cid (Cons (R.AdtCon n ss) rest) m =
+  buildConMapCons (cid + 1) rest (C.cmPut n (ConMeta cid ss (C.length ss)) m)
+
+buildFuncMap funcs =
+  C.foldl (\m (R.Func n ps b) -> C.cmPut n (R.Func n ps b) m) C.cmEmpty funcs
+
+conFields n conMap = case (C.cmGet n conMap) (C.Some (ConMeta _ ss _) -> ss) (C.None -> Nil)
+conArity  n conMap = case (C.cmGet n conMap) (C.Some (ConMeta _ _ ar) -> ar) (C.None -> 0)
+isKnownCon n conMap = C.cmHas n conMap
+
+// == Generic shallow AST map & flatEval / force ==============================
+
+mapChildren f (R.EApp n as) = R.EApp n (C.map f as)
+mapChildren f (R.ECt n as) = R.ECt n (C.map f as)
+mapChildren f (R.EPrim op as) = R.EPrim op (C.map f as)
+mapChildren f (R.EThunk x) = R.EThunk (f x)
+mapChildren f (R.EClosure x) = R.EClosure (f x)
+mapChildren f (R.ELazy x) = R.ELazy (f x)
+mapChildren f (R.EEval x) = R.EEval (f x)
+mapChildren f (R.EIf c t e) = R.EIf (f c) (f t) (f e)
+mapChildren f (R.ECase sc brs) = R.ECase (f sc) (C.map (\(R.CaseBranch c vs b) -> R.CaseBranch c vs (f b)) brs)
+mapChildren f (R.ELet bs b) = R.ELet (C.map (\(R.LetBind n s r) -> R.LetBind n s (f r)) bs) (f b)
+mapChildren f (R.ETry b h) = R.ETry (f b) (f h)
+mapChildren f (R.EThrow nr p) = R.EThrow (f nr) (f p)
+mapChildren f (R.ESeq a b) = R.ESeq (f a) (f b)
+mapChildren _ e = e
+
+flatEval e =
+  let e2 = mapChildren flatEval e in
+  case e2
+    (R.EEval inner -> flatEvalInner inner)
+    (_ -> e2)
+
+flatEvalInner (R.EEval x) = R.EEval x
+flatEvalInner (R.EThunk x) = flatEval x
+flatEvalInner (R.ENum v) = R.ENum v
+flatEvalInner (R.EFloat s) = R.EFloat s
+flatEvalInner (R.EStr s) = R.EStr s
+flatEvalInner (R.EPrim op as) = R.EPrim op as
+flatEvalInner (R.EClosure x) = R.EClosure x
+flatEvalInner (R.ECt c as) = R.ECt c as
+flatEvalInner inner = R.EEval inner
+
+roForce fmap conMap (R.EThunk inner) =
+  case inner
+    (R.EVar v ->
+      case (C.cmGet v fmap)
+        (C.Some (R.Func _ Nil _) -> inner)
+        (_ -> flatEval (R.EEval (R.EThunk inner))))
+    (R.EApp g args ->
+      case (C.cmGet g fmap)
+        (C.Some (R.Func _ ps _) ->
+          if (eqnum (C.length args) (C.length ps))
+            (R.EApp g (forceByParams fmap conMap args ps))
+            (forceThunkNonFunc fmap conMap g args (R.EThunk inner)))
+        (C.None -> forceThunkNonFunc fmap conMap g args (R.EThunk inner)))
+    (R.ECt g args -> R.ECt g (forceByBools fmap conMap args (conFields g conMap)))
+    (_ -> flatEval (R.EEval (R.EThunk inner)))
+roForce _ _ (R.EEval x) = R.EEval x
+roForce _ _ (R.ENum v) = R.ENum v
+roForce _ _ (R.EFloat s) = R.EFloat s
+roForce _ _ (R.EStr s) = R.EStr s
+roForce _ _ (R.EPrim op as) = R.EPrim op as
+roForce _ _ (R.EClosure x) = R.EClosure x
+roForce _ _ (R.ECt g as) = R.ECt g as
+roForce fmap conMap (R.ESeq a b) = R.ESeq a (roForce fmap conMap b)
+roForce fmap conMap (R.EVar v) =
+  if (isKnownCon v conMap /\ eqnum (conArity v conMap) 0)
+    (R.EVar v)
+    (case (C.cmGet v fmap)
+      (C.Some (R.Func _ Nil _) -> R.EVar v)
+      (_ -> flatEval (R.EEval (R.EVar v))))
+roForce fmap conMap (R.EApp g args) =
+  case (C.cmGet g fmap)
+    (C.Some (R.Func _ ps _) ->
+      if (eqnum (C.length args) (C.length ps))
+        (R.EApp g args)
+        (if (isKnownCon g conMap \/ isPrimWhnf g) (R.EApp g args) (flatEval (R.EEval (R.EApp g args)))))
+    (C.None ->
+      if (isKnownCon g conMap \/ isPrimWhnf g) (R.EApp g args) (flatEval (R.EEval (R.EApp g args))))
+roForce _ _ a = flatEval (R.EEval a)
+
+forceThunkNonFunc fmap conMap g args orig =
+  if (isPrimWhnf g)
+    (R.EApp g (C.map (roForce fmap conMap) args))
+    (if (isKnownCon g conMap)
+      (R.ECt g (forceByBools fmap conMap args (conFields g conMap)))
+      (flatEval (R.EEval orig)))
+
+forceByParams _ _ Nil _ = Nil
+forceByParams _ _ args Nil = args
+forceByParams fmap conMap (Cons a as) (Cons (R.Param _ s) ps) =
+  Cons (if s (roForce fmap conMap a) a) (forceByParams fmap conMap as ps)
+
+forceByBools _ _ Nil _ = Nil
+forceByBools _ _ args Nil = args
+forceByBools fmap conMap (Cons a as) (Cons s ss) =
+  Cons (if s (roForce fmap conMap a) a) (forceByBools fmap conMap as ss)
+
+// == Pass 1: Constant folding + associative constant combining ================
+
+foldConsts e =
+  let e2 = mapChildren foldConsts e in
+  case e2
+    (R.EPrim op (Cons l (Cons r Nil)) -> foldBin op l r e2)
+    (_ -> flatEval e2)
+
+foldBin op l r orig
+  | T.charsEq op ['+'] \/ T.charsEq op ['-'] \/ T.charsEq op ['*'] =
+    case l
+      (R.ENum vl ->
+        case r
+          (R.ENum vr ->
+            let !v = if (T.charsEq op ['+']) (vl + vr) (if (T.charsEq op ['-']) (vl - vr) (vl * vr)) in
+            if (fits32 v /\ v >= 0) (R.ENum v) (flatEval orig))
+          (_ -> foldAssoc op l r orig))
+      (_ -> foldAssoc op l r orig)
+  | otherwise = flatEval orig
+
+foldAssoc op l r orig =
+  if (T.charsEq op ['+'] \/ T.charsEq op ['-'])
+    (case r
+      (R.ENum vr ->
+        case l
+          (R.EPrim lop (Cons lleft (Cons (R.ENum vlr) Nil)) ->
+            if (T.charsEq lop ['+'] \/ T.charsEq lop ['-'])
+              (let !cl = if (T.charsEq lop ['+']) vlr (0 - vlr),
+                   !cr = if (T.charsEq op ['+']) vr (0 - vr),
+                   !c = cl + cr in
+               if (fits32 c)
+                 (if (eqnum c 0)
+                   (flatEval lleft)
+                   (if (c > 0)
+                     (flatEval (R.EPrim ['+'] (Cons lleft (Cons (R.ENum c) Nil))))
+                     (flatEval (R.EPrim ['-'] (Cons lleft (Cons (R.ENum (0 - c)) Nil))))))
+                 (flatEval orig))
+              (flatEval orig))
+          (_ -> flatEval orig))
+      (_ -> flatEval orig))
+    (flatEval orig)
+
+// == Unconditional evaluation analysis =======================================
+
+isStrictBothOp op =
+  T.charsEq op ['+'] \/ T.charsEq op ['-'] \/ T.charsEq op ['*'] \/
+  T.charsEq op ['/'] \/ T.charsEq op ['%'] \/ T.charsEq op ['<'] \/
+  T.charsEq op ['<='] \/ T.charsEq op ['>'] \/ T.charsEq op ['>='] \/
+  T.charsEq op ['=='] \/ T.charsEq op ['!=']
+
+isStrictLeftOp op =
+  T.charsEq op ['/\\'] \/ T.charsEq op ['\\/']
+
+alwaysEval v e fmap conMap =
+  case e
+    (R.EEval inner ->
+      case inner
+        (R.EVar x -> if (T.charsEq x v) True (alwaysEval v inner fmap conMap))
+        (_ -> alwaysEval v inner fmap conMap))
+    (R.EPrim op as ->
+      case as
+        (Cons l (Cons r Nil) ->
+          if (isStrictBothOp op)
+            (alwaysEval v l fmap conMap \/ alwaysEval v r fmap conMap)
+            (if (isStrictLeftOp op) (alwaysEval v l fmap conMap) False))
+        (_ -> False))
+    (R.EIf c t el ->
+      alwaysEval v c fmap conMap \/ (alwaysEval v t fmap conMap /\ alwaysEval v el fmap conMap))
+    (R.ECase sc brs ->
+      alwaysEval v sc fmap conMap \/ alwaysEvalBranches v brs fmap conMap)
+    (R.EApp f args ->
+      case (C.cmGet f fmap)
+        (C.Some (R.Func _ ps _) ->
+          if (eqnum (C.length args) (C.length ps))
+            (alwaysEvalStrictArgs v args ps fmap conMap)
+            False)
+        (C.None -> False))
+    (R.ECt con args -> alwaysEvalStrictBools v args (conFields con conMap) fmap conMap)
+    (R.ELet bs body ->
+      if (C.any (\lb -> T.charsEq (R.bindName lb) v) bs)
+        False
+        (C.any (\(R.LetBind _ s rhs) -> s /\ alwaysEval v rhs fmap conMap) bs \/ alwaysEval v body fmap conMap))
+    (R.ETry b _ -> alwaysEval v b fmap conMap)
+    (R.EThrow nr p -> alwaysEval v nr fmap conMap \/ alwaysEval v p fmap conMap)
+    (R.ESeq a _ -> alwaysEval v a fmap conMap)
+    (_ -> False)
+
+alwaysEvalBranches _ Nil _ _ = False
+alwaysEvalBranches v (Cons b rest) fmap conMap =
+  alwaysEvalBranch v b fmap conMap /\ alwaysEvalBranchesAll v rest fmap conMap
+
+alwaysEvalBranchesAll _ Nil _ _ = True
+alwaysEvalBranchesAll v (Cons b rest) fmap conMap =
+  alwaysEvalBranch v b fmap conMap /\ alwaysEvalBranchesAll v rest fmap conMap
+
+alwaysEvalBranch v (R.CaseBranch _ vs body) fmap conMap =
+  case body
+    (R.ENoMatch -> True)
+    (_ -> if (C.elemBy T.charsEq v vs) False (alwaysEval v body fmap conMap))
+
+alwaysEvalStrictArgs _ Nil _ _ _ = False
+alwaysEvalStrictArgs _ _ Nil _ _ = False
+alwaysEvalStrictArgs v (Cons a as) (Cons (R.Param _ s) ps) fmap conMap =
+  if (s /\ alwaysEval v a fmap conMap) True (alwaysEvalStrictArgs v as ps fmap conMap)
+
+alwaysEvalStrictBools _ Nil _ _ _ = False
+alwaysEvalStrictBools _ _ Nil _ _ = False
+alwaysEvalStrictBools v (Cons a as) (Cons s ss) fmap conMap =
+  if (s /\ alwaysEval v a fmap conMap) True (alwaysEvalStrictBools v as ss fmap conMap)
+
+// == Pass 2: Strict parameter promotion ======================================
+
+findUsage e fmap (cmin, naked) =
+  case e
+    (R.EClosure inner ->
+      case inner
+        (R.EApp f args ->
+          let !k = C.length args,
+              oldK = C.cmGet f cmin,
+              cmin2 = case oldK
+                        (C.Some ok -> if (k < ok) (C.cmPut f k cmin) cmin)
+                        (C.None    -> C.cmPut f k cmin) in
+          findUsageList args fmap (cmin2, naked))
+        (_ -> findUsage inner fmap (cmin, naked)))
+    (R.EVar n ->
+      case (C.cmGet n fmap)
+        (C.Some (R.Func _ ps _) ->
+          if (boolNot (C.isNil ps)) (cmin, C.cmPut n True naked) (cmin, naked))
+        (C.None -> (cmin, naked)))
+    (R.EApp _ as -> findUsageList as fmap (cmin, naked))
+    (R.ECt _ as -> findUsageList as fmap (cmin, naked))
+    (R.EPrim _ as -> findUsageList as fmap (cmin, naked))
+    (R.EThunk x -> findUsage x fmap (cmin, naked))
+    (R.ELazy x -> findUsage x fmap (cmin, naked))
+    (R.EEval x -> findUsage x fmap (cmin, naked))
+    (R.EIf c t el -> findUsage el fmap (findUsage t fmap (findUsage c fmap (cmin, naked))))
+    (R.ECase sc brs -> findUsageBranches brs fmap (findUsage sc fmap (cmin, naked)))
+    (R.ELet bs body -> findUsage body fmap (findUsageBinds bs fmap (cmin, naked)))
+    (R.ETry b h -> findUsage h fmap (findUsage b fmap (cmin, naked)))
+    (R.EThrow nr p -> findUsage p fmap (findUsage nr fmap (cmin, naked)))
+    (R.ESeq a b -> findUsage b fmap (findUsage a fmap (cmin, naked)))
+    (_ -> (cmin, naked))
+
+findUsageList Nil _ u = u
+findUsageList (Cons a rest) fmap u = findUsageList rest fmap (findUsage a fmap u)
+
+findUsageBranches Nil _ u = u
+findUsageBranches (Cons (R.CaseBranch _ _ b) rest) fmap u = findUsageBranches rest fmap (findUsage b fmap u)
+
+findUsageBinds Nil _ u = u
+findUsageBinds (Cons (R.LetBind _ _ rhs) rest) fmap u = findUsageBinds rest fmap (findUsage rhs fmap u)
+
+collectPromotions _ _ _ _ _ Nil = Nil
+collectPromotions cafSet naked cmin fmap conMap (Cons (R.Func n ps body) rest) =
+  let restP = collectPromotions cafSet naked cmin fmap conMap rest in
+  if (C.cmHas n cafSet \/ C.cmHas n naked)
+    restP
+    (let !maxP = C.optOr (C.length ps) (C.cmGet n cmin),
+         idxs = checkPromoteParams body ps 0 maxP fmap conMap in
+     if (C.isNil idxs) restP (Cons (n, idxs) restP))
+
+checkPromoteParams _ Nil _ _ _ _ = Nil
+checkPromoteParams body (Cons (R.Param pn s) ps) !j !maxP fmap conMap =
+  if (j >= maxP)
+    Nil
+    (let rest = checkPromoteParams body ps (j + 1) maxP fmap conMap in
+     if (boolNot s /\ alwaysEval pn body fmap conMap) (Cons j rest) rest)
+
+applyPromotedToParams ps idxSet !j =
+  case ps
+    (Nil -> Nil)
+    (Cons (R.Param pn s) rest ->
+      Cons (R.Param pn (if (C.imHas j idxSet) True s)) (applyPromotedToParams rest idxSet (j + 1)))
+
+updateCalls e !inThunk promMap fmap conMap =
+  case e
+    (R.EThunk inner -> R.EThunk (updateCalls inner True promMap fmap conMap))
+    (R.EApp g args ->
+      let args2 = C.map (\a -> updateCalls a False promMap fmap conMap) args in
+      if inThunk
+        (R.EApp g args2)
+        (case (C.cmGet g promMap)
+          (C.Some idxSet -> R.EApp g (forcePromotedArgs args2 idxSet 0 fmap conMap))
+          (C.None -> R.EApp g args2)))
+    (R.EClosure inner ->
+      case inner
+        (R.EApp g args -> R.EClosure (R.EApp g (C.map (\a -> updateCalls a False promMap fmap conMap) args)))
+        (_ -> R.EClosure (updateCalls inner False promMap fmap conMap)))
+    (_ -> mapChildren (\a -> updateCalls a False promMap fmap conMap) e)
+
+forcePromotedArgs Nil _ _ _ _ = Nil
+forcePromotedArgs (Cons a rest) idxSet !j fmap conMap =
+  Cons (if (C.imHas j idxSet) (roForce fmap conMap a) a)
+       (forcePromotedArgs rest idxSet (j + 1) fmap conMap)
+
+strictFixpoint funcs cafSet conMap cmin naked =
+  let fmap = buildFuncMap funcs,
+      promList = collectPromotions cafSet naked cmin fmap conMap funcs in
+  if (C.isNil promList)
+    funcs
+    (let promMap = C.foldl (\m (n, idxs) ->
+           let s = C.foldl (\is k -> C.imPut k True is) C.imEmpty idxs in
+           C.cmPut n s m) C.cmEmpty promList,
+         funcsP = C.map (\f ->
+           case (C.cmGet (R.funcName f) promMap)
+             (C.Some idxSet -> R.Func (R.funcName f) (applyPromotedToParams (R.funcParams f) idxSet 0) (R.funcBody f))
+             (C.None -> f)) funcs,
+         fmap2 = buildFuncMap funcsP,
+         funcsU = C.map (\(R.Func n ps b) -> R.Func n ps (updateCalls b False promMap fmap2 conMap)) funcsP in
+     strictFixpoint funcsU cafSet conMap cmin naked)
+
+deriveStrictParams funcs cafList conMap =
+  let fmap = buildFuncMap funcs,
+      !(cmin, naked) = C.foldl (\u (R.Func _ _ b) -> findUsage b fmap u) (C.cmEmpty, C.cmEmpty) funcs in
+  strictFixpoint funcs (C.cmSetAll cafList C.cmEmpty) conMap cmin naked
+
+// == Pass 3: Strict let promotion ============================================
+
+freeVarsAcc (R.EVar x) acc = C.cmPut x True acc
+freeVarsAcc (R.EApp _ as) acc = freeVarsList as acc
+freeVarsAcc (R.ECt _ as) acc = freeVarsList as acc
+freeVarsAcc (R.EPrim _ as) acc = freeVarsList as acc
+freeVarsAcc (R.EThunk x) acc = freeVarsAcc x acc
+freeVarsAcc (R.EClosure x) acc = freeVarsAcc x acc
+freeVarsAcc (R.ELazy x) acc = freeVarsAcc x acc
+freeVarsAcc (R.EEval x) acc = freeVarsAcc x acc
+freeVarsAcc (R.EIf c t e) acc = freeVarsAcc e (freeVarsAcc t (freeVarsAcc c acc))
+freeVarsAcc (R.ECase sc brs) acc = freeVarsBranches brs (freeVarsAcc sc acc)
+freeVarsAcc (R.ELet bs body) acc = freeVarsAcc body (freeVarsBinds bs acc)
+freeVarsAcc (R.ETry b h) acc = freeVarsAcc h (freeVarsAcc b acc)
+freeVarsAcc (R.EThrow nr p) acc = freeVarsAcc p (freeVarsAcc nr acc)
+freeVarsAcc (R.ESeq a b) acc = freeVarsAcc b (freeVarsAcc a acc)
+freeVarsAcc _ acc = acc
+
+freeVarsList Nil acc = acc
+freeVarsList (Cons a rest) acc = freeVarsList rest (freeVarsAcc a acc)
+
+freeVarsBranches Nil acc = acc
+freeVarsBranches (Cons (R.CaseBranch _ _ b) rest) acc = freeVarsBranches rest (freeVarsAcc b acc)
+
+freeVarsBinds Nil acc = acc
+freeVarsBinds (Cons (R.LetBind _ _ rhs) rest) acc = freeVarsBinds rest (freeVarsAcc rhs acc)
+
+freeVarsSet e = freeVarsAcc e C.cmEmpty
+
+isThunkAppOrCt (R.EThunk (R.EApp _ _)) = True
+isThunkAppOrCt (R.EThunk (R.ECt _ _)) = True
+isThunkAppOrCt _ = False
+
+thunkTargetKnown (R.EThunk (R.EApp g _)) fmap conMap =
+  C.cmHas g fmap \/ isKnownCon g conMap \/ isPrimWhnf g
+thunkTargetKnown (R.EThunk (R.ECt _ _)) _ _ = True
+thunkTargetKnown _ _ _ = False
+
+anyNameInSet Nil _ = False
+anyNameInSet (Cons n rest) set = if (C.cmHas n set) True (anyNameInSet rest set)
+
+optLetPass _ Nil _ _ _ _ accRev !changed = (C.reverse accRev, changed)
+optLetPass earlierVars (Cons (R.LetBind n s r) rest) fvsList letBody fmap conMap accRev !changed =
+  let curFvs = case fvsList (Cons fv _ -> fv) (Nil -> freeVarsSet r),
+      fvsTail = case fvsList (Cons _ tl -> tl) (Nil -> Nil),
+      earlier2 = C.foldl (\m (k, _) -> C.cmPut k True m) earlierVars (C.cmToList curFvs),
+      canPromote =
+        boolNot s /\
+        isThunkAppOrCt r /\
+        thunkTargetKnown r fmap conMap /\
+        boolNot (C.cmHas n curFvs) /\
+        boolNot (anyNameInSet (C.map R.bindName rest) curFvs) /\
+        boolNot (anyNameInSet (Cons n Nil) earlierVars) /\
+        (alwaysEval n letBody fmap conMap \/
+         C.any (\(R.LetBind _ bs brhs) -> bs /\ alwaysEval n brhs fmap conMap) rest) in
+  if canPromote
+    (let cur2 = R.LetBind n True (roForce fmap conMap r) in
+     optLetPass earlier2 rest fvsTail letBody fmap conMap (Cons cur2 accRev) True)
+    (optLetPass earlier2 rest fvsTail letBody fmap conMap (Cons (R.LetBind n s r) accRev) changed)
+
+optLetLoop bs letBody fmap conMap =
+  let fvsList = C.map (\lb -> freeVarsSet (R.bindRhs lb)) bs,
+      !(bs2, ch) = optLetPass C.cmEmpty bs fvsList letBody fmap conMap Nil False in
+  if ch (optLetLoop bs2 letBody fmap conMap) bs2
+
+optimizeLet funcs conMap =
+  let fmap = buildFuncMap funcs in
+  C.map (\f ->
+    case f
+      (R.Func n ps (R.ELet bs body) -> R.Func n ps (R.ELet (optLetLoop bs body fmap conMap) body))
+      (_ -> f)) funcs
+
+// == Pass 4: Safe WHNF params + cheap helper inlining (params + eager) =======
+
+isCheapArithOp op =
+  T.charsEq op ['+'] \/ T.charsEq op ['-'] \/ T.charsEq op ['*'] \/
+  T.charsEq op ['=='] \/ T.charsEq op ['!='] \/ T.charsEq op ['<'] \/
+  T.charsEq op ['<='] \/ T.charsEq op ['>'] \/ T.charsEq op ['>=']
+
+isCheapExpr (R.ENum _) _ = True
+isCheapExpr (R.EVar v) pnames = C.cmHas v pnames
+isCheapExpr (R.EEval (R.EVar v)) pnames = C.cmHas v pnames
+isCheapExpr (R.EPrim op (Cons l (Cons r Nil))) pnames =
+  if (isCheapArithOp op)
+    (isCheapExpr l pnames /\ isCheapExpr r pnames)
+    (if (T.charsEq op ['/'] \/ T.charsEq op ['%'])
+      (case r (R.ENum v -> (neqnum v 0) /\ isCheapExpr l pnames) (_ -> False))
+      False)
+isCheapExpr _ _ = False
+
+::CheapEntry = CheapEntry !pnames !body
+
+findCheapHelpers funcs cafSet =
+  C.foldl (\m (R.Func n ps b) ->
+    if (C.cmHas n cafSet \/ C.isNil ps)
+      m
+      (let pnames = C.map R.paramName ps,
+           pset = C.cmSetAll pnames C.cmEmpty in
+       if (isCheapExpr b pset) (C.cmPut n (CheapEntry pnames b) m) m))
+    C.cmEmpty funcs
+
+isCheapThunkApp g args cheapMap opts =
+  if (boolNot (cfgEager opts))
+    False
+    (case (C.cmGet g cheapMap)
+      (C.Some (CheapEntry pnames _) -> eqnum (C.length args) (C.length pnames))
+      (C.None -> False))
+
+isCheapThunk (R.EThunk (R.EApp g args)) cheapMap opts = isCheapThunkApp g args cheapMap opts
+isCheapThunk _ _ _ = False
+
+substCheapExpr (R.EVar v) subMap = C.optOr (R.EVar v) (C.cmGet v subMap)
+substCheapExpr (R.EEval (R.EVar v)) subMap =
+  case (C.cmGet v subMap)
+    (C.Some a -> a)
+    (C.None -> R.EEval (R.EVar v))
+substCheapExpr e subMap = mapChildren (\x -> substCheapExpr x subMap) e
+
+zipPairs (Cons x xs) (Cons y ys) = Cons (x, y) (zipPairs xs ys)
+zipPairs _ _ = Nil
+
+substCheap body pnames args =
+  let subMap = C.cmFromList (zipPairs pnames args) in
+  flatEval (foldConsts (substCheapExpr body subMap))
+
+// Safe WHNF tracking per function and constructor
+::SafeTbl = SafeTbl !fSafe !cSafe
+
+safeNone =: SafeTbl C.cmEmpty C.cmEmpty
+
+initFlags !n = if (n <= 0) Nil (Cons True (initFlags (n - 1)))
+
+initSafeTbl funcs adts =
+  let fs = C.foldl (\m (R.Func n ps _) -> C.cmPut n (initFlags (C.length ps)) m) C.cmEmpty funcs,
+      cs = C.foldl (\m (R.Adt _ cons) ->
+             C.foldl (\m2 (R.AdtCon cn flds) -> C.cmPut cn (initFlags (C.length flds)) m2) m cons)
+             C.cmEmpty adts in
+  SafeTbl fs cs
+
+safeFuncFlags n (SafeTbl fs _) = C.optOr Nil (C.cmGet n fs)
+safeConFlags  c (SafeTbl _ cs) = C.optOr Nil (C.cmGet c cs)
+
+flagsFromListLoc ps flags loc =
+  case ps
+    (Nil -> loc)
+    (Cons (R.Param pn s) prest ->
+      let fl = case flags (Cons b _ -> b) (Nil -> False),
+          flTail = case flags (Cons _ t -> t) (Nil -> Nil),
+          loc2 = if (s \/ fl) (C.cmPut pn True loc) loc in
+      flagsFromListLoc prest flTail loc2)
+
+branchLoc loc con vs conMap safeTbl =
+  let loc0 = C.foldl (\m v -> C.cmPut v False m) loc vs in
+  branchLocAdd vs (conFields con conMap) (safeConFlags con safeTbl) loc0
+
+branchLocAdd Nil _ _ m = m
+branchLocAdd (Cons v vs) flds flags m =
+  let fs = case flds (Cons x _ -> x) (Nil -> False),
+      ft = case flds (Cons _ t -> t) (Nil -> Nil),
+      fl = case flags (Cons x _ -> x) (Nil -> False),
+      flt = case flags (Cons _ t -> t) (Nil -> Nil),
+      m2 = if (fs \/ fl) (C.cmPut v True m) m in
+  branchLocAdd vs ft flt m2
+
+isVarSafeIn v loc = C.optOr False (C.cmGet v loc)
+
+isReal e loc cheapMap fmap conMap safeTbl opts =
+  case e
+    (R.ENum _ -> True)
+    (R.EFloat _ -> True)
+    (R.EStr _ -> True)
+    (R.EPrim _ _ -> True)
+    (R.EEval _ -> True)
+    (R.EClosure _ -> True)
+    (R.ECt _ _ -> True)
+    (R.EVar v -> isVarSafeIn v loc \/ (isKnownCon v conMap /\ eqnum (conArity v conMap) 0))
+    (R.EApp g _ -> C.cmHas g fmap \/ isKnownCon g conMap \/ isPrimWhnf g)
+    (R.EThunk inner ->
+      case inner
+        (R.EApp g args ->
+          isCheapThunkApp g args cheapMap opts /\ C.all (\a -> isReal a loc cheapMap fmap conMap safeTbl opts) args)
+        (_ -> False))
+    (R.ELet bs body ->
+      let loc2 = C.foldl (\l (R.LetBind n s r) ->
+                   if (s \/ isReal r l cheapMap fmap conMap safeTbl opts) (C.cmPut n True l) l)
+                   loc bs in
+      isReal body loc2 cheapMap fmap conMap safeTbl opts)
+    (R.EIf _ t el ->
+      isReal t loc cheapMap fmap conMap safeTbl opts /\
+      isReal el loc cheapMap fmap conMap safeTbl opts)
+    (R.ESeq _ b -> isReal b loc cheapMap fmap conMap safeTbl opts)
+    (R.ECase _ brs ->
+      C.all (\(R.CaseBranch c vs body) ->
+        isReal body (branchLoc loc c vs conMap safeTbl) cheapMap fmap conMap safeTbl opts) brs)
+    (_ -> False)
+
+startsWithAp (Cons '_' (Cons '_' (Cons 'a' (Cons 'p' _)))) = True
+startsWithAp _ = False
+
+// Dynamic call detector
+checkDyn _ _ !dyn _ _ _ _ _ | dyn = True
+checkDyn (R.EApp g args) loc _ cheapMap fmap conMap safeTbl opts =
+  let anyUnsafeRest = \xs -> C.any (\a -> boolNot (isReal a loc cheapMap fmap conMap safeTbl opts)) xs,
+      d1 = if (startsWithAp g /\ C.length args >= 2)
+             (anyUnsafeRest (C.drop 1 args))
+             (if (boolNot (C.cmHas g fmap \/ isKnownCon g conMap \/ isPrimWhnf g))
+               (anyUnsafeRest args)
+               False) in
+  checkDynList d1 args loc cheapMap fmap conMap safeTbl opts
+checkDyn (R.ELet bs body) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !(loc2, dyn2) = C.foldl (\(l, d) (R.LetBind n s r) ->
+        let d2 = checkDyn r l d cheapMap fmap conMap safeTbl opts,
+            l2 = if (s \/ isReal r l cheapMap fmap conMap safeTbl opts) (C.cmPut n True l) l in
+        (l2, d2)) (loc, dyn) bs in
+  checkDyn body loc2 dyn2 cheapMap fmap conMap safeTbl opts
+checkDyn (R.ECase sc brs) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !d1 = checkDyn sc loc dyn cheapMap fmap conMap safeTbl opts in
+  C.foldl (\d (R.CaseBranch c vs body) ->
+    checkDyn body (branchLoc loc c vs conMap safeTbl) d cheapMap fmap conMap safeTbl opts) d1 brs
+checkDyn (R.EThunk x) loc dyn cheapMap fmap conMap safeTbl opts = checkDyn x loc dyn cheapMap fmap conMap safeTbl opts
+checkDyn (R.EClosure x) loc dyn cheapMap fmap conMap safeTbl opts = checkDyn x loc dyn cheapMap fmap conMap safeTbl opts
+checkDyn (R.ELazy x) loc dyn cheapMap fmap conMap safeTbl opts = checkDyn x loc dyn cheapMap fmap conMap safeTbl opts
+checkDyn (R.EEval x) loc dyn cheapMap fmap conMap safeTbl opts = checkDyn x loc dyn cheapMap fmap conMap safeTbl opts
+checkDyn (R.EIf c t e) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !d1 = checkDyn c loc dyn cheapMap fmap conMap safeTbl opts,
+      !d2 = checkDyn t loc d1 cheapMap fmap conMap safeTbl opts in
+  checkDyn e loc d2 cheapMap fmap conMap safeTbl opts
+checkDyn (R.EPrim _ as) loc dyn cheapMap fmap conMap safeTbl opts = checkDynList dyn as loc cheapMap fmap conMap safeTbl opts
+checkDyn (R.ECt _ as) loc dyn cheapMap fmap conMap safeTbl opts = checkDynList dyn as loc cheapMap fmap conMap safeTbl opts
+checkDyn (R.ETry b h) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !d1 = checkDyn b loc dyn cheapMap fmap conMap safeTbl opts in
+  checkDyn h loc d1 cheapMap fmap conMap safeTbl opts
+checkDyn (R.EThrow nr p) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !d1 = checkDyn nr loc dyn cheapMap fmap conMap safeTbl opts in
+  checkDyn p loc d1 cheapMap fmap conMap safeTbl opts
+checkDyn (R.ESeq a b) loc dyn cheapMap fmap conMap safeTbl opts =
+  let !d1 = checkDyn a loc dyn cheapMap fmap conMap safeTbl opts in
+  checkDyn b loc d1 cheapMap fmap conMap safeTbl opts
+checkDyn _ _ dyn _ _ _ _ _ = dyn
+
+checkDynList dyn Nil _ _ _ _ _ _ = dyn
+checkDynList dyn (Cons a rest) loc cheapMap fmap conMap safeTbl opts =
+  if dyn
+    True
+    (checkDynList (checkDyn a loc False cheapMap fmap conMap safeTbl opts) rest loc cheapMap fmap conMap safeTbl opts)
+
+// Kill table (accumulated per fixpoint round)
+setNthFalse !j Nil = Nil
+setNthFalse !j (Cons x rest) = if (eqnum j 0) (Cons False rest) (Cons x (setNthFalse (j - 1) rest))
+
+setAllFalse Nil = Nil
+setAllFalse (Cons _ rest) = Cons False (setAllFalse rest)
+
+killFuncParam n !j (SafeTbl fs cs) =
+  case (C.cmGet n fs)
+    (C.Some fls -> SafeTbl (C.cmPut n (setNthFalse j fls) fs) cs)
+    (C.None -> SafeTbl fs cs)
+
+killFuncAllParams n (SafeTbl fs cs) =
+  case (C.cmGet n fs)
+    (C.Some fls -> SafeTbl (C.cmPut n (setAllFalse fls) fs) cs)
+    (C.None -> SafeTbl fs cs)
+
+killConField c !k conMap (SafeTbl fs cs) =
+  let flds = conFields c conMap in
+  if (C.optOr False (case (C.drop k flds) (Cons x _ -> C.Some x) (Nil -> C.None)))
+    (SafeTbl fs cs)
+    (case (C.cmGet c cs)
+      (C.Some fls -> SafeTbl fs (C.cmPut c (setNthFalse k fls) cs))
+      (C.None -> SafeTbl fs cs))
+
+killConNonStrict c conMap (SafeTbl fs cs) =
+  case (C.cmGet c cs)
+    (C.Some fls ->
+      let fls2 = zipKeepStrict (conFields c conMap) fls in
+      SafeTbl fs (C.cmPut c fls2 cs))
+    (C.None -> SafeTbl fs cs)
+
+zipKeepStrict Nil fls = setAllFalse fls
+zipKeepStrict _ Nil = Nil
+zipKeepStrict (Cons s ss) (Cons f fs) = Cons (if s f False) (zipKeepStrict ss fs)
+
+killAllConNonStrict conMap (SafeTbl fs cs) =
+  C.foldl (\acc (c, _) -> killConNonStrict c conMap acc) (SafeTbl fs cs) (C.cmToList cs)
+
+scanExpr (R.EThunk (R.EApp f args)) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  let st2 = case (C.cmGet f fmap)
+              (C.Some (R.Func _ ps _) ->
+                if (eqnum (C.length args) (C.length ps))
+                  (scanThunkArgs f ps args 0 loc st cheapMap fmap conMap safeTbl opts)
+                  (killFuncAllParams f st))
+              (C.None -> st) in
+  scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EApp f args) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  case (C.cmGet f fmap)
+    (C.Some (R.Func _ ps _) ->
+      let !k = C.length ps,
+          st2 = if (C.length args >= k)
+                  (scanFirstK f args 0 k loc st cheapMap fmap conMap safeTbl opts)
+                  (killFuncAllParams f st) in
+      scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts)
+    (C.None ->
+      if (isKnownCon f conMap)
+        (scanCt f args loc st dyn cheapMap fmap conMap safeTbl opts)
+        (let st2 = if (T.charsEq f ['setField'])
+                     (case args
+                       (Cons _ (Cons _ (Cons val _)) ->
+                         if (boolNot (isReal val loc cheapMap fmap conMap safeTbl opts))
+                           (killAllConNonStrict conMap st)
+                           st)
+                       (_ -> st))
+                     st in
+         scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts))
+scanExpr (R.EClosure (R.EApp f args)) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  case (C.cmGet f fmap)
+    (C.Some (R.Func _ ps _) ->
+      let st2 = scanClosureParams f args 0 (C.length ps) loc st dyn cheapMap fmap conMap safeTbl opts in
+      scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts)
+    (C.None ->
+      let st2 = if (isKnownCon f conMap) (killConNonStrict f conMap st) st in
+      scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts)
+scanExpr (R.EVar n) _ st _ _ fmap _ _ _ =
+  case (C.cmGet n fmap)
+    (C.Some (R.Func _ ps _) -> if (boolNot (C.isNil ps)) (killFuncAllParams n st) st)
+    (C.None -> st)
+scanExpr (R.ECt c args) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanCt c args loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.ELet bs body) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  let !(l2, st2) = C.foldl (\(l, sAcc) (R.LetBind n isSt r) ->
+        let s2 = scanExpr r l sAcc dyn cheapMap fmap conMap safeTbl opts,
+            lNext = if (isSt \/ isReal r l cheapMap fmap conMap safeTbl opts) (C.cmPut n True l) l in
+        (lNext, s2)) (loc, st) bs in
+  scanExpr body l2 st2 dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.ECase sc brs) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  let st1 = scanExpr sc loc st dyn cheapMap fmap conMap safeTbl opts in
+  C.foldl (\sAcc (R.CaseBranch c vs body) ->
+    scanExpr body (branchLoc loc c vs conMap safeTbl) sAcc dyn cheapMap fmap conMap safeTbl opts) st1 brs
+scanExpr (R.EIf c t e) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanExpr e loc (scanExpr t loc (scanExpr c loc st dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EPrim _ as) loc st !dyn cheapMap fmap conMap safeTbl opts = scanList as loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.ELazy x) loc st !dyn cheapMap fmap conMap safeTbl opts = scanExpr x loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EEval x) loc st !dyn cheapMap fmap conMap safeTbl opts = scanExpr x loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EThunk x) loc st !dyn cheapMap fmap conMap safeTbl opts = scanExpr x loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EClosure x) loc st !dyn cheapMap fmap conMap safeTbl opts = scanExpr x loc st dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.ETry b h) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanExpr h loc (scanExpr b loc st dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.EThrow nr p) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanExpr p loc (scanExpr nr loc st dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts
+scanExpr (R.ESeq a b) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanExpr b loc (scanExpr a loc st dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts
+scanExpr _ _ st _ _ _ _ _ _ = st
+
+scanList Nil _ st _ _ _ _ _ _ = st
+scanList (Cons a rest) loc st !dyn cheapMap fmap conMap safeTbl opts =
+  scanList rest loc (scanExpr a loc st dyn cheapMap fmap conMap safeTbl opts) dyn cheapMap fmap conMap safeTbl opts
+
+scanThunkArgs _ _ Nil _ _ st _ _ _ _ _ = st
+scanThunkArgs _ Nil _ _ _ st _ _ _ _ _ = st
+scanThunkArgs f (Cons (R.Param _ isSt) ps) (Cons a as) !j loc st cheapMap fmap conMap safeTbl opts =
+  let st2 = if (boolNot isSt /\ boolNot (isReal a loc cheapMap fmap conMap safeTbl opts))
+              (killFuncParam f j st)
+              st in
+  scanThunkArgs f ps as (j + 1) loc st2 cheapMap fmap conMap safeTbl opts
+
+scanFirstK _ Nil _ _ _ st _ _ _ _ _ = st
+scanFirstK f (Cons a rest) !j !k loc st cheapMap fmap conMap safeTbl opts =
+  if (j >= k)
+    st
+    (let st2 = if (boolNot (isReal a loc cheapMap fmap conMap safeTbl opts))
+                 (killFuncParam f j st)
+                 st in
+     scanFirstK f rest (j + 1) k loc st2 cheapMap fmap conMap safeTbl opts)
+
+scanClosureParams _ _ !j !k _ st _ _ _ _ _ _ | j >= k = st
+scanClosureParams f args !j !k loc st !dyn cheapMap fmap conMap safeTbl opts =
+  let st2 = case (C.drop j args)
+              (Cons a _ -> if (boolNot (isReal a loc cheapMap fmap conMap safeTbl opts)) (killFuncParam f j st) st)
+              (Nil      -> if dyn (killFuncParam f j st) st) in
+  scanClosureParams f args (j + 1) k loc st2 dyn cheapMap fmap conMap safeTbl opts
+
+scanCt c args loc st !dyn cheapMap fmap conMap safeTbl opts =
+  let !ar = conArity c conMap,
+      st2 = if (eqnum (C.length args) ar)
+              (scanCtArgs c args 0 loc st cheapMap fmap conMap safeTbl opts)
+              (killConNonStrict c conMap st) in
+  scanList args loc st2 dyn cheapMap fmap conMap safeTbl opts
+
+scanCtArgs _ Nil _ _ st _ _ _ _ _ = st
+scanCtArgs c (Cons a rest) !k loc st cheapMap fmap conMap safeTbl opts =
+  let st2 = if (boolNot (isReal a loc cheapMap fmap conMap safeTbl opts))
+              (killConField c k conMap st)
+              st in
+  scanCtArgs c rest (k + 1) loc st2 cheapMap fmap conMap safeTbl opts
+
+countTrue !acc Nil = acc
+countTrue !acc (Cons b rest) = countTrue (if b (acc + 1) acc) rest
+
+safeCount (SafeTbl fs cs) =
+  C.foldl (\acc (_, fls) -> countTrue acc fls) 0 (C.cmToList fs) +
+  C.foldl (\acc (_, fls) -> countTrue acc fls) 0 (C.cmToList cs)
+
+safeFixpoint funcs safeTbl cheapMap fmap conMap opts =
+  let !dyn = C.any (\(R.Func n ps b) ->
+        boolNot (startsWithAp n) /\
+        checkDyn b (flagsFromListLoc ps (safeFuncFlags n safeTbl) C.cmEmpty) False cheapMap fmap conMap safeTbl opts) funcs,
+      nextSafe = C.foldl (\stAcc (R.Func n ps b) ->
+        let loc = flagsFromListLoc ps (safeFuncFlags n safeTbl) C.cmEmpty in
+        scanExpr b loc stAcc dyn cheapMap fmap conMap safeTbl opts) safeTbl funcs in
+  if (eqnum (safeCount nextSafe) (safeCount safeTbl))
+    safeTbl
+    (safeFixpoint funcs nextSafe cheapMap fmap conMap opts)
+
+// Rewrite Pass: strip Eval(Var v) when v is known WHNF, inline cheap thunks
+goHnf (R.EEval (R.EVar v)) hnf cheapMap fmap conMap safeTbl opts =
+  if (isVarSafeIn v hnf) (R.EVar v) (R.EEval (R.EVar v))
+goHnf (R.EEval inner) hnf cheapMap fmap conMap safeTbl opts =
+  R.EEval (goHnf inner hnf cheapMap fmap conMap safeTbl opts)
+goHnf (R.EThunk (R.EApp g args)) hnf cheapMap fmap conMap safeTbl opts =
+  let args2 = C.map (\a -> goHnf a hnf cheapMap fmap conMap safeTbl opts) args in
+  if (isCheapThunkApp g args2 cheapMap opts /\ C.all (\a -> isReal a hnf cheapMap fmap conMap safeTbl opts) args2)
+    (case (C.cmGet g cheapMap)
+      (C.Some (CheapEntry pnames body) -> substCheap body pnames args2)
+      (C.None -> R.EThunk (R.EApp g args2)))
+    (R.EThunk (R.EApp g args2))
+goHnf (R.ELet bs body) hnf cheapMap fmap conMap safeTbl opts =
+  let !(bsRev, h2) = C.foldl (\(accRev, h) (R.LetBind n st r) ->
+        let r2 = goHnf r h cheapMap fmap conMap safeTbl opts,
+            hNext = if (st \/ isReal r2 h cheapMap fmap conMap safeTbl opts) (C.cmPut n True h) h in
+        (Cons (R.LetBind n st r2) accRev, hNext)) (Nil, hnf) bs in
+  R.ELet (C.reverse bsRev) (goHnf body h2 cheapMap fmap conMap safeTbl opts)
+goHnf (R.ECase sc brs) hnf cheapMap fmap conMap safeTbl opts =
+  let sc2 = goHnf sc hnf cheapMap fmap conMap safeTbl opts,
+      brs2 = C.map (\(R.CaseBranch c vs body) ->
+        R.CaseBranch c vs (goHnf body (branchLoc hnf c vs conMap safeTbl) cheapMap fmap conMap safeTbl opts)) brs in
+  R.ECase sc2 brs2
+goHnf e hnf cheapMap fmap conMap safeTbl opts =
+  mapChildren (\x -> goHnf x hnf cheapMap fmap conMap safeTbl opts) e
+
+removeRedundantEvals funcs cafSet adts conMap opts =
+  let fmap = buildFuncMap funcs,
+      cheapMap = findCheapHelpers funcs cafSet,
+      safeTbl = if (cfgParams opts)
+                  (safeFixpoint funcs (initSafeTbl funcs adts) cheapMap fmap conMap opts)
+                  safeNone in
+  C.map (\(R.Func n ps b) ->
+    let hnf = flagsFromListLoc ps (safeFuncFlags n safeTbl) C.cmEmpty in
+    R.Func n ps (flatEval (goHnf b hnf cheapMap fmap conMap safeTbl opts))) funcs
+
+// == Full Retag optimization entrypoint ====================================
+
+optimizeRetag opts (R.RetagProg funcs adts cafs extArities kindHints) =
+  let conMap = buildConMap adts,
+      cafSet = C.cmSetAll cafs C.cmEmpty,
+      fs1 = if (cfgFold opts)
+              (C.map (\(R.Func n ps b) -> R.Func n ps (foldConsts b)) funcs)
+              funcs,
+      fs2 = if (cfgStrict opts) (deriveStrictParams fs1 cafs conMap) fs1,
+      fs3 = if (cfgLet opts) (optimizeLet fs2 conMap) fs2,
+      fs4 = if (cfgParams opts \/ cfgEager opts)
+              (removeRedundantEvals fs3 cafSet adts conMap opts)
+              fs3,
+      fs5 = if ((cfgParams opts \/ cfgEager opts) /\ cfgFold opts)
+              (C.map (\(R.Func n ps b) -> R.Func n ps (foldConsts b)) fs4)
+              fs4 in
+  R.RetagProg fs5 adts cafs extArities kindHints

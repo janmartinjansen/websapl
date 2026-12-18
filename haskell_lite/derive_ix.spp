@@ -1,0 +1,152 @@
+// haskell_lite/derive_ix.spp -- `deriving Ix` (Haskell 98 report
+// ch. 10.6 / 15; 2 December 2026, docs/2026-11-30_haskell_lite_to_haskell98_plan.md).
+//
+// Ix is a library class (lib/Data/Ix.hs), not one the type checker knows, so
+// a derived instance is written as Haskell text, the way a programmer would
+// write it, lexed and appended to the module's tokens before renaming and
+// parsing (usermodules.spp, hs2spp.spp's readModule). It then goes through
+// the same renaming, layout, parser and type checker as the rest of the
+// module. The program has to import Data.Ix (or Data.Array), as in GHC.
+//
+// - An enumeration (all constructors without fields) gets a helper
+//   ixpos_T C_k = k and an instance that compares positions.
+// - A type with one constructor gets the instance of the report (fields
+//   read with selectors ixsel_T_k): range as
+//   a comprehension over the fields, index mixed-radix (rangeSize), inRange
+//   a conjunction; context Ix on every type variable.
+// - Anything else is an error, as in GHC.
+// The generated lines start at `base`: 1500000 + 2000 * (module number),
+// between the Prelude (from 1000000) and hs2spp's aliases (from 2000000);
+// from 20000 on they belong to no notebook cell and go to @@hsgen. (A base
+// of 4000000 broke a newtype's lazy pattern; the type checker's position
+// keys are line * 4096 + column.) types.spp skips "Ix" in a deriving clause.
+module DeriveIx
+
+import "haskell_lite/lexer.spp" as Lx
+import "haskell_lite/layout.spp" as Ly
+import "haskell_lite/parser.spp" as P
+import "haskell_lite/show_tokens.spp" as T
+
+::list = Nil | Cons !x xs
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+catS [] = ""
+catS (s : ss) = strappend s (catS ss)
+sepBy sep [] = ""
+sepBy sep (s : []) = s
+sepBy sep (s : ss) = strappend s (strappend sep (sepBy sep ss))
+showNat n = T.bytes (natChars n Nil)
+natChars n acc = if (n < 10) (Cons ('0' + n) acc) (natChars (n / 10) (Cons ('0' + (n % 10)) acc))
+lenL [] = 0
+lenL (x : xs) = 1 + lenL xs
+
+// The tokens of a module with the derived Ix instances appended; the tokens
+// unchanged when no deriving clause names Ix (a cheap scan first).
+expandIx base toks = if (mentionsIx toks) (expandParsed base toks (P.parseModule (Ly.layout toks))) toks
+
+mentionsIx [] = False
+mentionsIx ((Lx.TId q n l c) : ts) = n == "Ix" \/ mentionsIx ts
+mentionsIx (t : ts) = mentionsIx ts
+
+expandParsed base toks (P.Module nm exps ds) = let txt = catS (gens ds) in
+  if (txt == "") toks (splice toks (Lx.lexTextFrom txt base))
+
+gens [] = Nil
+gens ((P.DData n vs cs dr) : ds) = if (derivesIx dr) (Cons (genIx n vs cs) (gens ds)) (gens ds)
+gens ((P.DNewtype n vs cs dr) : ds) = if (derivesIx dr) (Cons (genIx n vs cs) (gens ds)) (gens ds)
+gens (d : ds) = gens ds
+
+derivesIx [] = False
+derivesIx ((Lx.TId q n l c) : ts) = n == "Ix" \/ derivesIx ts
+derivesIx (t : ts) = derivesIx ts
+
+// The module's tokens without their end (and the line break before it),
+// then the generated tokens as further top-level declarations.
+splice toks gen = appendL (dropEnd toks) (asDecls gen)
+dropEnd [] = Nil
+dropEnd ((Lx.TIndent l c) : (Lx.TEnd l2 c2) : []) = Nil
+dropEnd ((Lx.TEnd l c) : []) = Nil
+dropEnd (t : ts) = Cons t (dropEnd ts)
+asDecls ((Lx.TBrace l c) : ts) = Cons (Lx.TIndent l c) ts
+asDecls ts = ts
+
+conName (P.Con c ts) = c
+conName (P.RCon c ts fs) = c
+conArity (P.Con c ts) = lenL ts
+conArity (P.RCon c ts fs) = lenL ts
+
+allNullary [] = True
+allNullary (c : cs) = conArity c == 0 /\ allNullary cs
+
+genIx n vs cs
+  | allNullary cs = genEnum n vs cs
+  | lenL cs == 1 = genProduct n vs (headC cs)
+  | otherwise = error (strappend "type error: deriving Ix needs an enumeration or a single constructor, in " n)
+headC (c : cs) = c
+
+// The instance head: T, or (T a b).
+headOf n [] = n
+headOf n vs = catS ["(", n, " ", (sepBy " " vs), ")"]
+
+// == Enumerations ==
+
+genEnum n vs cs = let p = strappend "ixpos_" n in
+  catS [posClauses p cs 0,
+    "instance Ix ", (headOf n vs), " where\n",
+    "  range (l, h) = [x | x <- [", (sepBy ", " (consNames cs)), "], ", p, " l <= ", p, " x, ", p, " x <= ", p, " h]\n",
+    "  index (l, h) x = if inRange (l, h) x then ", p, " x - ", p, " l else error \"Ix.index: index out of range\"\n",
+    "  inRange (l, h) x = ", p, " l <= ", p, " x && ", p, " x <= ", p, " h\n"]
+
+posClauses p [] k = ""
+posClauses p (c : cs) k = catS [p, " ", (conPat (conName c) Nil), " = ", (showNat k), "\n", (posClauses p cs (k + 1))]
+
+consNames [] = Nil
+consNames (c : cs) = Cons (conRef (conName c)) (consNames cs)
+
+// A constructor as an expression: an operator in parentheses.
+conRef c = if (P.isSymName c) (catS ["(", c, ")"]) c
+
+// A constructor applied to variables, in parentheses: (C x1 x2), (x1 :* x2).
+conPat c [] = conRef c
+conPat c (a : b : []) = if (P.isSymName c) (catS ["(", a, " ", c, " ", b, ")"]) (prefixPat c (Cons a (Cons b Nil)))
+conPat c as = prefixPat c as
+prefixPat c as = catS ["(", (conRef c), " ", (sepBy " " as), ")"]
+
+// == One constructor with fields ==
+
+// The fields are read with selectors ixsel<k>_T, not with nested patterns
+// (a newtype's constructor pattern is lazy, and a lazy pattern may not be
+// nested).
+genProduct n vs con = let c = conName con, k = conArity con in
+  let sels = vars (strappend "ixsel_" (strappend n "_")) k, is = vars "i" k in
+  catS [selectors c is sels is,
+    "instance ", (context vs), "Ix ", (headOf n vs), " where\n",
+    "  range (l, u) = [", (conPat c is), " | ", (sepBy ", " (gensOf sels is)), "]\n",
+    "  index (l, u) i = if inRange (l, u) i then ", (mixed sels), " else error \"Ix.index: index out of range\"\n",
+    "  inRange (l, u) i = ", (sepBy " && " (inRanges sels)), "\n"]
+
+selectors c is [] js = ""
+selectors c is (s : ss) (j : js) = catS [s, " ", (conPat c is), " = ", j, "\n", (selectors c is ss js)]
+
+context [] = ""
+context vs = catS ["(", (sepBy ", " (ixVars vs)), ") => "]
+ixVars [] = Nil
+ixVars (v : vs) = Cons (strappend "Ix " v) (ixVars vs)
+
+vars pre k = varsFrom pre 1 k
+varsFrom pre i k = if (i > k) Nil (Cons (strappend pre (showNat i)) (varsFrom pre (i + 1) k))
+
+bnd s = catS ["(", s, " l, ", s, " u)"]
+at s = catS [" (", s, " i)"]
+
+gensOf [] [] = Nil
+gensOf (s : ss) (i : is) = Cons (catS [i, " <- range ", (bnd s)]) (gensOf ss is)
+
+inRanges [] = Nil
+inRanges (s : ss) = Cons (catS ["inRange ", (bnd s), (at s)]) (inRanges ss)
+
+// index: ((index b1 i1 * rangeSize b2 + index b2 i2) * rangeSize b3 + ...)
+mixed (s : ss) = mixedAcc (catS ["index ", (bnd s), (at s)]) ss
+mixedAcc acc [] = acc
+mixedAcc acc (s : ss) = mixedAcc (catS ["(", acc, " * rangeSize ", (bnd s), " + index ", (bnd s), (at s), ")"]) ss

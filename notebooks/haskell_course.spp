@@ -1,0 +1,73 @@
+//%% [markdown]
+// # A small Haskell course
+//
+// Each exercise has a definition to complete and a check below it. Change
+// the definition and press **Shift+Enter** in the check: it says `good`, or
+// how many test cases still fail. Everything runs in your browser.
+//%% [hs]
+// check :: String -> [Bool] -> String
+// check name results =
+//   if and results then name ++ ": good"
+//   else name ++ ": not yet (" ++ show (length (filter not results)) ++ " of " ++ show (length results) ++ " cases fail)"
+//%% [markdown]
+// ## 1. Squares
+//
+// Define `square`, so that `square 3` is `9`.
+//%% [hs]
+// square :: Int -> Int
+// square x = x
+//%% [hs]
+// putStrLn (check "square" [square n == n * n | n <- [-5 .. 5]])
+//%% [markdown]
+// ## 2. Vowels
+//
+// `vowels "hello world"` counts the vowels: `3`. Hint: `elem c "aeiou"`.
+//%% [hs]
+// vowels :: String -> Int
+// vowels s = 0
+//%% [hs]
+// putStrLn (check "vowels" [vowels "hello world" == 3, vowels "" == 0, vowels "rhythm" == 0, vowels "aeiou" == 5])
+//%% [markdown]
+// ## 3. Shapes
+//
+// Complete `area` for both kinds of shape.
+//%% [hs]
+// data Shape = Circle Double | Rect Double Double deriving (Show, Read)
+//
+// area :: Shape -> Double
+// area (Circle r) = 0
+// area (Rect w h) = 0
+//%% [hs]
+// putStrLn (check "area" [area (Rect 2 3) == 6, abs (area (Circle 1) - pi) < 0.001, area (read "Rect 4 0.5") == 2])
+//%% [markdown]
+// ## 4. Your own list function
+//
+// `myReverse` reverses a list, without using `reverse`.
+//%% [hs]
+// myReverse :: [a] -> [a]
+// myReverse xs = xs
+//%% [hs]
+// putStrLn (check "myReverse" [myReverse [1, 2, 3 :: Int] == [3, 2, 1], myReverse "abc" == "cba", null (myReverse ([] :: [Int]))])
+//%% [markdown]
+// ## Input
+//
+// A cell of kind *invoer* (input) is the input of the Haskell cells below
+// it: `getLine`, `getContents`, `interact` and `readLn` read from it. Change
+// the numbers and press Shift+Enter in the input cell.
+//%% [stdin]
+// 3
+// 14
+// 25
+//%% [hs]
+// do s <- getContents
+//    let ns = map read (lines s) :: [Int]
+//    putStrLn ("sum " ++ show (sum ns) ++ ", largest " ++ show (maximum ns))
+//%% [markdown]
+// ## Laziness
+//
+// `primes` is an infinite list; only what is needed is computed.
+//%% [hs]
+// primes :: [Int]
+// primes = sieve [2 ..] where sieve (p : xs) = p : sieve [x | x <- xs, x `mod` p /= 0]
+//%% [hs]
+// takeWhile (< 60) primes

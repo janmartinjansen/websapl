@@ -1,0 +1,457 @@
+// haskell_lite/desugar.spp -- classes, instances and records as ordinary
+// declarations (H3; docs/2026-11-04_haskell_lite_frontend_plan.md), after
+// fixity.spp and before the type checker:
+//
+// - class ctx => C a where { m :: mctx => t ; m args = ... }: the signature
+//   m :: (C a, mctx) => t at top level; a default method becomes the function
+//   dm_m with that same signature. The DClass stays (the type checker reads
+//   the class and its superclasses from it).
+// - instance ctx => C (T b ..) where { m args = ... }: the function i_m_K
+//   (K: the type constructor, see tyconKey) with signature
+//   (ctx, mctx) => t[a := T b ..], the instance's variables renamed first
+//   (i_b) so that they are not captured. The DInst stays (the table of
+//   instances).
+// - data T = C { f :: t, ... }: an ordinary constructor, plus the selectors
+//   f (C _ x _) = x.
+module Desugar
+
+import "haskell_lite/show_tokens.spp" as T
+import "haskell_lite/parser.spp" as P
+
+::list = Nil | Cons !x xs
+
+not b = if b False True
+cat3 a b c = strappend a (strappend b c)
+
+rev xs = revA xs Nil
+revA [] acc = acc
+revA (x : xs) acc = revA xs (Cons x acc)
+
+appendL [] ys = ys
+appendL (x : xs) ys = Cons x (appendL xs ys)
+
+// (Prelude, program, [(constructor, [fields])] of the records).
+desugar pds0 ds0 = let pds = unNew pds0, ds = unNew ds0 in
+  let cls = classesOf (appendL pds ds), ars = aritiesOf (appendL pds ds), rs = appendL (recsOf pds) (recsOf ds) in
+  let rs2 = appendL (newMarks (appendL pds0 ds0)) rs in
+  (rDs rs2 (decls cls ars pds), rDs rs2 (decls cls ars ds), rs)
+
+// == newtype (Haskell 98, 30 November 2026) =========================================
+// A newtype is a data type with one constructor of one field, and every
+// pattern on that constructor is lazy (rP below), so that matching forces
+// nothing (`case undefined of N _ -> 1` is 1). The constructor names go to
+// the pattern rewrite as entries ("@nt:" ++ name) in the record list.
+unNew [] = Nil
+unNew ((P.DNewtype n vs cs dr) : ds) = Cons (P.DData n vs cs dr) (unNew ds)
+unNew (d : ds) = Cons d (unNew ds)
+
+newMarks [] = Nil
+newMarks ((P.DNewtype n vs cs dr) : ds) = appendL (newConMarks cs) (newMarks ds)
+newMarks (d : ds) = newMarks ds
+
+newConMarks [] = Nil
+newConMarks ((P.Con n ts) : cs) = Cons (strappend "@nt:" n, Nil) (newConMarks cs)
+newConMarks ((P.RCon n ts fs) : cs) = Cons (strappend "@nt:" n, Nil) (newConMarks cs)
+
+isNewCon rs n = case (lookRec (strappend "@nt:" n) rs) (Nothing3 -> False) (Found3 fs x -> True)
+
+lazyIfNew rs n p = if (isNewCon rs n) (P.PLazy p) p
+
+decls cls ars [] = Nil
+decls cls ars ((P.DClass ctx c v body) : ds) = Cons (P.DClass ctx c v body) (appendL (classDecls c v body) (decls cls ars ds))
+decls cls ars ((P.DInst ctx c t body) : ds) = let !ok = kindCheck cls ars c t in
+  Cons (P.DInst ctx c t body) (appendL (instDecls cls ctx c t body) (decls cls ars ds))
+decls cls ars ((P.DData n vs cs dr) : ds) = Cons (P.DData n vs (plainCons cs) dr) (appendL (selectors cs) (decls cls ars ds))
+decls cls ars (d : ds) = Cons d (decls cls ars ds)
+
+// == Kinds (H4) =========================================================================
+
+// A class over type constructors (Functor f: f occurs applied in a method)
+// needs an instance head with at least one type parameter left (Maybe,
+// Either e, not Int or Maybe a). Without kinds in the type checker this is
+// the only check; otherwise an unclear type error follows.
+kindCheck cls ars c t = case (lookC c cls)
+  (Nothing3 -> True)
+  (Found3 v ms -> if (ctorClass v ms /\ headArgs t >= arity ars t)
+     (error (cat3 "type error: instance " c (cat3 " " (T.bytes (headText t)) (strappend ": " (strappend c " is a class over type constructors (like Maybe or Either e); this type already has all its parameters")))))
+     True)
+
+ctorClass v [] = False
+ctorClass v ((m, mctx, t) : ms) = appliedVar v t \/ ctorClass v ms
+appliedVar v (P.TApp f a) = isVarT v f \/ appliedVar v f \/ appliedVar v a
+appliedVar v (P.TFun a b) = appliedVar v a \/ appliedVar v b
+appliedVar v (P.TList t) = appliedVar v t
+appliedVar v (P.TTuple ts) = anyL (appliedVar v) ts
+appliedVar v (P.TParen t) = appliedVar v t
+appliedVar v (P.TQual c t) = appliedVar v t
+appliedVar v t = False
+isVarT v (P.TVar w) = v == w
+isVarT v (P.TParen t) = isVarT v t
+isVarT v t = False
+anyL p [] = False
+anyL p (x : xs) = p x \/ anyL p xs
+
+headArgs (P.TParen t) = headArgs t
+headArgs (P.TApp f a) = 1 + headArgs f
+headArgs (P.TList t) = 1
+headArgs (P.TTuple ts) = lenL ts
+headArgs t = 0
+
+// The number of type parameters of the type constructor of an instance head.
+arity ars (P.TParen t) = arity ars t
+arity ars (P.TApp f a) = arity ars f
+arity ars (P.TList t) = 1
+arity ars (P.TTuple ts) = lenL ts
+arity ars (P.TCon q n) = if (n == "[]" \/ n == "IO" \/ n == "Maybe") 1 (if (n == "Either") 2 (lookAr n ars))
+arity ars t = 99
+lookAr n [] = 0
+lookAr n ((m, k) : rest) = if (n == m) k (lookAr n rest)
+
+aritiesOf [] = Nil
+aritiesOf ((P.DData n vs cs dr) : ds) = Cons (n, lenL vs) (aritiesOf ds)
+aritiesOf (d : ds) = aritiesOf ds
+
+headText (P.TParen t) = headText t
+headText (P.TCon q n) = T.chars n
+headText (P.TApp f a) = headText f
+headText (P.TList t) = T.chars "[a]"
+headText t = T.chars "?"
+
+// == Names ==============================================================================
+
+// The name of the function for method m in the instance for type constructor K.
+instFnName m k = cat3 "i_" (methodName m) (strappend "_" k)
+defaultName m = strappend "dm_" (methodName m)
+
+// A method name as an ordinary name: a name of symbol characters as op + a
+// letter per character (like to_spp.spp), ' as _q.
+methodName m = if (P.isSymName m) (strappend "op" (T.bytes (opCodes (T.chars m)))) (T.bytes (mangle (T.chars m)))
+opCodes [] = Nil
+opCodes (c : cs) = Cons (opCode c) (opCodes cs)
+opCode c
+  | eqnum c '+' = 'p'
+  | eqnum c '-' = 'm'
+  | eqnum c '*' = 's'
+  | eqnum c '/' = 'd'
+  | eqnum c '<' = 'l'
+  | eqnum c '>' = 'g'
+  | eqnum c '=' = 'e'
+  | eqnum c '!' = 'x'
+  | eqnum c '.' = 'o'
+  | eqnum c '$' = 'a'
+  | eqnum c '&' = 'n'
+  | eqnum c '|' = 'v'
+  | eqnum c '^' = 'c'
+  | eqnum c ':' = 'k'
+  | otherwise = 'z'
+mangle [] = Nil
+mangle (c : cs) = if (eqnum c 39) (Cons '_' (Cons 'q' (mangle cs))) (Cons c (mangle cs))
+
+// The key of the type constructor of an instance head (like key in
+// specialize.spp, without the arguments): I, C, B, U, L, T<n>, D<len>_<name>.
+tyconKey (P.TParen t) = tyconKey t
+tyconKey (P.TList t) = "L"
+tyconKey (P.TTuple ts) = strappend "T" (T.itoa (lenL ts))
+tyconKey (P.TApp f a) = tyconKey f
+tyconKey (P.TCon q n) = tyconKeyName n
+tyconKey t = error "not in Haskell lite (H3): this instance head"
+
+tyconKeyName n
+  | n == "Int" = "I"
+  | n == "Char" = "C"
+  | n == "Bool" = "B"
+  | n == "()" = "U"
+  | n == "[]" = "L"
+  | otherwise = cat3 "D" (T.itoa (strlen n)) (strappend "_" (T.bytes (mangle (T.chars n))))
+
+lenL [] = 0
+lenL (x : xs) = 1 + lenL xs
+
+// == Classes ============================================================================
+
+// [(class, (var, [(method, ctx, type)]))]
+classesOf [] = Nil
+classesOf ((P.DClass ctx c v body) : ds) = Cons (c, (v, methodsOf body)) (classesOf ds)
+classesOf (d : ds) = classesOf ds
+
+methodsOf [] = Nil
+methodsOf ((P.DSig ns t) : ds) = appendL (sigMethods ns t) (methodsOf ds)
+methodsOf (d : ds) = methodsOf ds
+sigMethods [] t = Nil
+sigMethods (n : ns) t = Cons (n, ctxOf t, bodyOf t) (sigMethods ns t)
+
+ctxOf (P.TQual c t) = P.ctxList c
+ctxOf t = Nil
+bodyOf (P.TQual c t) = t
+bodyOf t = t
+
+// The signatures (with C a added) and the default methods.
+classDecls c v body = appendL (methodSigs c v (methodsOf body)) (defaults c v (methodsOf body) body)
+
+methodSigs c v [] = Nil
+methodSigs c v ((m, mctx, t) : ms) = Cons (P.DSig (Cons m Nil) (qual (Cons (pred c v) mctx) t)) (methodSigs c v ms)
+
+pred c v = P.TApp (P.TCon "" c) (P.TVar v)
+
+qual [] t = t
+qual (c : []) t = P.TQual c t
+qual cs t = P.TQual (P.TTuple cs) t
+
+defaults c v ms [] = Nil
+defaults c v ms ((P.DClause n l k inf args rhs) : ds) = case (lookM n ms)
+  (Nothing3 -> error (cat3 "type error: " n (strappend " is not a method of class " c)))
+  (Found3 mctx t -> appendL (defaultDecl c v n mctx t l k (Cons (P.DClause n l k inf args rhs) (sameName n ds))) (defaults c v ms (dropName n ds)))
+defaults c v ms (d : ds) = defaults c v ms ds
+
+defaultDecl c v n mctx t l k cls = Cons (P.DSig (Cons (defaultName n) Nil) (qual (Cons (pred c v) mctx) t)) (renameCls (defaultName n) cls)
+
+::Look3 = Nothing3 | Found3 ctx t
+
+lookM n [] = Nothing3
+lookM n ((m, mctx, t) : ms) = if (n == m) (Found3 mctx t) (lookM n ms)
+
+// The clauses with the same name at the start, and what follows.
+sameName n ((P.DClause m l k inf args rhs) : ds) = if (n == m) (Cons (P.DClause m l k inf args rhs) (sameName n ds)) Nil
+sameName n ds = Nil
+dropName n ((P.DClause m l k inf args rhs) : ds) = if (n == m) (dropName n ds) (Cons (P.DClause m l k inf args rhs) ds)
+dropName n ds = ds
+
+renameCls nm [] = Nil
+renameCls nm ((P.DClause n l k inf args rhs) : ds) = Cons (P.DClause nm l k 0 args rhs) (renameCls nm ds)
+
+// == Instances ==========================================================================
+
+instDecls cls ctx c t body = case (lookC c cls)
+  (Nothing3 -> error (strappend "type error: unknown class in an instance: " c))
+  (Found3 v ms -> instMethods c v ms (map renPred ctx) (renT t) (tyconKey t) body)
+
+lookC c [] = Nothing3
+lookC c ((d, (v, ms)) : rest) = if (c == d) (Found3 v ms) (lookC c rest)
+
+instMethods c v ms ctx t k [] = Nil
+instMethods c v ms ctx t k ((P.DClause n l kk inf args rhs) : ds) = case (lookM n ms)
+  (Nothing3 -> error (cat3 "type error: " n (strappend " is not a method of class " c)))
+  (Found3 mctx mt -> let fn = instFnName n k in
+     Cons (P.DSig (Cons fn Nil) (qual (appendL ctx (map (substT v t) mctx)) (substT v t mt)))
+       (appendL (renameCls fn (Cons (P.DClause n l kk inf args rhs) (sameName n ds))) (instMethods c v ms ctx t k (dropName n ds))))
+instMethods c v ms ctx t k (d : ds) = error (strappend "not in Haskell lite (H3): only methods in an instance, at class " c)
+
+map f [] = Nil
+map f (x : xs) = Cons (f x) (map f xs)
+
+// The instance's variables renamed: b -> i_b.
+renT (P.TVar v) = P.TVar (strappend "i_" v)
+renT (P.TApp f a) = P.TApp (renT f) (renT a)
+renT (P.TFun a b) = P.TFun (renT a) (renT b)
+renT (P.TList t) = P.TList (renT t)
+renT (P.TTuple ts) = P.TTuple (map renT ts)
+renT (P.TParen t) = P.TParen (renT t)
+renT t = t
+renPred p = renT p
+
+// t[v := r]
+substT v r (P.TVar w) = if (v == w) r (P.TVar w)
+substT v r (P.TApp f a) = P.TApp (substT v r f) (substT v r a)
+substT v r (P.TFun a b) = P.TFun (substT v r a) (substT v r b)
+substT v r (P.TList t) = P.TList (substT v r t)
+substT v r (P.TTuple ts) = P.TTuple (map (substT v r) ts)
+substT v r (P.TParen t) = P.TParen (substT v r t)
+substT v r (P.TQual c t) = P.TQual (substT v r c) (substT v r t)
+substT v r (P.TBangT t) = P.TBangT (substT v r t)
+substT v r t = t
+
+// == Records ============================================================================
+
+plainCons [] = Nil
+plainCons ((P.RCon n ts fs) : cs) = Cons (P.Con n ts) (plainCons cs)
+plainCons (c : cs) = Cons c (plainCons cs)
+
+recsOf [] = Nil
+recsOf ((P.DData n vs cs dr) : ds) = appendL (recCons cs) (recsOf ds)
+recsOf (d : ds) = recsOf ds
+recCons [] = Nil
+recCons ((P.RCon n ts fs) : cs) = Cons (n, fs) (recCons cs)
+recCons (c : cs) = recCons cs
+
+// Per field name the clauses (one per constructor with that field).
+selectors cs = selFields (fieldNames cs Nil) cs
+
+fieldNames [] acc = rev acc
+fieldNames ((P.RCon n ts fs) : cs) acc = fieldNames cs (addNew fs acc)
+fieldNames (c : cs) acc = fieldNames cs acc
+addNew [] acc = acc
+addNew (f : fs) acc = addNew fs (if (memS f acc) acc (Cons f acc))
+memS x [] = False
+memS x (y : ys) = x == y \/ memS x ys
+
+selFields [] cs = Nil
+selFields (f : fs) cs = appendL (selClauses f cs) (selFields fs cs)
+
+selClauses f [] = Nil
+selClauses f ((P.RCon n ts fs) : cs) = if (memS f fs) (Cons (selClause f n fs) (selClauses f cs)) (selClauses f cs)
+selClauses f (c : cs) = selClauses f cs
+
+selClause f n fs = P.DClause f 0 0 0 (Cons (P.PCon "" n (selPats f fs)) Nil) (P.Rhs (P.BExpr (P.EVar "" "s__x" 0 0)) Nil 0)
+selPats f [] = Nil
+selPats f (g : gs) = Cons (if (f == g) (P.PVar "s__x" 0 0) P.PWild) (selPats f gs)
+
+// == Constructing, updating and matching records (7 November 2026) ===================
+//
+// rs: [(constructor, [fields])].
+// - C { f = x, ... } -> C x1 .. xn in the order of the fields; a missing
+//   field becomes error "field f is missing at C" (like GHC: only an error
+//   when it is used);
+// - e { f = x, ... } -> case e of C r__1 .. r__n -> C .. x .. for every
+//   constructor with all those fields (another constructor: no matching
+//   alternative);
+// - C { f = p, ... } as a pattern -> C _ .. p .. _.
+
+rDs rs [] = Nil
+rDs rs (d : ds) = Cons (rD rs d) (rDs rs ds)
+
+rD rs (P.DClause n l c inf args rhs) = let !(args2, rhs2) = nkArgs args rhs in P.DClause n l c inf (rPs rs args2) (rRhs rs rhs2)
+rD rs (P.DPatBind p rhs) = P.DPatBind (rP rs p) (rRhs rs rhs)
+rD rs (P.DClass ctx c v ds) = P.DClass ctx c v (rDs rs ds)
+rD rs (P.DInst ctx c t ds) = P.DInst ctx c t (rDs rs ds)
+rD rs d = d
+
+rRhs rs (P.Rhs b wh hw) = P.Rhs (rBody rs b) (rDs rs wh) hw
+rBody rs (P.BExpr e) = P.BExpr (rE rs e)
+rBody rs (P.BGuards gs) = P.BGuards (rGs rs gs)
+rGs rs [] = Nil
+rGs rs ((qs, e) : gs) = Cons (rSs rs qs, rE rs e) (rGs rs gs)
+
+rSs rs [] = Nil
+rSs rs (x : xs) = Cons (rS rs x) (rSs rs xs)
+rS rs (P.SBind p e) = P.SBind (rP rs p) (rE rs e)
+rS rs (P.SLet ds) = P.SLet (rDs rs ds)
+rS rs (P.SExpr e) = P.SExpr (rE rs e)
+
+rAlts rs [] = Nil
+rAlts rs ((P.Alt p rhs) : alts) = Cons (P.Alt (rP rs p) (rRhs rs rhs)) (rAlts rs alts)
+
+rEs rs [] = Nil
+rEs rs (e : es) = Cons (rE rs e) (rEs rs es)
+
+rE rs (P.EApp f a) = P.EApp (rE rs f) (rE rs a)
+rE rs (P.EBin o a b) = P.EBin o (rE rs a) (rE rs b)
+rE rs (P.ENeg e) = P.ENeg (rE rs e)
+rE rs (P.EParen e) = P.EParen (rE rs e)
+rE rs (P.ETuple es) = P.ETuple (rEs rs es)
+rE rs (P.EList es) = P.EList (rEs rs es)
+rE rs (P.EEnum a b c l k) = P.EEnum (rE rs a) (rE rs b) (rE rs c) l k
+rE rs (P.EComp e qs) = P.EComp (rE rs e) (rSs rs qs)
+rE rs (P.ELam ps e) = P.ELam (rPs rs ps) (rE rs e)
+rE rs (P.ELet ds e) = P.ELet (rDs rs ds) (rE rs e)
+rE rs (P.EIf c t e) = P.EIf (rE rs c) (rE rs t) (rE rs e)
+rE rs (P.ECase e alts) = P.ECase (rE rs e) (rAlts rs alts)
+rE rs (P.EDo ss l c) = P.EDo (rSs rs ss) l c
+rE rs (P.ESectL e o) = P.ESectL (rE rs e) o
+rE rs (P.ESectR o e) = P.ESectR o (rE rs e)
+rE rs (P.ETyped e t) = P.ETyped (rE rs e) t
+rE rs (P.ERec (P.ECon q n l c) fs) = recMake rs q n l c fs
+rE rs (P.ERec e fs) = recUpdate rs (rE rs e) fs
+rE rs e = e
+
+rPs rs [] = Nil
+rPs rs (p : ps) = Cons (rP rs p) (rPs rs ps)
+
+rP rs (P.PCon q n ps) = lazyIfNew rs n (P.PCon q n (rPs rs ps))
+rP rs (P.PAs n l c p) = P.PAs n l c (rP rs p)
+rP rs (P.PLazy p) = P.PLazy (rPNoLazy rs p)
+rP rs (P.PBang p) = P.PBang (rP rs p)
+rP rs (P.PTuple ps) = P.PTuple (rPs rs ps)
+rP rs (P.PList ps) = P.PList (rPs rs ps)
+rP rs (P.PParen p) = P.PParen (rP rs p)
+rP rs (P.PBin o a b) = P.PBin o (rP rs a) (rP rs b)
+rP rs (P.PRec q n fps) = let fs = recFieldsOf rs n 0 in let !ok = checkFields n fs (fpNames fps) in lazyIfNew rs n (P.PCon q n (recPatArgs rs fs fps))
+rP rs (P.PNPlusK n k l c) = error (strappend "not in Haskell lite: an n+k pattern outside the arguments of a function (line " (strappend (T.itoa l) ")"))
+rP rs p = p
+
+// == n+k patterns (Haskell 98, 30 November 2026) ======================================
+// An argument (n+k) of a clause becomes a variable v, with a guard v >= k in
+// front of the clause's guards (a failing guard falls through to the next
+// clause) and n = v - k in its where. The new expressions get columns past
+// 3000: the type checker keys its annotations by line and column.
+nkArgs [] rhs = (Nil, rhs)
+nkArgs (a : as) rhs = let !(as2, rhs1) = nkArgs as rhs in nkOne (unParenP a) a as2 rhs1
+
+nkOne (P.PNPlusK n k l c) a as2 rhs = let v = strappend n "_nk" in (Cons (P.PVar v l c) as2, nkWrap n k l c v rhs)
+nkOne p a as2 rhs = (Cons a as2, rhs)
+
+unParenP (P.PParen p) = unParenP p
+unParenP p = p
+
+nkWrap n k l c v (P.Rhs b wh hw) =
+  let g = P.EBin (P.Op "" ">=" l (c + 3001)) (P.EVar "" v l (c + 3000)) (P.ELit (P.LInt k l (c + 3002))) in
+  let bind = P.DClause n l c 0 Nil (P.Rhs (P.BExpr (P.EBin (P.Op "" "-" l (c + 3004)) (P.EVar "" v l (c + 3003)) (P.ELit (P.LInt k l (c + 3005))))) Nil 0) in
+  P.Rhs (nkGuard g b) (Cons bind wh) 1
+
+nkGuard g (P.BExpr e) = P.BGuards (Cons (Cons (P.SExpr g) Nil, e) Nil)
+nkGuard g (P.BGuards gs) = P.BGuards (nkGs g gs)
+
+nkGs g [] = Nil
+nkGs g ((qs, e) : rest) = Cons (Cons (P.SExpr g) qs, e) (nkGs g rest)
+
+// Under a ~ already: no second ~ for a newtype constructor.
+rPNoLazy rs p = case (rP rs p) (P.PLazy q -> q) (q -> q)
+
+fpNames [] = Nil
+fpNames ((f, p) : fps) = Cons f (fpNames fps)
+recPatArgs rs [] fps = Nil
+recPatArgs rs (f : fs) fps = Cons (case (lookFP f fps) (Nothing3 -> P.PWild) (Found3 p x -> rP rs p)) (recPatArgs rs fs fps)
+lookFP f [] = Nothing3
+lookFP f ((g, p) : fps) = if (f == g) (Found3 p 0) (lookFP f fps)
+
+// The fields of constructor n (an error if n is not a record).
+recFieldsOf rs n l = case (lookRec n rs)
+  (Nothing3 -> error (cat3 "type error: " n (strappend " is not a constructor with fields (line " (strappend (T.itoa l) ")"))))
+  (Found3 fs x -> fs)
+lookRec n [] = Nothing3
+lookRec n ((c, fs) : rest) = if (n == c) (Found3 fs 0) (lookRec n rest)
+
+// Every named field belongs to the constructor, and only once.
+checkFields n fs [] = True
+checkFields n fs (g : gs) = if (not (memS g fs)) (error (cat3 "type error: " n (strappend " has no field " g)))
+  (if (memS g gs) (error (cat3 "type error: field " g " named twice")) (checkFields n fs gs))
+
+feNames [] = Nil
+feNames ((f, e, l, c) : fs) = Cons f (feNames fs)
+lookFE f [] = Nothing3
+lookFE f ((g, e, l, c) : fs) = if (f == g) (Found3 e 0) (lookFE f fs)
+
+recMake rs q n l c fes = let fs = recFieldsOf rs n l in let !ok = checkFields n fs (feNames fes) in
+  appsE (P.ECon q n l c) (makeArgs rs n l c fs fes)
+makeArgs rs n l c [] fes = Nil
+makeArgs rs n l c (f : fs) fes = Cons (case (lookFE f fes)
+    (Nothing3 -> P.EApp (P.EVar "" "error" l c) (P.ELit (P.LStr (T.chars (cat3 "field " f (strappend " is missing at " n))))))
+    (Found3 e x -> rE rs e))
+  (makeArgs rs n l c fs fes)
+
+appsE f [] = f
+appsE f (a : as) = appsE (P.EApp f a) as
+
+recUpdate rs e fes = let gs = feNames fes, cs = consWith rs gs in
+  if (isNilL cs) (error (strappend "type error: no constructor has the fields " (joinS gs)))
+  (let !ok = checkFields "the record" (fieldsOf1 cs) gs in P.ECase e (updAlts rs cs fes))
+
+isNilL [] = True
+isNilL (x : xs) = False
+fieldsOf1 ((c, fs) : rest) = fs
+joinS [] = ""
+joinS (g : []) = g
+joinS (g : gs) = cat3 g ", " (joinS gs)
+
+consWith rs gs = filterL (\cf -> allIn gs (sndP cf)) rs
+sndP (a, b) = b
+allIn [] fs = True
+allIn (g : gs) fs = memS g fs /\ allIn gs fs
+filterL p [] = Nil
+filterL p (x : xs) = if (p x) (Cons x (filterL p xs)) (filterL p xs)
+
+updAlts rs [] fes = Nil
+updAlts rs ((c, fs) : cs) fes = Cons (P.Alt (P.PCon "" c (updPats fs)) (P.Rhs (P.BExpr (appsE (P.ECon "" c 0 0) (updArgs rs fs fes))) Nil 0)) (updAlts rs cs fes)
+updPats [] = Nil
+updPats (f : fs) = Cons (P.PVar (strappend "r__" f) 0 0) (updPats fs)
+updArgs rs [] fes = Nil
+updArgs rs (f : fs) fes = Cons (case (lookFE f fes) (Nothing3 -> P.EVar "" (strappend "r__" f) 0 0) (Found3 e x -> rE rs e)) (updArgs rs fs fes)

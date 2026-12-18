@@ -1,0 +1,143 @@
+# The instruction table of the JMVM: one line per instruction.
+# docs/2026-10-11_vm_uit_leesbare_bronnen_plan.md, §2.3. From this
+# vm/generate.cfp (bash vm/generate.sh) makes the files in vm/gen/.
+#
+# A line:      op  <nr> <ENUM> <c-label> <name> [operands] [-- explanation]
+#              aux <nr> <Enum> <name> [operands] [-- explanation]
+#
+#   nr        the opcode number (or subcode after _AUX). Explicit, never derived from the
+#             order: this is the ABI of .jvb and .jmvm. The generator
+#             does require that the numbers are ascending and without a gap.
+#   ENUM      the name in enum InstructionType / enum _Aux (simtypes.h).
+#   c-label   the label of the instruction in the dispatch loop (vm/loop.h), or -
+#             for a retired opcode: no body, no length (makeCode and the
+#             linker refuse it), only the number stays taken
+#   name      the name in traces and in the text form (.jmvm), where it exists
+#             (ArrAppend/ArrSlice/ArrCopy have no text form of their own: in the
+#             text it is `strop 0/1/5`; _AUX itself has no name).
+#
+# Operands (the words after the opcode, or after the subcode for _AUX), as they are in
+# a loaded program (.jvb, program[]):
+#   int       a number
+#   char      a character code (pushc)
+#   rel       a jump, relative to the start of the instruction
+#   code      an absolute code address that makeCode turns into a pointer
+#             (call, tailcall); in a REPL chunk possibly an external name
+#   func      an absolute code address that stays a number (pushfunc); ditto
+#   str       the number of a string literal
+#   caf       the number of a CAF (pushcaf, setcaf)
+#   type      the type id of an ADT (ccreate); the REPL's linker renumbers it
+#   n         a count: the number of words of the operand that follows
+#   rel*n     n relative jumps (n: the operand `n` before it)
+#   float?26  a float word, only if the operand before it is 26 (PushF)
+#
+# Flag (among the operands, does not count as an operand):
+#   @own      the text form of this instruction differs from `name operands`
+#             (a literal, an alias or a shorter form): gen1's assembler
+#             (sapl_compiler/jvb_asm.cfp) calls the hand-written
+#             jaEigen_<ENUM> for it; for the others the generator makes it.
+#             (The text reader parser_text.cpp and jvb2jmvm.cpp still know the
+#             text form of every instruction by hand, see CLAUDE.md.)
+#   @notext   the name is only for traces: in the text form the
+#             instruction does not exist under that name (ArrAppend etc.: `strop k`).
+#
+# Superinstructions (1 November 2026, vm/instr/super.c): a c-label that starts with
+# `fu_`. Such an opcode is in no file at all: makeCode puts it at load time
+# in the place of the first instruction of a fixed pattern. For the
+# length and the text form it counts as retired (the readers, makeCode itself and
+# the linker refuse it); only the body and the name in traces exist.
+
+op   0 BIPUSH               bipush               push                 int @own   -- push a number on the stack (push "text" and push 1.5 are other instructions)
+op   1 IADD                 iadd                 add                               -- add (top two)
+op   2 ISUB                 isub                 sub
+op   3 IMULT                imult                mult
+op   4 IDIV                 idiv                 div
+op   5 IMOD                 imod                 mod
+op   6 IFLTLV               ifltlv               ifltlv               int int rel  -- jump if local var arg0 is less than arg1
+op   7 IFEQ                 ifeq                 ifeq                 rel          -- jump if top = 0
+op   8 IFNEQ                ifneq                ifneq                rel
+op   9 IFLT                 iflt                 iflt                 rel
+op  10 IFLE                 ifle                 ifle                 rel
+op  11 IFCMP                ifcmp                ifcmp                rel          -- jump if the top two are equal
+op  12 CALL                 call                 call                 code
+op  13 IRETURN              ireturn              return               int          -- return; arg0: number of words of the frame
+op  14 IRETURN_CONST        ireturn_const        return_const         int int      -- return with a constant
+op  15 INC                  inc                  inc
+op  16 DEC                  dec                  dec
+op  17 DUP                  dup                  dup
+op  18 PRINT                print                print                int
+op  19 LOAD                 load                 load                 int          -- local var arg0 on the stack
+op  20 STORE                store                store                int
+op  21 LOADADD              loadadd              loadadd              int int      -- local var arg0 plus arg1
+op  22 SWAP                 swap                 swap
+op  23 UPDSP                updsp                updsp                int
+op  24 STOP                 stop                 stop
+op  25 CREATE               create               create               int int      -- heap object of arg0 words, kind arg1, from the stack
+op  26 PUSHFUNCNR           pushfuncnr           pushfunc             int func     -- function value: arity, address
+op  27 JMPT_LV              fu_jmpt_lv           jmpt_lv                           -- superinstruction: load k; jmpt (vm/instr/super.c; until 1 Nov 2026 get)
+op  28 LOAD_FORCE           fu_load_force        load_force                        -- superinstruction: load k; force (until 1 Nov 2026 getn)
+op  29 UPDATE               _update              update
+op  30 LOAD_EVAL            fu_load_eval         load_eval                         -- superinstruction: load k; eval (until 1 Nov 2026 get_all)
+op  31 EVAL                 eval                 eval                              -- evaluate (and apply a partial application)
+op  32 BOX                  _boxvalue            box
+op  33 CCREATE              ccreate              ccreate              int int type int @own -- constructor: size, kind, type id, tag (text: ccreate without type id, ccreatet with)
+op  34 DEBUG                debug                debug                int
+op  35 JMP                  jmp                  jmp                  rel
+op  36 TAILCALL             tailcall             tailcall             int code
+op  37 JMPT                 jmpt                 jmpt                 n rel*n      -- jump on the tag of the constructor
+op  38 ARRAY_CREATE_STATIC  array_create_static  array_create_static  int str @own -- element size, string literal
+op  39 ARRAY_CREATE_DYNAMIC array_create_dynamic array_create_dynamic int          -- element size
+op  40 ARRAY_GET            array_get            array_get
+op  41 ARRAY_SET            array_set            array_set
+op  42 ARRAY_SIZE           array_size           array_size
+op  43 CCREATE_RETURN       fu_ccreate_return    ccreate_return                    -- superinstruction: ccreate; return (until 18 Oct 2026 fadd)
+op  44 LOAD_TAILCALL        fu_load_tailcall     load_tailcall                     -- superinstruction: load k; tailcall (until 18 Oct 2026 fsub)
+op  45 EVAL_LOCAL           fu_eval_local        eval_local                        -- superinstruction: load k; eval; store k (until 18 Oct 2026 fmult)
+op  46 FDIV                 -                    fdiv
+op  47 FLOATOP              floatop              floatop              int float?26 @own -- float operation arg0 (enum FloatOp); 26 = PushF
+op  48 LOAD2                fu_load2             load2                             -- superinstruction: load a; load b (until 1 Nov 2026 pow)
+op  49 PUSHC                pushc                pushc                char @own  -- push a char on the stack (tag 11)
+op  50 _AUX                 _aux                 -                                 -- subcode in the next word, see aux below
+op  51 FORCE                force                force                             -- evaluate, never apply (11 October 2026)
+op  52 EVALAP               evalap               evalap               int          -- eval with exactly n arguments of its own (13 October 2026)
+
+aux  0 IsValue              jmpvalue             rel
+aux  1 GetType              gettype
+aux  2 NewArray             new                  int
+aux  3 IsType               jmptypeof            int rel
+aux  4 JMPTable             jmptable             n rel*n
+aux  5 GetMeta              getmeta              int
+aux  6 SetMeta              setmeta              int int
+aux  7 Apply                apply
+aux  8 SetJMP               setjmp               int rel                           -- try: handler number, handler
+aux  9 GoJMP                gojmp                                                  -- throw
+aux 10 PopJMP               popjmp
+aux 11 SysCall              syscall              int
+aux 12 GetTypeId            gettypeid
+aux 13 GetConstrName        getconstrname
+aux 14 GetField             getfield
+aux 15 MakeConstr           makeconstr
+aux 16 GetFuncName          getfuncname
+aux 17 GetFuncArity         getfuncarity
+aux 18 GetFuncRemaining     getfuncremaining
+aux 19 ApplyDynamic         applydynamic
+aux 20 Lookup               lookup
+aux 21 ArrAppend            arrappend            @notext                        -- in the text: strop 0
+aux 22 ArrSlice             arrslice             @notext                        -- in the text: strop 1
+aux 23 ArrCopy              arrcopy              @notext                        -- in the text: strop 5
+aux 24 PushCaf              pushcaf              caf
+aux 25 Ord                  ord
+aux 26 Chr                  chr
+aux 27 SetCaf               setcaf               caf
+aux 28 Pop                  pop
+aux 29 FuncAddr             funcaddr
+aux 30 FieldIsValue         fieldisvalue
+aux 31 Pack                 pack                                                   -- pack x: the value as text (vm/dynamics.h)
+aux 32 PackMax              packmax                                                -- packMax max x: ditto, "" above max nodes
+aux 33 Unpack               unpack                                                 -- unpack s: the value back from the text
+aux 34 MArrNew              marrnew                                                -- newMArray n x: mutable array, n times x (vm/instr/aux_marray.c)
+aux 35 MArrRead             marrread                                               -- readMArray a i: element i (gen1 puts a force after it)
+aux 36 MArrWrite            marrwrite                                              -- writeMArray a i x: in place, returns a
+aux 37 MArrSize             marrsize                                               -- sizeMArray a: the number of elements
+aux 38 StrCmp               strcmp                                                 -- strcmp a b: -1/0/1, a and b packed arrays, lexicographic (vm/instr/aux_arrays.c)
+aux 39 SetField             setfield                                               -- setField obj idx val: mutate constructor field idx in place, return obj (vm/instr/aux_constr.c)

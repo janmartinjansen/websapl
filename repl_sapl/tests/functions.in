@@ -1,0 +1,44 @@
+:def plus a b = a + b
+:def three a b c = a + b + c
+plus
+plus 1
+three 1 2
+\x -> x + 1
+:import "lib/list.spp" as L
+L.map
+L.map (plus 1)
+[plus 1, plus 2]
+L.take 2 [1, 2, 3]
+:def old a b = a + b
+old
+:def old a b = a * b
+res8
+old
+res8 5 3
+:info old
+:info L.map
+:info doesnotexist
+:undo
+:undo
+:undo
+:undo
+res8
+:def slow n = if (n == 0) 0 (slow (n - 1))
+three (slow 3) 4
+three (plus 1) (plus 2)
+L.map (L.map (plus 1))
+:def ::Box = Box f | Two a b
+Box (plus 1)
+Two (plus 1) 5
+Two 5 (plus 1)
+[Box (plus 2)]
+:def ::Shape = Circle !r | Rect !b !h
+:def area v = case v (Circle r -> r * r * 3) (Rect b h -> b * h)
+Rect 2
+Rect
+area (Rect 2 5)
+L.map area (L.map (Rect 3) [1, 2])
+L.map Circle [1, 2]
+:def r3 = Rect 3
+area (r3 4)
+:funcs
