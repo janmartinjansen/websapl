@@ -73,10 +73,19 @@ Haskell ─▶ lexer ─▶ layout ─▶ parser ─▶ fixity ─▶ desugar �
   2010 report: let-polymorphism, the monomorphism restriction, defaulting
   (`Num` → `Integer`, fractional classes → `Double`), superclasses, and higher
   kinds (`Functor f`, `Monad m`).
-- **No dictionaries at run time.** Overloaded functions are specialised per
-  type for the whole program: `==` on an `Int` becomes a machine comparison,
-  `show` on a `Maybe [Int]` a generated function for exactly that type. This
-  is where the speed comes from (see [Speed](#speed)).
+- **No dictionaries at run time**, with one exception. Overloaded functions
+  are specialised per type for the whole program: `==` on an `Int` becomes a
+  machine comparison, `show` on a `Maybe [Int]` a generated function for
+  exactly that type. This is where the speed comes from (see [Speed](#speed)).
+  The exception is *polymorphic recursion* with a class (a function that
+  calls itself at a bigger type, `showN :: Show a => Nested a -> String` with
+  `showN (Nest n) = showN n` at `Nested [a]`), which would need endless
+  copies: such a function, and what it calls at its own type variables, gets
+  one copy that takes a dictionary per constraint (since 18 December 2026).
+  This works for `Eq`, `Ord` and `Show` at type variables, lists and tuples;
+  other classes, a data type of the program at a dictionary type, and a
+  derived instance of a nested data type give a "not in Haskell lite"
+  message.
 - **Lazy evaluation**, as in Haskell: infinite lists, `where`, sharing.
 - Translating and compiling a small program takes about 0.15 s natively;
   in the browser a notebook run is typically 0.3–1.5 s.

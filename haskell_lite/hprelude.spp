@@ -432,6 +432,32 @@ hp_ord3 !c = if (c < 0) H_LT (if (c > 0) H_GT H_EQ)
 hp_maxBy c a b = if (c a b <= 0) b a
 hp_minBy c a b = if (c a b <= 0) a b
 
+// Polymorphic recursion with a class (the dictionary fallback of
+// specialize.spp, 18 December 2026): there a dictionary is the function per
+// type (== a b, the comparison, the show function d x r). == and the
+// comparison of a list or tuple from those of its parts, and == from a
+// comparison (Eq as the superclass of Ord).
+hp_eqByCmp c a b = eqnum (c a b) 0
+hp_eqListBy f HP_Nil HP_Nil = True
+hp_eqListBy f (HP_Cons a as) (HP_Cons b bs) = if (f a b) (hp_eqListBy f as bs) False
+hp_eqListBy f x y = False
+hp_eqT2By f1 f2 (a1, a2) (b1, b2) = if (f1 a1 b1) (f2 a2 b2) False
+hp_eqT3By f1 f2 f3 (a1, a2, a3) (b1, b2, b3) = if (f1 a1 b1) (if (f2 a2 b2) (f3 a3 b3) False) False
+hp_eqT4By f1 f2 f3 f4 (a1, a2, a3, a4) (b1, b2, b3, b4) = if (f1 a1 b1) (if (f2 a2 b2) (if (f3 a3 b3) (f4 a4 b4) False) False) False
+hp_cmpListBy f HP_Nil HP_Nil = 0
+hp_cmpListBy f HP_Nil (HP_Cons b bs) = 0 - 1
+hp_cmpListBy f (HP_Cons a as) HP_Nil = 1
+hp_cmpListBy f (HP_Cons a as) (HP_Cons b bs) = hp_lex (f a b) (hp_cmpListBy f as bs)
+hp_cmpT2By f1 f2 (a1, a2) (b1, b2) = hp_lex (f1 a1 b1) (f2 a2 b2)
+hp_cmpT3By f1 f2 f3 (a1, a2, a3) (b1, b2, b3) = hp_lex (f1 a1 b1) (hp_lex (f2 a2 b2) (f3 a3 b3))
+hp_cmpT4By f1 f2 f3 f4 (a1, a2, a3, a4) (b1, b2, b3, b4) = hp_lex (f1 a1 b1) (hp_lex (f2 a2 b2) (hp_lex (f3 a3 b3) (f4 a4 b4)))
+// A Show dictionary is a pair (showsPrec, showList): the show function of
+// the type and that of a list of it (a String is shown with quotes).
+hp_dsp (sp, sl) = sp
+hp_dsl (sp, sl) = sl
+hp_showDP sp = (sp, hp_showListD sp)
+hp_showDL d = hp_showDP (hp_dsl d)
+
 // fi: from value to position, ti: back, mx: the last position.
 // Bounded on Int and Char (30 November 2026). The VM's Int is narrower on
 // wasm32 than natively, and literals above 32 bits are not allowed in
