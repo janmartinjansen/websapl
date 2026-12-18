@@ -75,6 +75,10 @@
     .out pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 13px; }
     .out .print { color: var(--text-2); }
     .out .err { color: var(--err); }
+    .hs-type { font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); padding: 2px 10px 0; white-space: pre-wrap; }
+    .hs-type:empty { display: none; }
+    .out .err-pos { text-decoration: underline dotted; cursor: pointer; }
+    .out pre.err-snippet { color: var(--muted); }
     .out .note { color: var(--muted); font-size: 12px; }
     .out .warn { color: #d97706; font-size: 13px; }
     .out .ok { color: var(--ok); font-size: 12px; }
@@ -556,6 +560,15 @@
     // then fails with "unknown name" at its own cell, and so on. The
     // translation then has `errors` { cell: message } for those cells.
     let lastHsSource = null, lastHsTr = null;
+    // Editor services (18 December 2026): per Haskell cell (the object) the
+    // types at the cursor of its last good translation, { source, map }; used
+    // only while the cell still has that source.
+    const hsHoverOf = new WeakMap();
+    function showHsType(ta, c, line) {
+      const h = hsHoverOf.get(c);
+      const t = h && h.source === ta.value && document.activeElement === ta ? NB.hsTypeAt(h.map, ta.value, ta.selectionStart) : null;
+      line.textContent = t ? `${t.text} :: ${t.type}` : "";
+    }
     async function hsTranslate(myGen) {
       if (SERVER || !cells.some((c) => c.kind === "hs")) return null;
       const source = NB.hsCellProgram(cells).source;
@@ -584,6 +597,9 @@
         }
         lastHsSource = source;
         lastHsTr = Object.assign(NB.parseHsCells(r.output), { errors });
+        // the types at the cursor, for the source they were made from
+        const hm = NB.hsHoverMap(lastHsTr.hover, prog);
+        for (const h of prog.cells) if (cells[h.cell]) hsHoverOf.set(cells[h.cell], { source: cells[h.cell].source, map: hm[h.cell] || {} });
         break;
       }
       window.__hsTranslateMs = ms;   // for the browser test
@@ -884,6 +900,15 @@
           if (c.kind === "markdown") { c.editing = false; renderAll(); }
         });
         body.appendChild(ta);
+        if (c.kind === "hs") {
+          // the type of the name at the cursor (after a run)
+          const typeLine = document.createElement("div");
+          typeLine.className = "hs-type";
+          const upd = () => showHsType(ta, c, typeLine);
+          for (const ev of ["keyup", "mouseup", "focus", "blur", "input", "select"]) ta.addEventListener(ev, upd);
+          body.appendChild(typeLine);
+          upd();
+        }
       }
       const out = document.createElement("div");
       out.className = "out";
@@ -975,7 +1000,7 @@
         // from the start (1 December 2026); the lines stay until the cell
         // changes.
         if (NB.hsNeedsInput(o)) return renderHsInput(out, c);
-        if (o.error) pre("err", o.error);
+        if (o.error) renderHsError(out, c, o.error);
         if (NB.hsTyped(c).length) renderHsInput(out, c, true);
         return;
       }
@@ -1002,9 +1027,51 @@
         if (hint.length) pre("note", `tip: ${hint.join(", ")} ${hint.length === 1 ? "is" : "are"} computed again on every use; with "=:" (e.g. ${hint[0]} =: …) once, and shared`);
         return;
       }
-      if (o.error) return pre("err", o.error);
+      if (o.error) return c.kind === "hs" ? renderHsError(out, c, o.error) : pre("err", o.error);
       if (o.notRun) return pre("note", o.afterStop ? "not run: an earlier cell stopped" : "not run");
       renderBlocks(out, c, o.blocks || []);
+    }
+
+    // A Haskell message with a position `(line L:C)` (editor services, 18
+    // December 2026): the position is a link that puts the cursor there, and
+    // under the message the line of the cell with a ^ at the column.
+    function renderHsError(out, c, text) {
+      const p = document.createElement("pre");
+      p.className = "err";
+      out.appendChild(p);
+      const pos = NB.hsErrorPos(text);
+      if (!pos) { p.textContent = text; return; }
+      const a = document.createElement("span");
+      a.className = "err-pos";
+      a.title = "Go to this place in the cell";
+      a.textContent = text.substr(pos.index, pos.length);
+      a.addEventListener("click", () => goToCellPos(cells.indexOf(c), pos.line, pos.col));
+      p.append(text.slice(0, pos.index), a, text.slice(pos.index + pos.length));
+      const src = (c.source || "").split("\n")[pos.line - 1];
+      if (src === undefined || !src.trim()) return;
+      const lead = `${pos.line} | `;
+      const snip = document.createElement("pre");
+      snip.className = "err-snippet";
+      snip.textContent = lead + src.replace(/\t/g, " ") + (pos.col > 0 ? "\n" + " ".repeat(lead.length + pos.col - 1) + "^" : "");
+      out.appendChild(snip);
+    }
+
+    // The cursor at line `line`, column `col` (from 1; 0: the start of the
+    // line) of cell i, with the name there selected.
+    function goToCellPos(i, line, col) {
+      const c = cells[i];
+      if (!c) return;
+      if (c.folded) { delete c.folded; save(); renderAll(); }
+      const ta = document.querySelector(`.cell[data-index="${i}"] textarea`);
+      if (!ta) return;
+      const lines = ta.value.split("\n");
+      let at = 0;
+      for (let k = 0; k < line - 1 && k < lines.length; k++) at += lines[k].length + 1;
+      const here = lines[line - 1] || "";
+      const from = Math.min(col > 0 ? col - 1 : 0, here.length);
+      const m = /^[\w']+|^[!#$%&*+./<=>?@\\^|~:-]+/.exec(here.slice(from));
+      ta.focus();
+      ta.setSelectionRange(at + from, at + from + (m ? m[0].length : 0));
     }
 
     function renderHsInput(out, c, done) {

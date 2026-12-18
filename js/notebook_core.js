@@ -506,9 +506,11 @@
   function hsCellProgram(cells) {
     // lineInCell: per line of the module its line in the cell (0: a line the
     // page added), for messages (hsCellError)
-    const out = [], lineCell = [null], lineInCell = [0];
+    // lineIndent: the spaces the page put in front of a line of the cell (an
+    // expression cell 2, a `do` body 6), for the column in a message
+    const out = [], lineCell = [null], lineInCell = [0], lineIndent = [0];
     let inCell = 0;
-    const push = (text, cell, own) => { out.push(text); lineCell.push(cell); lineInCell.push(own ? ++inCell : 0); };
+    const push = (text, cell, own, indent) => { out.push(text); lineCell.push(cell); lineInCell.push(own ? ++inCell : 0); lineIndent.push(indent || 0); };
     const start = () => { inCell = 0; };
     push("module Nb where", null);
     const hs = [];
@@ -531,21 +533,21 @@
       } else if (h.kind === "expr") {
         push(`-- @@cel ${h.cell} expr`, h.cell);
         push(`nbCel${h.cell} =`, h.cell);
-        for (const l of h.source.split("\n")) push("  " + l, h.cell, true);
+        for (const l of h.source.split("\n")) push("  " + l, h.cell, true, 2);
       } else if (h.kind === "action") {
         push(`-- @@cel ${h.cell} io`, h.cell);
         if (isDo(h)) {
           push(`nbCel${h.cell} = nbRun nbBody${h.cell}`, h.cell);
           push("  where", h.cell);
           push(`    nbBody${h.cell} =`, h.cell);
-          for (const l of h.source.split("\n")) push("      " + l, h.cell, true);
+          for (const l of h.source.split("\n")) push("      " + l, h.cell, true, 6);
         } else {
           push(`nbCel${h.cell} =`, h.cell);
-          for (const l of h.source.split("\n")) push("  " + l, h.cell, true);
+          for (const l of h.source.split("\n")) push("  " + l, h.cell, true, 2);
         }
       }
     }
-    return { source: out.join("\n") + "\n", lineCell, lineInCell, cells: hs };
+    return { source: out.join("\n") + "\n", lineCell, lineInCell, lineIndent, cells: hs };
   }
 
   /** hsCompileError, with `(line N)` as the line within the cell. */
@@ -559,14 +561,28 @@
       for (let k = +m[1] - 1; k > 0; k--) if (prog.lineInCell[k]) { e.cell = prog.lineCell[k]; break; }
       e.text = e.text.replace(/\(line \d+(:\d+)?\)/, "(at the end of the cell)");
     }
-    const text = e.text.replace(/\(line (\d+)\)/g, (all, n) => {
+    // `(line N)` or `(line N:C)` (since 18 December 2026 type errors have
+    // a column too): the line within the cell, the column without the indent
+    // the page added
+    const text = e.text.replace(/\(line (\d+)(?::(\d+))?\)/g, (all, n, c) => {
       if (prog.lineCell[+n] !== e.cell) return all;
       // a line the page added (`nbCelK =`): the first line of the cell
       let k = prog.lineInCell[+n];
+      if (k && c) return `(line ${k}:${Math.max(1, +c - ((prog.lineIndent && prog.lineIndent[+n]) || 0))})`;
       for (let j = +n + 1; !k && prog.lineCell[j] === e.cell; j++) k = prog.lineInCell[j];
       return k ? `(line ${k})` : all;
     });
-    return { cell: e.cell, text };
+    // `in nbCelK (line N)`: the name the page gave an expression cell
+    return { cell: e.cell, text: text.replace(/ in nbCel\d+( \(line \d+(:\d+)?\))?/g, "") };
+  }
+
+  /**
+   * The first position `(line L)` or `(line L:C)` in a cell's message:
+   * { line, col (0: none), index, length } of that text, or null.
+   */
+  function hsErrorPos(text) {
+    const m = /\(line (\d+)(?::(\d+))?\)/.exec(text || "");
+    return m ? { line: +m[1], col: m[2] ? +m[2] : 0, index: m.index, length: m[0].length } : null;
   }
 
   /**
@@ -614,12 +630,15 @@
 
   /** The cell mode output of hs2spp: { cells: { index: {kind, text} }, gen }. */
   function parseHsCells(text) {
-    const cells = {}, gen = [];
+    const cells = {}, gen = [], hover = [];
     let cur = null;
     for (const line of (text || "").split("\n")) {
       const m = line.match(/^@@hscel (\d+) (def|expr|io)$/);
       if (m) { cur = { kind: m[2], lines: [] }; cells[+m[1]] = cur; continue; }
       if (line === "@@hsgen") { cur = null; continue; }
+      // `@@hshover` (first, 18 December 2026): "L C name :: type" lines up to
+      // the first cell; they are not Sapl, so not in gen
+      if (line === "@@hshover") { cur = { lines: hover }; continue; }
       (cur ? cur.lines : gen).push(line);
     }
     // `// @@hstype name :: type` (a definition cell): the definitions panel
@@ -627,7 +646,57 @@
       const types = cells[k].lines.map((l) => l.match(/^\/\/ @@hstype (\S+) :: (.*)$/)).filter(Boolean).map((m) => ({ name: m[1], type: m[2] }));
       cells[k] = { kind: cells[k].kind, text: cells[k].lines.join("\n").trim(), types };
     }
-    return { cells, gen: gen.join("\n").trim() };
+    return { cells, gen: gen.join("\n").trim(), hover };
+  }
+
+  // == Editor services: the type at the cursor (18 December 2026) ===========
+  /**
+   * The `@@hshover` lines (module line, column, name, type) per cell: { cell:
+   * { "line:col": { name, type } } }, with the line and column within the
+   * cell (prog from hsCellProgram). A line the page added (`nbCelK =`) has
+   * none. The first line for a position wins (hs2spp prints the newest first).
+   */
+  function hsHoverMap(hover, prog) {
+    const per = {};
+    for (const l of hover || []) {
+      const m = /^(\d+) (\d+) (\S+) :: (.*)$/.exec(l);
+      if (!m) continue;
+      const n = +m[1], cell = prog.lineCell[n], k = prog.lineInCell[n];
+      if (cell === null || cell === undefined || !k) continue;
+      const col = +m[2] - ((prog.lineIndent && prog.lineIndent[n]) || 0);
+      if (col < 1) continue;
+      const at = per[cell] || (per[cell] = {});
+      const key = k + ":" + col;
+      if (!(key in at)) at[key] = { name: m[3], type: m[4] };
+    }
+    return per;
+  }
+
+  const HS_TOKEN_RE = /[A-Za-z_][\w']*|[0-9][0-9a-fA-FxXoO.eE_]*|[!#$%&*+./<=>?@\\^|~:-]+/g;
+
+  /**
+   * The type of the name (or number) at offset `at` of a cell's source, from
+   * that cell's hsHoverMap: { text, type } or null. The token under the
+   * cursor, or the one that ends just before it.
+   */
+  function hsTypeAt(map, source, at) {
+    if (!map) return null;
+    const before = source.slice(0, at).split("\n");
+    const line = before.length, col0 = before[line - 1].length;
+    const text = source.split("\n")[line - 1] || "";
+    let hit = null;
+    HS_TOKEN_RE.lastIndex = 0;
+    for (let m; (m = HS_TOKEN_RE.exec(text));) {
+      const s = m.index, e = s + m[0].length;
+      if (s <= col0 && col0 < e) { hit = m; break; }
+      if (e === col0) hit = m;
+      if (s > col0) break;
+    }
+    if (!hit) return null;
+    const t = map[line + ":" + (hit.index + 1)];
+    if (!t) return null;
+    const name = t.name === "#lit" ? hit[0] : /^[A-Za-z_]/.test(t.name) ? t.name : "(" + t.name + ")";
+    return { text: name, type: t.type };
   }
 
   /**
@@ -1059,7 +1128,7 @@
     parseNotebook, serializeNotebook, cellSummary, classifyCell, parseOutput, definedNames, cafHintNames,
     referencedNames, providedNames, dependents, lcInput, parseLcOutput,
     hsCellKind, hsProgram, parseHsOutput, hsBlocks, hsCompileError,
-    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, hsStdinFor, hsWithInput, hsTyped, hsNeedsInput, hsSplitEof, HS_PRELUDE_CELL, HS_GEN_CELL,
+    hsCellProgram, parseHsCells, hsCellOutput, hsCellError, hsErrorPos, hsHoverMap, hsTypeAt, hsStdinFor, hsWithInput, hsTyped, hsNeedsInput, hsSplitEof, HS_PRELUDE_CELL, HS_GEN_CELL,
     parseForm, formBinding, findDefinition, saplLiteral, splitArgs, rewriteDefinition,
     parseInteractive, eventLine, switchLiteral, definitionArgs, canSwitch,
   };

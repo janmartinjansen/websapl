@@ -312,15 +312,35 @@ const mark = `document.getElementById("status").textContent = "(wacht)"; window.
     }
     fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n");
     st = await open("notebooks/_browser_test.spp");
-    if (WB) check("Haskell: een typefout bij haar cel", /type error in f \(line 3\)/.test(st[2]) && /not run/.test(st[3]), st.join("\n"));
+    if (WB) check("Haskell: een typefout bij haar cel", /type error in f \(line 3(:\d+)?\)/.test(st[2]) && /not run/.test(st[3]), st.join("\n"));
     else {
       // Errors per cell (30 November 2026, step 5): the error at its cell
       // (the line within the cell), a cell that uses it fails on its own,
       // the other cells run; also a parse error at the end of a cell.
       fs.writeFileSync(TEST_NB, "//%% [hs]\n// f :: Int -> Int\n// f x = x ++ \"a\"\n//%% [hs]\n// f 1\n//%% [hs]\n// g x = x + 1\n//%% [hs]\n// g 4\n//%% [hs]\n// h x = (x\n//%% [hs]\n// h 2\n//%%\n1 + 2\n");
       st = await open("notebooks/_browser_test.spp");
-      check("Haskell: fouten per cel", /type error in f \(line 2\)/.test(st[2]) && /unknown name f/.test(st[3]) && st[5] === "5" &&
+      check("Haskell: fouten per cel", /type error in f \(line 2:9\)/.test(st[2]) && /unknown name f \(line 1:1\)/.test(st[3]) && !/nbCel/.test(st[3]) && st[5] === "5" &&
         /expected \), not ; \(at the end of the cell\)/.test(st[6]) && /unknown name h/.test(st[7]) && st[8] === "3", st.join("\n"));
+      // Editor services (18 December 2026): the column of a type error, the
+      // line of the cell with a ^ under it, the position as a link that puts
+      // the cursor there; and the type of the name at the cursor.
+      const pos = await ev(`(() => { const out = document.querySelectorAll(".cell .out")[0];
+        const snip = out.querySelector("pre.err-snippet"); const link = out.querySelector(".err-pos");
+        if (link) link.click();
+        const ta = document.querySelectorAll(".cell textarea")[0];
+        return [link ? link.textContent : null, snip ? snip.textContent : null, document.activeElement === ta, ta.selectionStart, ta.selectionEnd]; })()`);
+      check("Haskell: de plaats van een typefout (regel:kolom, ^, klikbaar)", pos[0] === "(line 2:9)" && pos[1] === '2 | f x = x ++ "a"\n            ^' &&
+        pos[2] === true && pos[3] === 24 && pos[4] === 26, JSON.stringify(pos));
+      const typeAt = (cell, at) => ev(`(() => { const ta = document.querySelectorAll(".cell textarea")[${cell}]; ta.focus(); ta.setSelectionRange(${at}, ${at});
+        ta.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", bubbles: true }));
+        return ta.closest(".cell").querySelector(".hs-type").textContent; })()`);
+      const ty = [await typeAt(2, 0), await typeAt(2, 6), await typeAt(2, 8), await typeAt(2, 10), await typeAt(3, 0)];
+      check("Haskell: het type bij de cursor", ty[0] === "g :: Num a => a -> a" && ty[1] === "x :: a" && ty[2] === "(+) :: a -> a -> a" &&
+        ty[3] === "1 :: a" && ty[4] === "g :: Integer -> Integer", JSON.stringify(ty));
+      const stale = await ev(`(() => { const ta = document.querySelectorAll(".cell textarea")[2]; ta.value = "g x = x + 2"; ta.dispatchEvent(new Event("input"));
+        ta.setSelectionRange(0, 0); ta.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowLeft", bubbles: true }));
+        return ta.closest(".cell").querySelector(".hs-type").textContent; })()`);
+      check("Haskell: geen type bij een gewijzigde cel", stale === "", JSON.stringify(stale));
     }
     // The course notebook (1 December 2026): the starters fail, the
     // examples run; with the exercises solved every check says good.
